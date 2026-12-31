@@ -1,0 +1,48 @@
+[valinor-engine] loaded model in 17142.9 ms | fp8_scales_finite=true | layer_weight_bytes=12686229504 | active_weight_bytes=13442697216
+[valinor-engine] --bench hw-cal: read_only=273.145 GB/s (1 GPU(s)), pcie_h2d=14.2147 GB/s
+=== Valinor Native Built-In Benchmark (quick) ===
+Model:        Muse-Glimmer-1.5-30B (muse-glimmer)
+Hardware:     1x AMD Radeon RX 7600 XT (gfx1102) | max_ctx=65536 | spec=DFlash2
+Mode:         weight_profile=agentic_v1 | prompts=chat_template | prefill=live_taps | temp=0.00 | seed=42 | max_tok=2048 | wall=406.22s
+
+Decode Categories:
+Category         Prompt  GenTok  Updates   tok/s  tok/upd   TTFT(ms)   p50(ms)   p99(ms)     GB/s   Roof%
+-------------- -------- ------- -------- ------- -------- ---------- --------- --------- -------- -------
+chat                178    5143     1592    35.7     3.23     498.81     90.29     92.14    148.7   54.4%
+thinking            227    1850      540    37.9     3.43     543.04     90.01     91.93    148.9   54.5%
+code                183    2048      422    53.9     4.85     471.38     89.80     91.83    149.3   54.7%
+prose               182     755      250    33.5     3.02     470.89     90.15     91.57    149.1   54.6%
+file_edit           238     655      116    62.8     5.65     543.20     89.89     91.47    149.4   54.7%
+summarization       282     592       68    96.6     8.71     681.94     90.07     91.40    149.2   54.6%
+math                193    1227      157    86.4     7.82     528.72     89.81     92.89    148.6   54.4%
+json                182    1088      186    65.0     5.85     471.78     89.68     91.78    149.4   54.7%
+
+Weighted Summary:
+  Decode:   51.5 tok/s weighted / 96.6 tok/s peak (summarization)
+  Step:     4.01 tok/upd | p50=90.12 ms | p99=91.86 ms | mean TTFT=526.22 ms
+  Roofline: 148.9 GB/s / 273.1 GB/s (54.5%) [calibrated]
+  Calib H2D: 14.21 GB/s (224 MiB pinned PCIe ceiling)
+
+Cold Prefill Sweep (live taps):
+    1656 (1656 tok): 476.2 tok/s (3477.86 ms)
+    6024 (6024 tok): 475.2 tok/s (12677.26 ms)
+   11984 (11984 tok): 437.0 tok/s (27423.68 ms)
+   23648 (23648 tok): 449.9 tok/s (52564.92 ms)
+
+### Valinor Native Benchmark — Muse-Glimmer-1.5-30B (`muse-glimmer`, weight_profile=`agentic_v1`)
+
+| Hardware Config (GPU(s), RAM, PCIe Gen, CPU) | Quant(s) Tested | Decode (Weighted Avg / Peak) | Prefill (by Prompt Size) | Commit / Date |
+|---|---|---|---|---|
+| 1x AMD Radeon RX 7600 XT (gfx1102) | `Q4_K` (64k ctx, DFlash2) | **51.5 t/s** weighted / **96.6 t/s** peak (summarization; `90.12 ms` p50, `4.01` tok/upd) | `1656`: **476** · `6024`: **475** · `11984`: **437** · `23648`: **450** t/s | valinor-native |
+
+| Category | Decode (t/s) | tok/upd | TTFT (ms) | p50 (ms) | p99 (ms) | Achieved GB/s | Roofline % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `chat` | 35.7 | 3.23 | 498.81 | 90.29 | 92.14 | 148.7 | 54.4% |
+| `thinking` | 37.9 | 3.43 | 543.04 | 90.01 | 91.93 | 148.9 | 54.5% |
+| `code` | 53.9 | 4.85 | 471.38 | 89.80 | 91.83 | 149.3 | 54.7% |
+| `prose` | 33.5 | 3.02 | 470.89 | 90.15 | 91.57 | 149.1 | 54.6% |
+| `file_edit` | 62.8 | 5.65 | 543.20 | 89.89 | 91.47 | 149.4 | 54.7% |
+| `summarization` | 96.6 | 8.71 | 681.94 | 90.07 | 91.40 | 149.2 | 54.6% |
+| `math` | 86.4 | 7.82 | 528.72 | 89.81 | 92.89 | 148.6 | 54.4% |
+| `json` | 65.0 | 5.85 | 471.78 | 89.68 | 91.78 | 149.4 | 54.7% |
+

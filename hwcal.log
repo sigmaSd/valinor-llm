@@ -1,0 +1,4 @@
+[hw-cal] GPU 0: AMD Radeon RX 7600 XT (gfx1102)
+  read_only_512_mib_gbps : 275.919 GB/s (median 1.94575 ms for 512 MiB)
+  d2d_copy_512_mib_gbps  : 253.111 GB/s (median 4.24218 ms for 2x512 MiB)
+  pcie_h2d_224_mib_gbps  : 14.3712 GB/s (median 15.6063 ms for 213.891 MiB)

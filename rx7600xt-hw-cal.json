@@ -1,0 +1,23 @@
+{
+  "calibrated_sustained_read_gbps": 275.9193900663895,
+  "d2d_copy_512_mib_gbps": 253.11088887209982,
+  "gpus": [
+    {
+      "calibrated_sustained_read_gbps": 275.9193900663895,
+      "copy_buffer_bytes": 536870912,
+      "copy_median_ms": 4.2421795,
+      "d2d_copy_512_mib_gbps": 253.11088887209982,
+      "device_id": 0,
+      "gcn_arch_name": "gfx1102",
+      "h2d_buffer_bytes": 224280576,
+      "h2d_median_ms": 15.606303,
+      "name": "AMD Radeon RX 7600 XT",
+      "pcie_h2d_224_mib_gbps": 14.371153501248822,
+      "read_buffer_bytes": 536870912,
+      "read_median_ms": 1.94575275,
+      "read_only_512_mib_gbps": 275.9193900663895
+    }
+  ],
+  "pcie_h2d_224_mib_gbps": 14.371153501248822,
+  "read_only_512_mib_gbps": 275.9193900663895
+}

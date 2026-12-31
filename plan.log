@@ -1,0 +1,16 @@
+=== Valinor Native Autopilot Plan ===
+Status:       ACTIVE
+HW Signature: 3bf19abfcdb430047bfef53cf79b4fe0
+World Size:   1 (autopilot)
+AllReduce:    none
+  Rank 0: rocm=0 arch=gfx11 gfx=110002 free=16343/16368 MiB bw=288 GB/s shard=1.000 expert=100.0% kv_heads=2
+Context:      65536 (autopilot)
+Batch/UBatch: 512 / 512 (autopilot)
+KV Cache:     K=q8 (autopilot), V=q4 (autopilot)
+Host Arena:   ALL_VRAM margin=2048 MiB (autopilot)
+VRAM Zones:   StaticWeights=13449 MiB, StateAndKv=438 MiB, Scratch=669 MiB, DynamicPool=1653 MiB, VisionExtra=0 MiB (total=16209 / budget=16343 / physical=16368 MiB, fits=yes)
+Caches:       cache_ram=6656 MiB (autopilot), cache_disk=16384 MiB (autopilot)
+Long-Ctx:     kv_host_sparse=off, ubatch_fit_nkv=on, skip_taps=on, spec_evict=16384, mmproj_lazy=off
+Speculative:  kind=dflash2 n_max=15 (autopilot) tp_shard=off (autopilot) alpha=0.70 (autopilot) min_p=0.020 (autopilot) suffix=8 (autopilot)
+Kernel:       gemm_split_k=0 (autopilot) tp_q8_prefill=64 (autopilot) gfx12_native_wmma=off (autopilot) gfx12_tiled_act=off (autopilot) tuned_profile=none
+  dry_run_elapsed_ms : 16.3894
