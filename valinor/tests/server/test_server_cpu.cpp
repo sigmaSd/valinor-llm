@@ -442,6 +442,30 @@ TEST_CASE("B3/L1/M5: All 4 API Protocols, Multi-Token Stop Holdback, ATEM Tools/
         REQUIRE(j_lp["choices"][0]["logprobs"].is_object());
         CHECK(j_lp["choices"][0]["logprobs"]["tokens"].size() >= 1u);
 
+        // A character split over several tokens: each token alone is invalid UTF-8
+        const auto parrot = encode_script("\xF0\x9F\xA6\x9C<|end_of_text|>");
+        REQUIRE(parrot.size() == 5u);
+        srv->runner_raw->set_scripted_tokens(parrot);
+        auto r_split = cli.Post("/v1/completions", lp_req.dump(), "application/json");
+        REQUIRE(r_split != nullptr);
+        CHECK(r_split->status == 200);
+        const auto j_split = nlohmann::json::parse(r_split->body, nullptr, false);
+        REQUIRE(j_split.is_object());
+        CHECK(j_split["choices"][0]["text"] == "\xF0\x9F\xA6\x9C");
+        CHECK(j_split["choices"][0]["logprobs"]["tokens"][0] == "\xEF\xBF\xBD");
+
+        srv->runner_raw->set_scripted_tokens(parrot);
+        const nlohmann::json lp_chat{
+            {"messages", {{{"role", "user"}, {"content", "Logprobs"}}}},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"logprobs", true},
+            {"top_logprobs", 2},
+        };
+        auto r_split_chat = cli.Post("/v1/chat/completions", lp_chat.dump(), "application/json");
+        REQUIRE(r_split_chat != nullptr);
+        CHECK(r_split_chat->status == 200);
+
         // Invalid JSON / empty body / bad schema -> 400
         CHECK(cli.Post("/v1/completions", "", "application/json")->status == 400);
         CHECK(cli.Post("/v1/completions", "{bad", "application/json")->status == 400);

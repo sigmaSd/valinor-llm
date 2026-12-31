@@ -30,7 +30,9 @@ int64_t current_epoch_sec(const core::IClock* clk) {
 
 void set_json_response(httplib::Response& res, int status, const nlohmann::json& j) {
     res.status = status;
-    res.set_content(j.dump(), "application/json; charset=utf-8");
+    // logprobs list raw token bytes, and one token can be part of a character: replace it, don't throw.
+    res.set_content(
+        j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json; charset=utf-8");
 }
 
 void set_sse_headers(httplib::Response& res) {
