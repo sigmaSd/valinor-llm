@@ -528,6 +528,8 @@ private:
     uint64_t                                  prompt_tokens_total_        = 0u;
     uint64_t                                  cached_tokens_total_        = 0u;
     uint64_t                                  generated_tokens_total_     = 0u;
+    double                                    prompt_ms_total_            = 0.0;
+    double                                    predicted_ms_total_         = 0.0;
     std::string                               cached_drafter_name_;
     uint64_t                                  ephemeral_cache_hints_      = 0u;
     uint64_t                                  prefill_interleaves_total_  = 0u;

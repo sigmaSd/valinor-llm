@@ -6166,6 +6166,31 @@ TEST_CASE("Issue #1 Zone 1: ScopedVisionLeaseGuard RAII Transient Drafter Evicti
     }
 }
 
+TEST_CASE("llama-server's names: /metrics totals, and the effort in chat_template_kwargs") {
+    ServerMetricsSnapshot m{};
+    m.prompt_tokens_total    = 1000u;
+    m.cached_tokens_total    = 900u;
+    m.generated_tokens_total = 50u;
+    m.prompt_ms_total        = 500.0;
+    m.predicted_ms_total     = 2500.0;
+    m.active_slots           = 1u;
+    const std::string text = format_prometheus_metrics(m);
+    CHECK(text.find("\nllamacpp:prompt_tokens_total 100\n") != std::string::npos);
+    CHECK(text.find("\nllamacpp:prompt_seconds_total 0.5\n") != std::string::npos);
+    CHECK(text.find("\nllamacpp:tokens_predicted_total 50\n") != std::string::npos);
+    CHECK(text.find("\nllamacpp:tokens_predicted_seconds_total 2.5\n") != std::string::npos);
+    CHECK(text.find("\nllamacpp:requests_processing 1\n") != std::string::npos);
+
+    RuntimeConfigSnapshot defaults{};
+    const nlohmann::json body{
+        {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"chat_template_kwargs", {{"reasoning_effort", "low"}}},
+    };
+    const auto req = parse_openai_chat_request(body, defaults, "m");
+    REQUIRE(req.ok());
+    CHECK(req.value().chat_input.reasoning_effort == "low");
+}
+
 TEST_CASE("Issue #5 Zone 1: True Uncached Prefill Speed (Never Count Cache Re-Use)") {
     // 1. Direct protocol timings & OpenAI usage check: 1024 total, 992 cached, 32 newly prefilled in 100 ms => ~320 tok/s!
     {
@@ -6186,6 +6211,14 @@ TEST_CASE("Issue #5 Zone 1: True Uncached Prefill Speed (Never Count Cache Re-Us
         CHECK(j["timings"]["prompt_n"] == 32u);
         CHECK(j["timings"]["prompt_per_second"].get<double>() == doctest::Approx(320.0).epsilon(0.001));
         CHECK(j["timings"]["predicted_per_second"].get<double>() == doctest::Approx(80.0).epsilon(0.001));
+
+        // Guesses are said in llama-server's words, and only when there were some
+        CHECK_FALSE(j["timings"].contains("draft_n"));
+        res.draft_tokens   = 40u;
+        res.draft_accepted = 12u;
+        const auto guessed = format_openai_chat_json(res);
+        CHECK(guessed["timings"]["draft_n"] == 40u);
+        CHECK(guessed["timings"]["draft_n_accepted"] == 12u);
 
         // 0 cached => full cold prefill speed unchanged
         res.prefix_cached_tokens = 0u;

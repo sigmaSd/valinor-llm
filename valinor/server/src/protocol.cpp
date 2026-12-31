@@ -197,7 +197,7 @@ nlohmann::json build_timings_json(const InferenceResult& res) {
         (res.predicted_ms > 0.0) ? (static_cast<double>(res.completion_tokens) * 1000.0 / res.predicted_ms) : 0.0;
     const double pred_per_tok_ms =
         (res.completion_tokens > 0u) ? (res.predicted_ms / static_cast<double>(res.completion_tokens)) : 0.0;
-    return nlohmann::json{
+    nlohmann::json timings{
         {"cache_n",                res.prefix_cached_tokens},
         {"prompt_n",               uncached_prompt},
         {"prompt_ms",              res.prompt_ms},
@@ -207,6 +207,11 @@ nlohmann::json build_timings_json(const InferenceResult& res) {
         {"predicted_per_token_ms", pred_per_tok_ms},
         {"predicted_per_second",   pred_per_sec},
     };
+    if (res.draft_tokens > 0u) {
+        timings["draft_n"]          = res.draft_tokens;
+        timings["draft_n_accepted"] = res.draft_accepted;
+    }
+    return timings;
 }
 
 std::string map_anthropic_stop_reason(std::string_view finish_reason) {
@@ -420,6 +425,9 @@ core::Result<InferenceRequest> parse_openai_chat_request(
         const auto& ctk = body["chat_template_kwargs"];
         if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_boolean()) {
             req.chat_input.reasoning_mode = ctk["enable_thinking"].get<bool>() ? "on" : "off";
+        }
+        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+            req.chat_input.reasoning_effort = ctk["reasoning_effort"].get<std::string>();
         }
     }
 
@@ -1280,6 +1288,17 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "valinor:prompt_tokens_total " << m.prompt_tokens_total << "\n"
         << "# TYPE valinor:generated_tokens_total counter\n"
         << "valinor:generated_tokens_total " << m.generated_tokens_total << "\n"
+        // llama-server's names, for what already reads its /metrics
+        << "# TYPE llamacpp:prompt_tokens_total counter\n"
+        << "llamacpp:prompt_tokens_total " << (m.prompt_tokens_total - m.cached_tokens_total) << "\n"
+        << "# TYPE llamacpp:prompt_seconds_total counter\n"
+        << "llamacpp:prompt_seconds_total " << (m.prompt_ms_total / 1000.0) << "\n"
+        << "# TYPE llamacpp:tokens_predicted_total counter\n"
+        << "llamacpp:tokens_predicted_total " << m.generated_tokens_total << "\n"
+        << "# TYPE llamacpp:tokens_predicted_seconds_total counter\n"
+        << "llamacpp:tokens_predicted_seconds_total " << (m.predicted_ms_total / 1000.0) << "\n"
+        << "# TYPE llamacpp:requests_processing gauge\n"
+        << "llamacpp:requests_processing " << m.active_slots << "\n"
         << "# TYPE valinor:spec_accepted_tokens_total counter\n"
         << "valinor:spec_accepted_tokens_total " << m.spec_accepted_tokens_total << "\n"
         << "# TYPE valinor:spec_steps_total counter\n"

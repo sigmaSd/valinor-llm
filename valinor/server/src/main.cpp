@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -340,7 +341,7 @@ void print_usage() {
         << "  --enable-dev-reconfigure   Enable GET/POST /dev/reconfigure control endpoint\n"
         << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter (default: on)\n"
         << "  --no-suffix-draft          Disable zero-VRAM suffix/n-gram drafter\n"
-        << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 8)\n"
+        << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: --spec-draft-n-max if given, else 8)\n"
         << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (0..15, 0=paused, default: 15)\n"
         << "  --reasoning <mode>         Default thinking mode: auto | on | off (default: auto)\n"
         << "  --reasoning-preserve <m>   Preserve prior thinking blocks: auto | on | off (default: auto)\n"
@@ -1041,6 +1042,24 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             if (!parse_u32(arg, *v, opts.prompt_learn_max_pinned)) return false;
+        } else if (arg == "--jinja" || arg == "--metrics") {
+            // llama-server's: always so here
+        } else if (arg == "--spec-type") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v != "draft-dflash") {
+                err = "--spec-type " + std::string(*v) + " is not in this engine (only draft-dflash, with -md)";
+                return false;
+            }
+        } else if (arg == "-ngl" || arg == "--gpu-layers" || arg == "--n-gpu-layers" || arg == "-ngld" ||
+                   arg == "--gpu-layers-draft" || arg == "--n-gpu-layers-draft" || arg == "-fit" || arg == "--fit" ||
+                   arg == "-lm" || arg == "--load-mode" || arg == "-ctkd" || arg == "--cache-type-k-draft" ||
+                   arg == "-ctvd" || arg == "--cache-type-v-draft" || arg == "-a" || arg == "--alias" ||
+                   arg == "-dev" || arg == "--device" || arg == "-lv" || arg == "--verbosity") {
+            // llama-server's, so that its command starts this engine too: the engine decides these itself
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            std::cerr << "[valinor-server] " << arg << " " << *v << ": decided by the engine, not used\n";
         } else {
             err = "unrecognized option: " + std::string(arg);
             return false;
@@ -1376,7 +1395,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max.value_or(15u);
     uint32_t                 resolved_tp                 = spec.tp.value_or(base_opts.tp_world_size.value_or(0u));
     bool                     resolved_suffix_draft       = base_opts.suffix_draft_override.value_or(true);
-    uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(8u);
+    uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(
+        base_opts.spec_draft_n_max.value_or(8u)); // asked for longer guesses: from repeated text too
     bool                     resolved_kv_host_sparse     = spec.kv_host_sparse.value_or(
         base_opts.kv_host_sparse.value_or(
             env.is_set("VALINOR_KV_HOST_SPARSE") ? env.get_bool("VALINOR_KV_HOST_SPARSE", false) : false));
@@ -1524,7 +1544,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 if (!base_opts.suffix_draft_override.has_value()) {
                     resolved_suffix_draft = (plan.suffix_lookup_depth > 0);
                 }
-                if (!base_opts.suffix_depth_override.has_value() && plan.suffix_lookup_depth > 0) {
+                if (!base_opts.suffix_depth_override.has_value() && !base_opts.spec_draft_n_max.has_value() &&
+                    plan.suffix_lookup_depth > 0) {
                     resolved_suffix_depth = static_cast<uint32_t>(plan.suffix_lookup_depth);
                 }
                 resolved_kv_host_sparse = plan.kv_host_sparse;
@@ -2058,6 +2079,37 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             active_drafter = std::move(dflash_owner);
         } else if (suffix_owner) {
             active_drafter = std::move(suffix_owner);
+        }
+
+        // Where the memory went, in llama-server's words, for what already reads its log.
+        {
+            const double m = 1.0 / (1024.0 * 1024.0);
+            for (uint32_t r = 0u; r < muse->world_size(); ++r) {
+                const auto&       vt   = muse->rank_arena(r).telemetry();
+                const std::string card = "ROCm" + std::to_string(muse->rank_arena(r).device_id());
+                const uint64_t    draft =
+                    (r == 0u && active_drafter)
+                        ? std::min<uint64_t>(active_drafter->resident_vram_bytes(), vt.dynamic_pool.capacity_bytes)
+                        : 0u;
+                std::fprintf(stderr, "load_tensors: %s model buffer size = %.2f MiB\n", card.c_str(),
+                             static_cast<double>(vt.static_weights.capacity_bytes + draft) * m);
+                std::fprintf(stderr, "llama_kv_cache: %s KV buffer size = %.2f MiB\n", card.c_str(),
+                             static_cast<double>(vt.state_and_kv.capacity_bytes) * m);
+                std::fprintf(stderr, "sched_reserve: %s compute buffer size = %.2f MiB\n", card.c_str(),
+                             static_cast<double>(vt.activation_scratch.capacity_bytes +
+                                                 vt.dynamic_pool.capacity_bytes - draft) * m);
+            }
+#if defined(__linux__)
+            // The computer's own: the vision model waits there, with what the runtime keeps.
+            std::ifstream status("/proc/self/status");
+            double        host_kib = 0.0;
+            for (std::string line; std::getline(status, line);) {
+                if (line.rfind("RssAnon:", 0) == 0 || line.rfind("RssShmem:", 0) == 0) {
+                    host_kib += std::strtod(line.c_str() + line.find(':') + 1, nullptr);
+                }
+            }
+            std::fprintf(stderr, "load_tensors: CPU model buffer size = %.2f MiB\n", host_kib / 1024.0);
+#endif
         }
 
         // Eager vision GPU lease (only when --no-mmproj-lazy-gpu fits VRAM) runs AFTER drafter loads
