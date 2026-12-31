@@ -107,6 +107,8 @@ struct EngineLoadConfig {
     std::optional<LoopKvMode> loop_kv_mode_override;
     std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
     ILoRAHook*            lora_hook           = nullptr;
+    std::filesystem::path lora_path;                   // Optional --lora GGUF, owned by the runner (sets lora_hook)
+    float                 lora_scale          = 1.0f;
     uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/staging)
     uint64_t              rank0_dynamic_pool_extra_bytes = 0ull;          // Extra DynamicPool bytes reserved on Rank 0 only (e.g. vision encoder)
     bool                  host_embed                 = false; // DENSE_HOST_STREAM: repacked token_embd in GPU-mapped pinned host RAM

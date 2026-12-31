@@ -8,6 +8,7 @@
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/loop_adapter.hpp"
+#include "valinor/engine/lora_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
@@ -597,6 +598,14 @@ private:
         uint32_t B,
         uint32_t max_n_kv_hint);
 
+    // The word table's rows, with the LoRA's change to them when there is one.
+    [[nodiscard]] core::Status embed_tokens(
+        const runtime::HipStream& stream,
+        const kernels::WeightTensor& W_embd,
+        const int32_t* token_ids_dev,
+        uint32_t T,
+        float* out_f32,
+        float scale);
     [[nodiscard]] core::Status inject_image_embeddings_after_lookup(
         RankState& rs,
         const runtime::HipStream& stream,
@@ -615,6 +624,7 @@ private:
     LoopAdapter                                 loop_adapter_{};
     bool                                        needs_loop_entry_save_ = false;
     uint64_t                                    loop_adapter_hash_     = 0u;
+    std::unique_ptr<LoraAdapter>                lora_adapter_;
     std::vector<LayerStep>                      schedule_;
     std::unordered_map<uint32_t, uint32_t>      tap_layer_to_slot_;
 

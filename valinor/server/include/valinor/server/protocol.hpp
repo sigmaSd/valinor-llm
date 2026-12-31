@@ -135,6 +135,8 @@ struct ModelLoadSpec {
     std::string                      draft_model_path;
     std::string                      mmproj_path;
     std::string                      loop_adapter_path;
+    std::string                      lora_path;
+    float                            lora_scale = 1.0f;
     std::optional<uint32_t>          loop_count;
     std::optional<uint32_t>          loop_start;
     std::optional<uint32_t>          loop_end;

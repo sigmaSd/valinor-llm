@@ -5,6 +5,7 @@
 add_library(valinor_engine STATIC
     src/hooks.cpp
     src/loop_adapter.cpp
+    src/lora_adapter.cpp
     src/kv/paged_kv_manager.cpp
     src/kv/kv_pool_buffers.cpp
     src/kv/kv_snapshot.cpp
@@ -86,6 +87,7 @@ if(VALINOR_ENABLE_HIP)
         src/runtime/tp_runtime_kernels.hip
         src/kernels/splitk_reduce.hip
         src/kernels/fused_ops.hip
+        src/kernels/lora.hip
         src/kernels/paged_attention_k_f16.hip
         src/kernels/paged_attention_k_fp8.hip
         src/kernels/paged_attention_k_q8.hip

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -216,6 +217,8 @@ struct ServerCliOptions {
     std::filesystem::path draft_path;
     std::filesystem::path mmproj_path;
     std::filesystem::path loop_adapter_path;
+    std::filesystem::path lora_path;
+    float                 lora_scale = 1.0f;
     std::string           host                  = "127.0.0.1";
     int                   port                  = 9931;
     std::optional<uint32_t> n_ctx;
@@ -378,6 +381,8 @@ void print_usage() {
         << "  --dense-stream-decode <m>  Decode streaming mode: auto | mapped | staged (default: auto)\n"
         << "  -b, --batch-size <N>       Max prefill chunk / batch size\n"
         << "  -ub, --ubatch-size <N>     Max prefill micro-batch size\n"
+        << "  --lora <path>              Optional LoRA GGUF (attn_output, ffn_down, token_embd; one card)\n"
+        << "  --lora-scale <x>           Its strength (default: 1.0)\n"
         << "  --loop-adapter <path>      Optional standalone looping adapter GGUF\n"
         << "  --loop-count <N>           Layer loop repetitions (default: model/adapter or 1)\n"
         << "  --loop-max-count <N>       Max pre-allocated loop iterations (PerIter/Shared)\n"
@@ -572,6 +577,20 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             if (!parse_u32(arg, *v, opts.idle_unload_sec)) return false;
         } else if (arg == "--no-auto-reload") {
             opts.auto_reload_on_request = false;
+        } else if (arg == "--lora") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.lora_path = std::filesystem::path(*v);
+        } else if (arg == "--lora-scale") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            const std::string text(*v);
+            char* end = nullptr;
+            opts.lora_scale = std::strtof(text.c_str(), &end);
+            if (text.empty() || end == nullptr || *end != '\0' || !std::isfinite(opts.lora_scale)) {
+                err = "--lora-scale needs a number, got: " + text;
+                return false;
+            }
         } else if (arg == "--loop-adapter") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1602,6 +1621,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.gfx12_native_wmma         = resolved_gfx12_native_wmma;
     lcfg.gfx12_tiled_act           = resolved_gfx12_tiled_act;
     lcfg.loop_adapter_path         = loop_adapter_path;
+    lcfg.lora_path                 = std::filesystem::path(spec.lora_path);
+    lcfg.lora_scale                = spec.lora_scale;
     lcfg.loop_start_override       = spec.loop_start;
     lcfg.loop_end_override         = spec.loop_end;
     lcfg.loop_count_override       = spec.loop_count;
@@ -2162,6 +2183,8 @@ int main(int argc, char** argv) {
     init_spec.draft_model_path  = opts.draft_path.string();
     init_spec.mmproj_path       = opts.mmproj_path.string();
     init_spec.loop_adapter_path = opts.loop_adapter_path.string();
+    init_spec.lora_path         = opts.lora_path.string();
+    init_spec.lora_scale        = opts.lora_scale;
     init_spec.loop_count        = opts.loop_count;
     init_spec.loop_start        = opts.loop_start;
     init_spec.loop_end          = opts.loop_end;

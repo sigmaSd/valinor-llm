@@ -101,6 +101,17 @@ public:
         uint32_t in_dim,
         uint32_t out_dim,
         uint32_t out_row_offset) = 0;
+
+    // Same for the word table: adds the delta of each token's row to the looked-up rows ([T, hidden_size] FP32),
+    // before image embeddings and norms.
+    [[nodiscard]] virtual core::Status apply_embedding_delta(
+        const runtime::HipStream& /*stream*/,
+        const int32_t* /*token_ids_dev*/,
+        float* /*out_f32*/,
+        uint32_t /*T*/,
+        uint32_t /*hidden_size*/) {
+        return core::Status::Ok();
+    }
 };
 
 // ---------------------------------------------------------------------------

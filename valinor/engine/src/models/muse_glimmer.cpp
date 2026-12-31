@@ -788,6 +788,19 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
+    std::unique_ptr<LoraAdapter> loaded_lora;
+    if (!cfg.lora_path.empty()) {
+        if (cfg.world.ranks.size() != 1u) {
+            return core::Status::Error(core::ErrorCode::UnsupportedHardware, "--lora works on a single card only");
+        }
+        const LoraModelDims dims{sp.n_layers, sp.hidden_size, sp.n_head_q * sp.head_dim, sp.ffn_size, sp.vocab_size};
+        auto lora_res = LoraAdapter::load(cfg.lora_path, cfg.lora_scale, dims, cfg.world.ranks[0].device_id, io);
+        if (!lora_res.ok()) {
+            return lora_res.status();
+        }
+        loaded_lora = std::move(lora_res.value());
+    }
+
     LoopAdapter loaded_adapter{};
     if (!cfg.loop_adapter_path.empty()) {
         auto ad_res = LoopAdapter::load_from_gguf(
@@ -2250,6 +2263,10 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     needs_loop_entry_save_ = needs_loop_entry_save;
     loop_adapter_hash_     = loop_adapter_.valid() ? loop_adapter_.spec().header_hash : 0u;
     load_cfg_              = cfg;
+    lora_adapter_          = std::move(loaded_lora);
+    if (lora_adapter_ != nullptr) {
+        load_cfg_.lora_hook = lora_adapter_.get();
+    }
     load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
     tp_q8_prefill_threshold_      = cfg.tp_q8_prefill_threshold;
@@ -2450,6 +2467,22 @@ MuseGlimmerRunner::ActiveScratchView MuseGlimmerRunner::active_scratch_view(
     return sv;
 }
 
+core::Status MuseGlimmerRunner::embed_tokens(
+    const runtime::HipStream& stream,
+    const kernels::WeightTensor& W_embd,
+    const int32_t* token_ids_dev,
+    uint32_t T,
+    float* out_f32,
+    float scale) {
+    if (auto st = kernels::embed_lookup_repacked(stream, W_embd, token_ids_dev, T, out_f32, scale); !st.ok()) {
+        return st;
+    }
+    if (load_cfg_.lora_hook == nullptr) {
+        return core::Status::Ok();
+    }
+    return load_cfg_.lora_hook->apply_embedding_delta(stream, token_ids_dev, out_f32, T, spec_.hidden_size);
+}
+
 core::Status MuseGlimmerRunner::inject_image_embeddings_after_lookup(
     RankState& rs,
     const runtime::HipStream& stream,
@@ -2606,7 +2639,7 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     {
         bench::RooflineProfiler::ScopedGpuPhase p_emb(
             prof, stream, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-        if (auto st = kernels::embed_lookup_repacked(
+        if (auto st = embed_tokens(
                 stream, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !st.ok()) {
             return st;
         }
@@ -3335,7 +3368,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             {
                 bench::RooflineProfiler::ScopedGpuPhase p_emb(
                     prof, st, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-                if (auto e = kernels::embed_lookup_repacked(
+                if (auto e = embed_tokens(
                         st, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !e.ok()) {
                     return e;
                 }
@@ -3986,7 +4019,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             {
                 bench::RooflineProfiler::ScopedGpuPhase p_emb(
                     prof, stream, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-                if (auto e = kernels::embed_lookup_repacked(
+                if (auto e = embed_tokens(
                         stream, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !e.ok()) {
                     return e;
                 }
@@ -4686,7 +4719,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     auto record_whole_rank = [&](runtime::HipStream& st) -> core::Status {
                         const auto* sp_dev = rs.step_params.device_ptr();
                         // 1. Embed + Pre-Norm for layer 0
-                        if (auto e = kernels::embed_lookup_repacked(
+                        if (auto e = embed_tokens(
                                 st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
@@ -4965,7 +4998,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             bench::RooflineProfiler::ScopedGpuPhase p_emb(
                                 rprof, st, bench::Phase::Other,
                                 static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-                            if (auto e = kernels::embed_lookup_repacked(
+                            if (auto e = embed_tokens(
                                     st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                                 return e;
                             }
@@ -5337,7 +5370,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             bench::RooflineProfiler::ScopedGpuPhase p_emb(
                                 rprof, st, bench::Phase::Other,
                                 static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-                            if (auto e = kernels::embed_lookup_repacked(
+                            if (auto e = embed_tokens(
                                     st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                                 return e;
                             }
@@ -5717,7 +5750,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     {
                         bench::RooflineProfiler::ScopedGpuPhase p_emb(
                             rprof, s, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
-                        if (auto e = kernels::embed_lookup_repacked(
+                        if (auto e = embed_tokens(
                                 s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
@@ -6066,7 +6099,7 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
     {
         bench::RooflineProfiler::ScopedGpuPhase p_emb(
             prof, stream, bench::Phase::Other, static_cast<uint64_t>(B) * spec_.hidden_size * sizeof(float));
-        if (auto st = kernels::embed_lookup_repacked(
+        if (auto st = embed_tokens(
                 stream, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !st.ok()) {
             return st;
         }
@@ -7204,7 +7237,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                     auto record_whole_rank = [&](runtime::HipStream& st) -> core::Status {
                         const auto* sp_dev  = rs.step_params.device_ptr();
                         const auto* bsp_dev = rs.batch_step_params.device_ptr();
-                        if (auto e = kernels::embed_lookup_repacked(
+                        if (auto e = embed_tokens(
                                 st, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
@@ -7421,7 +7454,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                         const auto* bsp_dev = rs.batch_step_params.device_ptr();
                         const auto& step    = schedule_[s];
                         if (s == 0u) {
-                            if (auto e = kernels::embed_lookup_repacked(
+                            if (auto e = embed_tokens(
                                     st, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                                 rollback_kv(); return e;
                             }
@@ -7582,7 +7615,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
             if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                     auto& rs   = ranks_[r];
                     auto& strm = tp_world_.stream(r);
-                    if (auto e = kernels::embed_lookup_repacked(
+                    if (auto e = embed_tokens(
                             strm, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                         return e;
                     }
@@ -8951,6 +8984,10 @@ void MuseGlimmerRunner::rebuild_kv_fingerprint() {
     th.update_u32_le(spec_.loop_config.loop_count);
     th.update_u8(static_cast<uint8_t>(spec_.loop_config.kv_mode));
     th.update_u64_le(loop_adapter_hash_);
+    if (lora_adapter_ != nullptr) {
+        th.update(std::string_view("lora"));
+        th.update_u64_le(lora_adapter_->content_hash());
+    }
     {
         uint32_t mix_bits = 0u;
         std::memcpy(&mix_bits, &spec_.loop_config.input_mix_alpha, sizeof(uint32_t));
