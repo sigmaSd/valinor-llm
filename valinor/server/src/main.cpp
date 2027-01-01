@@ -38,6 +38,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
+#include <system_error>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -2390,6 +2392,25 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             for (std::string line; std::getline(status, line);) {
                 if (line.rfind("RssAnon:", 0) == 0 || line.rfind("RssShmem:", 0) == 0) {
                     host_kib += std::strtod(line.c_str() + line.find(':') + 1, nullptr);
+                }
+            }
+            // And what the card's driver holds of it for this process (GTT), which isn't in the above: with
+            // HSA_USERPTR_FOR_PAGED_MEM=0 nearly all of it is there. Two files may be of one client: once each.
+            std::set<std::string> clients;
+            std::error_code       ec;
+            for (std::filesystem::directory_iterator it("/proc/self/fdinfo", ec), end; !ec && it != end; it.increment(ec)) {
+                std::ifstream info(it->path());
+                std::string   client;
+                double        gtt_kib = 0.0;
+                for (std::string line; std::getline(info, line);) {
+                    if (line.rfind("drm-client-id:", 0) == 0) {
+                        client = line.substr(line.find(':') + 1);
+                    } else if (line.rfind("drm-memory-gtt:", 0) == 0) {
+                        gtt_kib = std::strtod(line.c_str() + line.find(':') + 1, nullptr);
+                    }
+                }
+                if (!client.empty() && clients.insert(client).second) {
+                    host_kib += gtt_kib;
                 }
             }
             std::fprintf(stderr, "load_tensors: CPU model buffer size = %.2f MiB\n", host_kib / 1024.0);
