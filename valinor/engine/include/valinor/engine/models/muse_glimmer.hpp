@@ -122,6 +122,7 @@ public:
     [[nodiscard]] const LoopAdapter& loop_adapter() const noexcept { return loop_adapter_; }
     [[nodiscard]] LoraTpShardPlan build_lora_tp_shard_plan() const override;
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
+    [[nodiscard]] uint32_t         max_batch_tokens() const noexcept override { return max_batch_tokens_; }
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
     }

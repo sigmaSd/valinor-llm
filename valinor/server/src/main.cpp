@@ -2161,7 +2161,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             rank_devs.push_back(rank0_device_id);
         }
         const uint32_t max_lora_T = std::max<uint32_t>(
-            lcfg.max_prefill_chunk,
+            std::max<uint32_t>(lcfg.max_prefill_chunk, runner->max_batch_tokens()),
             std::max<uint32_t>(lcfg.max_parallel_slots, 32u));
         const auto shard_plan = runner->build_lora_tp_shard_plan();
         const engine::LoraTpShardPlan* plan_ptr =

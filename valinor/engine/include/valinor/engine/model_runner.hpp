@@ -533,6 +533,8 @@ public:
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
     [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
     [[nodiscard]] virtual uint32_t         world_size() const noexcept { return 1u; }
+    // The most tokens one forward pass takes, which load() may raise above max_prefill_chunk (0 = as configured).
+    [[nodiscard]] virtual uint32_t         max_batch_tokens() const noexcept { return 0u; }
 };
 
 // ---------------------------------------------------------------------------
