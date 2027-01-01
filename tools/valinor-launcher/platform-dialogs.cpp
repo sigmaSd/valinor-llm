@@ -71,6 +71,8 @@ std::string valinor_dialog_open_file(const std::string & title, const std::strin
     }
     if (filter_kind == "bin") {
         ofn.lpstrFilter = L"Vocab / Binary Files (*.bin)\0*.bin\0All Files (*.*)\0*.*\0";
+    } else if (filter_kind == "lora") {
+        ofn.lpstrFilter = L"LoRA Adapters (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0";
     } else if (filter_kind == "gguf") {
         ofn.lpstrFilter = L"GGUF Models (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0";
     } else {
@@ -201,6 +203,8 @@ std::string valinor_dialog_open_file(const std::string & title, const std::strin
         std::string cmd = "zenity --file-selection --title=" + shell_quote(title);
         if (filter_kind == "gguf") {
             cmd += " --file-filter='GGUF Models | *.gguf' --file-filter='All files | *'";
+        } else if (filter_kind == "lora") {
+            cmd += " --file-filter='LoRA Adapters | *.gguf' --file-filter='All files | *'";
         } else if (filter_kind == "bin") {
             cmd += " --file-filter='Vocab Files | *.bin' --file-filter='All files | *'";
         }
@@ -215,6 +219,7 @@ std::string valinor_dialog_open_file(const std::string & title, const std::strin
     if (has_cmd("kdialog")) {
         std::string start = initial_dir.empty() ? "." : initial_dir;
         std::string filt = (filter_kind == "gguf") ? "*.gguf|GGUF Models"
+                         : (filter_kind == "lora") ? "*.gguf|LoRA Adapters"
                          : (filter_kind == "bin")  ? "*.bin|Vocab Files"
                                                    : "*|All Files";
         std::string cmd = "kdialog --getopenfilename " + shell_quote(start) + " " + shell_quote(filt)

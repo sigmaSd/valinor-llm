@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "valinor/core/gguf.hpp"
+#include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kernels/tp_sampler.hpp"
@@ -16,6 +17,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <vector>
@@ -160,8 +163,7 @@ TEST_CASE("WP1.7 build_dfs_draft_tree: DFS Ordering, Primary Spine 0..k, Tree Ma
         const uint32_t p = static_cast<uint32_t>(tree.parents[i]);
         CHECK(tree.depths[i] == tree.depths[p] + 1u);
         CHECK(tree.tree_masks[i] == (tree.tree_masks[p] | (1u << i)));
-        CHECK(tree.draft_probs[i] > 0.0f);
-        CHECK(tree.draft_probs[i] <= 1.0f);
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
     }
     // Padded slots n_nodes..15 must be zero-masked
     for (uint32_t i = tree.n_nodes; i < 16u; ++i) {
@@ -299,6 +301,9 @@ TEST_CASE("WP1.7 SuffixDrafter: Exact N-Gram Matching, Longest-Match, Rollback, 
     CHECK(tree.tokens[2] == 78);
     CHECK(tree.tokens[3] == 79);
     CHECK(tree.tokens[4] == 80);
+    for (uint32_t i = 0u; i < tree.n_nodes; ++i) {
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+    }
 
     // Virtual trailing anchor (not yet in history) also matches!
     const std::vector<int32_t> p2 = {11, 12, 13, 14, 15, 16, 99, 11, 12};
@@ -1182,3 +1187,121 @@ TEST_CASE("WP1.7 Zone 1 Edge Cases: TreeBuilder Tie-Breaks, Suffix Limits, XGram
         }
     }
 }
+
+TEST_CASE("WP 2.2B load_draft_vocab_file: Valid Binary Table & Corrupt/Bounds Rejections") {
+    const auto dir = std::filesystem::temp_directory_path() / "valinor_test_draft_vocab_wp22b";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    RealFileSystem io;
+    // 1. Valid int32 binary vocab table
+    {
+        const auto p = dir / "valid_vocab.bin";
+        const std::vector<int32_t> ids = {0, 5, 42, 511};
+        std::vector<uint8_t> raw(ids.size() * sizeof(int32_t));
+        std::memcpy(raw.data(), ids.data(), raw.size());
+        REQUIRE(io.write_all(p, raw).ok());
+
+        auto r = load_draft_vocab_file(p, &io);
+        REQUIRE(r.ok());
+        CHECK(r.value() == ids);
+
+        auto r_def = load_draft_vocab_file(p);
+        REQUIRE(r_def.ok());
+        CHECK(r_def.value() == ids);
+    }
+
+    // 2. Missing file, empty file, misaligned size, negative token ID
+    {
+        CHECK_FALSE(load_draft_vocab_file(dir / "missing.bin", &io).ok());
+
+        const auto p_empty = dir / "empty.bin";
+        const std::vector<uint8_t> empty_bytes;
+        REQUIRE(io.write_all(p_empty, empty_bytes).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_empty, &io).ok());
+
+        const auto p_align = dir / "misaligned.bin";
+        const std::vector<uint8_t> bad_bytes = {1u, 2u, 3u, 4u, 5u};
+        REQUIRE(io.write_all(p_align, bad_bytes).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_align, &io).ok());
+
+        const auto p_neg = dir / "neg.bin";
+        const std::vector<int32_t> neg_ids = {1, -3, 7};
+        std::vector<uint8_t> raw(neg_ids.size() * sizeof(int32_t));
+        std::memcpy(raw.data(), neg_ids.data(), raw.size());
+        REQUIRE(io.write_all(p_neg, raw).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_neg, &io).ok());
+    }
+
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("DraftTree::prune_excluded_tokens prunes EOG nodes & subtrees cleanly") {
+    using valinor::engine::DraftTree;
+
+    // 1. Empty excluded list or root-only tree is a no-op
+    {
+        const std::array<int32_t, 3> ch = {10, 20, 30};
+        DraftTree t = DraftTree::make_chain(ch);
+        t.prune_excluded_tokens({});
+        CHECK(t.n_nodes == 3u);
+
+        const std::array<int32_t, 1> single = {99};
+        DraftTree t1 = DraftTree::make_chain(single);
+        const std::array<int32_t, 1> ex = {99};
+        t1.prune_excluded_tokens(ex);
+        CHECK(t1.n_nodes == 1u);
+        CHECK(t1.tokens[0] == 99);
+    }
+
+    // 2. Non-matching excluded list leaves tree intact
+    {
+        const std::array<int32_t, 4> ch = {10, 20, 30, 40};
+        DraftTree t = DraftTree::make_chain(ch);
+        const std::array<int32_t, 2> ex = {2, 151645};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 4u);
+        CHECK(t.tokens[3] == 40);
+    }
+
+    // 3. Branching DFS tree: prune mid-chain EOG + descendants while remapping surviving sibling subtree
+    //    0(root=10) -> 1(20) -> 2(EOG=2) -> 3(30)
+    //               -> 4(40) -> 5(50)
+    {
+        DraftTree t{};
+        t.n_nodes = 6u;
+        t.pad_to  = 8u;
+        t.tokens      = {10, 20, 2, 30, 40, 50};
+        t.parents     = {-1, 0,  1,  2,  0,  4};
+        t.draft_probs = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        REQUIRE(t.finalize_and_validate().ok());
+
+        const std::array<int32_t, 1> ex = {2};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 4u);
+        CHECK(t.tokens[0] == 10);
+        CHECK(t.tokens[1] == 20);
+        CHECK(t.tokens[2] == 40);
+        CHECK(t.tokens[3] == 50);
+        CHECK(t.parents[0] == -1);
+        CHECK(t.parents[1] == 0);
+        CHECK(t.parents[2] == 0);
+        CHECK(t.parents[3] == 2);
+        CHECK(t.depths[3] == 2u);
+        CHECK(t.tree_masks[3] == ((1u << 0u) | (1u << 2u) | (1u << 3u)));
+        CHECK(t.finalize_and_validate().ok());
+    }
+
+    // 4. Root child is EOG -> collapses cleanly to root-only (n_nodes == 1)
+    {
+        const std::array<int32_t, 3> ch = {10, 2, 30};
+        DraftTree t = DraftTree::make_chain(ch);
+        const std::array<int32_t, 1> ex = {2};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 1u);
+        CHECK(t.tokens[0] == 10);
+        CHECK(t.finalize_and_validate().ok());
+    }
+}
+

@@ -691,6 +691,16 @@ public:
         free_seq_calls.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    void set_active_lora_fingerprint(uint64_t fingerprint) noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        kv_fp_.lora_fingerprint = fingerprint;
+    }
+
+    [[nodiscard]] uint64_t active_lora_fingerprint() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return kv_fp_.lora_fingerprint;
+    }
+
     [[nodiscard]] engine::kv::KvCacheFingerprint kv_cache_fingerprint() const override {
         std::lock_guard<std::mutex> lk(mu_);
         return kv_fp_;
@@ -797,9 +807,11 @@ public:
     [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override {
         std::lock_guard<std::mutex> lk(mu_);
         const size_t aligned = (tokens.size() / 16u) * 16u;
-        for (auto& [toks, pinned] : vram_prefixes_) {
-            if (toks.size() == aligned && std::equal(toks.begin(), toks.end(), tokens.begin())) {
-                pinned = false;
+        for (auto& entry : vram_prefixes_) {
+            if (entry.lora_fp == kv_fp_.lora_fingerprint &&
+                entry.tokens.size() == aligned &&
+                std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin())) {
+                entry.pinned = false;
             }
         }
         return core::Status::Ok();
@@ -936,13 +948,22 @@ public:
     std::atomic<bool>     last_moe_shadow_patch{false};
 
 private:
+    struct MockVramPrefix {
+        uint64_t             lora_fp = 0ull;
+        std::vector<int32_t> tokens;
+        bool                 pinned  = false;
+    };
+
     uint32_t match_vram_prefix_locked(std::span<const int32_t> tokens) const noexcept {
         if (tokens.size() <= 16u || vram_prefixes_.empty()) {
             return 0u;
         }
         uint32_t best = 0u;
-        for (const auto& [cached, pinned] : vram_prefixes_) {
-            (void)pinned;
+        for (const auto& entry : vram_prefixes_) {
+            if (entry.lora_fp != kv_fp_.lora_fingerprint) {
+                continue;
+            }
+            const auto& cached = entry.tokens;
             const size_t lim = std::min(cached.size(), tokens.size());
             size_t i = 0u;
             while (i < lim && cached[i] == tokens[i]) {
@@ -963,15 +984,18 @@ private:
         if (aligned_tokens.size() < 16u) {
             return;
         }
-        for (auto& [toks, p] : vram_prefixes_) {
-            if (toks.size() == aligned_tokens.size() &&
-                std::equal(toks.begin(), toks.end(), aligned_tokens.begin())) {
-                p = p || pinned;
+        for (auto& entry : vram_prefixes_) {
+            if (entry.lora_fp == kv_fp_.lora_fingerprint &&
+                entry.tokens.size() == aligned_tokens.size() &&
+                std::equal(entry.tokens.begin(), entry.tokens.end(), aligned_tokens.begin())) {
+                entry.pinned = entry.pinned || pinned;
                 return;
             }
         }
-        vram_prefixes_.emplace_back(
-            std::vector<int32_t>(aligned_tokens.begin(), aligned_tokens.end()), pinned);
+        vram_prefixes_.push_back(MockVramPrefix{
+            kv_fp_.lora_fingerprint,
+            std::vector<int32_t>(aligned_tokens.begin(), aligned_tokens.end()),
+            pinned});
         prompt_cache_entries_ = static_cast<uint64_t>(vram_prefixes_.size());
     }
     static bool bitmask_allows(std::span<const uint32_t> mask, int32_t tok_id) noexcept {
@@ -1052,7 +1076,7 @@ private:
     std::unordered_map<uint32_t, uint32_t>             seq_lens_;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
     std::unordered_map<uint32_t, bool>                 seq_allow_prefix_;
-    std::vector<std::pair<std::vector<int32_t>, bool>> vram_prefixes_;
+    std::vector<MockVramPrefix>                        vram_prefixes_;
     std::vector<std::pair<uint32_t, uint32_t>>         exported_prefix_snapshots_;
     engine::kv::KvCacheFingerprint                     kv_fp_{};
     std::vector<float>                    last_logits_;

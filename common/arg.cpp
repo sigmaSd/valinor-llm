@@ -13,6 +13,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1370,6 +1371,31 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     fields.push_back(std::move(field));
 
     return fields;
+}
+
+// Split a "FNAME:SCALE" entry on the last colon so Windows drive letters
+// (e.g. "C:\Models\lora_win.gguf:0.65") and paths containing ':' parse cleanly.
+static std::pair<std::string, float> parse_scaled_fname(const std::string & item, const char * err_msg) {
+    const size_t pos = item.rfind(':');
+    if (pos == std::string::npos || pos == 0 || pos + 1 >= item.size()) {
+        throw std::invalid_argument(err_msg);
+    }
+    const std::string fname     = item.substr(0, pos);
+    const std::string scale_str = item.substr(pos + 1);
+    if (std::isspace(static_cast<unsigned char>(scale_str.front()))) {
+        throw std::invalid_argument(err_msg);
+    }
+    size_t consumed = 0;
+    float  scale    = 0.0f;
+    try {
+        scale = std::stof(scale_str, &consumed);
+    } catch (const std::exception &) {
+        throw std::invalid_argument(err_msg);
+    }
+    if (consumed != scale_str.size() || !std::isfinite(scale)) {
+        throw std::invalid_argument(err_msg);
+    }
+    return { fname, scale };
 }
 
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
@@ -3163,11 +3189,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("lora-scaled format: FNAME:SCALE");
-                }
-                params.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
+                auto [fname, scale] = parse_scaled_fname(item, "lora-scaled format: FNAME:SCALE");
+                params.lora_adapters.push_back({ std::move(fname), scale, "", "", nullptr });
             }
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
@@ -3187,11 +3210,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values (format: FNAME:SCALE,...)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
-                }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                auto [fname, scale] = parse_scaled_fname(item, "control-vector-scaled format: FNAME:SCALE");
+                params.control_vectors.push_back({ scale, std::move(fname) });
             }
         }
     ));
@@ -5034,4 +5054,107 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     //     "in server router mode, do not unload this model if models_max is exceeded",
     //     [](common_params &) { /* unused */ }
     // ).set_preset_only());
+}
+
+// Self-test hooks exported from llama-common so valinor-launcher --self-test can verify
+// Classic --lora-scaled / --control-vector-scaled parsing via GetProcAddress without adding
+// any eager DLL import on llama.dll / ggml-hip.dll.
+extern "C" bool valinor_classic_verify_scaled_lora_arg(
+        const char * arg_value,
+        int expected_count,
+        const char * const * expected_paths,
+        const float * expected_scales);
+extern "C" bool valinor_classic_verify_scaled_lora_negative_cases(void);
+
+extern "C" bool valinor_classic_verify_scaled_lora_arg(
+        const char * arg_value,
+        int expected_count,
+        const char * const * expected_paths,
+        const float * expected_scales) {
+    if (!arg_value || expected_count < 0 || (expected_count > 0 && (!expected_paths || !expected_scales))) {
+        return false;
+    }
+    common_params parsed;
+    std::vector<std::string> argv_s = { "llama-server", "--lora-scaled", std::string(arg_value) };
+    std::vector<char *> argv_p;
+    argv_p.reserve(argv_s.size());
+    for (auto & s : argv_s) {
+        argv_p.push_back(const_cast<char *>(s.data()));
+    }
+    if (!common_params_parse(static_cast<int>(argv_p.size()), argv_p.data(), parsed, LLAMA_EXAMPLE_SERVER)) {
+        return false;
+    }
+    if (static_cast<int>(parsed.lora_adapters.size()) != expected_count) {
+        return false;
+    }
+    for (int i = 0; i < expected_count; ++i) {
+        if (!expected_paths[i] ||
+            parsed.lora_adapters[i].path != expected_paths[i] ||
+            std::fabs(parsed.lora_adapters[i].scale - expected_scales[i]) >= 1e-5f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+extern "C" bool valinor_classic_verify_scaled_lora_negative_cases(void) {
+    // Verify --control-vector-scaled also preserves Windows drive letters.
+    {
+        common_params cvec_p;
+        std::vector<std::string> argv_s = { "llama-server", "--control-vector-scaled", "C:\\Models\\cvec_win.gguf:0.5" };
+        std::vector<char *> argv_p;
+        argv_p.reserve(argv_s.size());
+        for (auto & s : argv_s) {
+            argv_p.push_back(const_cast<char *>(s.data()));
+        }
+        if (!common_params_parse(static_cast<int>(argv_p.size()), argv_p.data(), cvec_p, LLAMA_EXAMPLE_SERVER) ||
+            cvec_p.control_vectors.size() != 1 ||
+            cvec_p.control_vectors[0].fname != "C:\\Models\\cvec_win.gguf" ||
+            std::fabs(cvec_p.control_vectors[0].strength - 0.5f) >= 1e-5f) {
+            return false;
+        }
+    }
+
+    // Verify malformed --lora-scaled inputs are cleanly rejected via std::invalid_argument.
+    common_params neg_p;
+    auto ctx = common_params_parser_init(neg_p, LLAMA_EXAMPLE_SERVER);
+    const common_arg * lora_scaled_opt = nullptr;
+    for (const auto & opt : ctx.options) {
+        for (const char * a : opt.args) {
+            if (std::strcmp(a, "--lora-scaled") == 0) {
+                lora_scaled_opt = &opt;
+                break;
+            }
+        }
+        if (lora_scaled_opt) break;
+    }
+    if (!lora_scaled_opt || !lora_scaled_opt->handler_string) {
+        return false;
+    }
+    const std::vector<std::string> bad_specs = {
+        "C:\\Models\\lora_win.gguf",
+        "C:\\Models\\lora_win.gguf:",
+        ":0.65",
+        "lora_win.gguf",
+        "C:\\Models\\lora_win.gguf:abc",
+        "C:\\Models\\lora_win.gguf:0.65xyz",
+        "C:\\Models\\lora_win.gguf:nan",
+        "C:\\Models\\lora_win.gguf:inf",
+        "C:\\Models\\lora_win.gguf: 0.65",
+    };
+    for (const auto & bad : bad_specs) {
+        bool threw = false;
+        try {
+            common_params tmp_p;
+            lora_scaled_opt->handler_string(tmp_p, bad);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        } catch (...) {
+            threw = false;
+        }
+        if (!threw) {
+            return false;
+        }
+    }
+    return true;
 }

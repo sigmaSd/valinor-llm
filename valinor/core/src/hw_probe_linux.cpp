@@ -227,11 +227,10 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
             g.arch               = classify_gfx_version(g.gfx_target_version);
 
             // Container passthrough guard: check actual R/W access to /dev/dri/renderD*.
+            // Keep inaccessible KFD nodes with render_accessible = false so Autopilot's
+            // actionable LXC /dev/dri permission diagnostic fires when no render node is usable.
             const std::string dev_node = "/dev/dri/renderD" + std::to_string(g.drm_render_minor);
             g.render_accessible = (access(dev_node.c_str(), R_OK | W_OK) == 0);
-            if (!g.render_accessible) {
-                continue;
-            }
 
             const std::string sys_dev = "/sys/class/drm/renderD" + std::to_string(g.drm_render_minor) + "/device";
             g.pci_device_id = parse_hex_u32_file(sys_dev + "/device");
@@ -256,6 +255,9 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
     }
 
     std::sort(nodes.begin(), nodes.end(), [](const RawKfdNode& a, const RawKfdNode& b) {
+        if (a.info.render_accessible != b.info.render_accessible) {
+            return a.info.render_accessible; // Accessible GPUs first to match ROCm/HIP ordinals
+        }
         return a.node_id < b.node_id;
     });
 
@@ -326,7 +328,7 @@ Result<HealthReading> probe_os_health() {
                         double temp_c = static_cast<double>(milli_c) / 1000.0;
                         if (temp_c > 0.0 && temp_c < 150.0) {
                             // Calibrate AMD RDNA hwmon sensors to edge-equivalent thermal margin
-                            // (edge: 0 C [soft 92 C], junction/hotspot: -20 C [soft 112 C], mem: -20 C [soft 112 C]).
+                            // (edge: 0 C [soft 92 C], junction/hotspot: -24 C [soft 116 C], mem: -20 C [soft 112 C]).
                             const std::string label_path =
                                 hpath + "/" + fname.substr(0, fname.size() - 6) + "_label";
                             std::string label;

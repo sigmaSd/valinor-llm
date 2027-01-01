@@ -251,7 +251,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
 
     const uint32_t n_block = pid_m << 7u;
     const uint32_t t_block = pid_n << 7u;
-    const uint32_t k_tiles = K >> 8u;
+    const uint32_t k_tiles = (K + 255u) >> 8u;
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t wid  = tid >> 5u;
@@ -284,7 +284,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
                                    : nullptr;
 
-    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t total_sb   = K >> 5u;
     const uint32_t t_g_load   = t_block + w_r;
     const uint8_t* x_row_ptr  = nullptr;
     const uint8_t* x_blk_base = nullptr;
@@ -619,7 +619,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
 
     const uint32_t n_block = pid_m << 6u;
     const uint32_t t_block = pid_n << 7u;
-    const uint32_t k_tiles = K >> 8u;
+    const uint32_t k_tiles = (K + 255u) >> 8u;
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t wid  = tid >> 5u;
@@ -661,7 +661,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     const uint32_t ws0 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 0u);
     const uint32_t ws1 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 1u);
 
-    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t total_sb   = K >> 5u;
     const uint32_t x_r        = tid >> 1u; // 0..127
     const uint32_t x_seg      = tid & 1u;  // 0..1
     const uint32_t xs0        = gfx12_fp8_swiz8(x_r, x_seg * 2u + 0u);
@@ -1033,7 +1033,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
                                    : nullptr;
 
-    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t total_sb   = K >> 5u;
     const uint32_t t_g_load   = t_block + w_r;
     const uint8_t* x_row_ptr  = nullptr;
     const uint8_t* x_blk_base = nullptr;
@@ -1054,9 +1054,8 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
 
     const uint32_t mid_kt   = wave_uniform_u32(k_tiles >> 1u);
     const uint32_t kt_start = wave_uniform_u32((split_mode == 2u) ? mid_kt : 0u);
-    const uint32_t kt_end   = wave_uniform_u32((split_mode == 1u) ? mid_kt : k_tiles);
     const uint32_t sb_start = wave_uniform_u32(kt_start << 3u);
-    const uint32_t sb_end   = wave_uniform_u32(kt_end << 3u);
+    const uint32_t sb_end   = wave_uniform_u32((split_mode == 1u) ? (mid_kt << 3u) : total_sb);
 
     const uint8_t* tp = w_valid
                             ? (w_base + static_cast<size_t>(kt_start) * Trait::kTileBytes)
@@ -1312,7 +1311,7 @@ inline core::Status launch_gemm_f32_gfx12_fp8_impl(
     const float inv_ws  = 1.0f / w_scale;
     const dim3  grid((W.rows + 127u) / 128u, (T + 127u) / 128u);
     const dim3  block(256u);
-    const bool  tiled   = is_gfx12_tiled_act_enabled();
+    const bool  tiled   = is_gfx12_tiled_act_enabled() && ((W.cols & 255u) == 0u);
     if (tiled) {
         if (accumulate) {
             hipLaunchKernelGGL(
@@ -1365,7 +1364,7 @@ inline core::Status launch_gemm_f16_gfx12_fp8_impl(
     const float inv_ws  = 1.0f / w_scale;
     const dim3  grid((W.rows + 127u) / 128u, (T + 127u) / 128u);
     const dim3  block(256u);
-    const bool  tiled   = is_gfx12_tiled_act_enabled();
+    const bool  tiled   = is_gfx12_tiled_act_enabled() && ((W.cols & 255u) == 0u);
     if (tiled) {
         if (accumulate) {
             hipLaunchKernelGGL(
@@ -1417,7 +1416,7 @@ inline core::Status launch_swiglu_f16_gfx12_fp8_impl(
     const float wu_s   = (Trait::kQuantId == QuantId::FP8 || W_up.fp8_w_scale <= 0.0f) ? 1.0f : W_up.fp8_w_scale;
     const dim3  grid((W_gate.rows + 63u) / 64u, (T + 127u) / 128u);
     const dim3  block(256u);
-    if (is_gfx12_tiled_act_enabled()) {
+    if (is_gfx12_tiled_act_enabled() && ((W_gate.cols & 255u) == 0u)) {
         hipLaunchKernelGGL(
             (k_swiglu_prefill_gfx12_fp8_64x128<Trait, true>),
             grid, block, 0, stream.native_handle(),
@@ -1467,7 +1466,7 @@ inline core::Status launch_qkvg_f16_gfx12_fp8_impl(
     const dim3 grid = use_strag
                           ? dim3(n_total + (n_total - pack.fp8_split_base_tile), 1u)
                           : dim3(pack.total_pref128_tiles, grid_y);
-    if (is_gfx12_tiled_act_enabled()) {
+    if (is_gfx12_tiled_act_enabled() && ((pack.K & 255u) == 0u)) {
         hipLaunchKernelGGL(
             (k_qkvg_prefill_gfx12_fp8_128x128<Trait, true>),
             grid, dim3(256u), 0, stream.native_handle(),

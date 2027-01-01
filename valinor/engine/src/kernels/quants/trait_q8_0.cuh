@@ -99,6 +99,26 @@ struct TraitQ8_0 {
         decode_u4_int8_f16((half_idx == 0u) ? c.q0 : c.q1, c.d, out);
     }
 
+    struct Raw16 {
+        uint4 raw{};
+    };
+
+    __device__ static __forceinline__ Raw16 prefetch_raw_16(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        return Raw16{payload[chunk16 * 32u + lane]};
+    }
+
+    __device__ static __forceinline__ void decode_raw_16_f16(
+        const Raw16& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        _Float16 out[16]) {
+        decode_u4_int8_f16(raw.raw, get_sb_scale(h, chunk16 >> 1u), out);
+    }
+
     __device__ static __forceinline__ void decode_16_f16(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -143,6 +163,9 @@ struct TraitQ8_0 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const float d = get_sb_scale(h, sb);
             float sum_qx = 0.0f;
             #pragma unroll

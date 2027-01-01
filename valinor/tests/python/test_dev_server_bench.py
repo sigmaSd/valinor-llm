@@ -223,19 +223,25 @@ class _MockValinorHandler(http.server.BaseHTTPRequestHandler):
                 if prev > 0 and not cfg.inject_phase4_warm_miss:
                     cached_tokens = max(16, int(len(sys_text) / 4.0) - 16)
                 cfg.seen_system_prefixes[sys_text] = prev + 1
-            elif cache_prompt and messages and messages[0].get("role") == "user":
-                first_u = str(messages[0].get("content", ""))
-                prev_c = cfg.seen_chat_first_msgs.get(first_u, 0)
+            elif cache_prompt and messages and messages[0].get("role") in ("system", "user"):
+                first_m = str(messages[0].get("content", ""))
+                prev_c = cfg.seen_chat_first_msgs.get(first_m, 0)
                 if prev_c > 0:
                     cached_tokens = max(16, est_prompt_tokens - 16)
-                cfg.seen_chat_first_msgs[first_u] = prev_c + 1
+                cfg.seen_chat_first_msgs[first_m] = prev_c + 1
 
         if not cache_prompt:
             if is_prefill_sweep and cfg.inject_cold_cache_hit_phase2:
                 cached_tokens = 128
             elif (not is_prefill_sweep) and max_tokens_present and req_max_tokens >= 64 and cfg.inject_cold_cache_hit_phase1:
                 cached_tokens = 64
-        elif len(messages) == 1 and (not is_p4_shared) and max_tokens_present and req_max_tokens >= 64 and cfg.inject_cold_cache_hit_phase1:
+        elif (
+            (len(messages) == 1 or (len(messages) == 2 and messages[0].get("role") == "system"))
+            and (not is_p4_shared)
+            and max_tokens_present
+            and req_max_tokens >= 64
+            and cfg.inject_cold_cache_hit_phase1
+        ):
             cached_tokens = 64
 
         # Synthetic SWA HTTP 503 failure on Phase 4 continuation
@@ -754,7 +760,8 @@ class TestDevServerBench(unittest.TestCase):
             self.assertEqual(chat_rec["turns"][0]["cached_tokens"], 0)
             self.assertTrue(all(t["cached_tokens"] > 0 for t in chat_rec["turns"][1:]))
             self.assertIsNotNone(rep_ag["summary"]["chat_warm_ttft_p50_ms"])
-            self.assertEqual([len(p["messages"]) for p in cfg.recorded_posts[:4]], [1, 3, 5, 7])
+            self.assertEqual([len(p["messages"]) for p in cfg.recorded_posts[:4]], [2, 4, 6, 8])
+            self.assertEqual(cfg.recorded_posts[0]["messages"][0]["role"], "system")
             self.assertTrue(all(p["max_tokens"] == 2048 for p in cfg.recorded_posts))
 
             # 8b. --legacy (no --max-tokens) -> 192, 6 single-turn categories, guard NOT enforced

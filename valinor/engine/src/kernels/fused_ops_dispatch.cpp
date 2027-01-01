@@ -400,6 +400,33 @@ core::Status launch_loop_iter_condition(
 #endif
 }
 
+core::Status launch_swiglu_mul_f16(
+    const runtime::HipStream& stream,
+    void* gate_inout_f16,
+    const void* up_f16,
+    uint64_t count) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_swiglu_mul_f16: invalid HipStream");
+    }
+    if (count == 0u) {
+        return core::Status::Ok();
+    }
+    if (gate_inout_f16 == nullptr || up_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_swiglu_mul_f16: null buffer");
+    }
+    return detail::hip_launch_swiglu_mul_f16(stream, gate_inout_f16, up_f16, count);
+#else
+    (void)stream;
+    (void)gate_inout_f16;
+    (void)up_f16;
+    (void)count;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_swiglu_mul_f16 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status preload_fused_ops_module(const runtime::HipStream& stream) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (!stream.valid()) {

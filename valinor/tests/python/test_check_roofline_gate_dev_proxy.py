@@ -1466,6 +1466,307 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
             self.assertEqual(rc_ge4, 1)
             self.assertIn("mixed_gguf_vs_q4k.prefill_tps", {c["name"] for c in rep_ge4["checks"] if not c["passed"]})
 
+    def test_g2_w1_cascade3_tp2_wall_limits_and_strict_1x_muse_isolation(self) -> None:
+        """G2-W1: cascade3-g2 2x TP permits <=30.0% unprofiled / <=36.0% raw wall (active strictly <=15.0%),
+        while keeping 1x Cascade-3 and muse-g1c/muse-g1d strictly at 18.5% / 23.0%."""
+        def _write_trace(
+            path: pathlib.Path,
+            agents: Tuple[str, ...],
+            active_nc_ns: int,
+            compute_ns: int,
+            idle_ns: int,
+            steps: int = 200,
+        ) -> None:
+            marker_ns = 50_000
+            rem_nc = active_nc_ns - marker_ns
+            nc_per = rem_nc // 4
+            nc_last = rem_nc - 3 * nc_per
+            gemm_ns = compute_ns // 20
+            gemm_last = compute_ns - 19 * gemm_ns
+            gap_base = idle_ns // 25
+            gap_rem = idle_ns - 25 * gap_base
+            rows = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
+            for a_idx, agent in enumerate(agents):
+                t_ns = a_idx * 40_000
+                for _ in range(steps):
+                    for gi in range(10):
+                        rows.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + gemm_ns},0")
+                        t_ns += gemm_ns + gap_base
+                    rows.append(f'{agent},"k_vtopk_block_pass<false, true>",{t_ns},{t_ns + marker_ns},0')
+                    t_ns += marker_ns + gap_base + gap_rem
+                    for gi in range(10, 20):
+                        dur = gemm_last if gi == 19 else gemm_ns
+                        rows.append(f"{agent},k_mamba2_ssm_scan_tree,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+                    for ni in range(4):
+                        dur = nc_last if ni == 3 else nc_per
+                        rows.append(f"{agent},k_mamba2_gated_group_rmsnorm,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 1. cascade3-g2 2x TP at 14.25% active / 28.60% unprofiled / 34.14% raw profiled -> PASS!
+            tp2_ok = p / "c3_tp2_ok.csv"
+            _write_trace(tp2_ok, ("Agent 1", "Agent 2"), 1_027_852, 6_185_148, 2_179_000)
+
+            rc_unprof_ok, rep_unprof_ok = crg.run_gate(
+                {"preset": "cascade3-g2", "rocprof_csv": [str(tp2_ok)], "rocprof_bare_step_ms": 8.662}
+            )
+            self.assertEqual(rc_unprof_ok, 0, [c for c in rep_unprof_ok["checks"] if not c["passed"]])
+            s_ok = rep_unprof_ok["rocprofv3"]["csv"][0]
+            self.assertAlmostEqual(s_ok["non_gemm_non_fa_pct"], 14.25, delta=0.15)
+            self.assertAlmostEqual(s_ok["unprofiled_wall_pct"], 28.60, delta=0.15)
+            self.assertEqual(s_ok["wall_limit_pct"], 30.0)
+            self.assertEqual(s_ok["wall_limit_scope"], "tp_multi_gpu")
+            wall_chk = [c for c in rep_unprof_ok["checks"] if c["name"].endswith(".non_gemm_non_fa_wall_pct")][0]
+            self.assertIn("G2-W1", wall_chk["detail"])
+
+            # Also passes raw profiled at 34.14% <= 36.0% (without --rocprof-bare-step-ms)
+            rc_raw_ok, rep_raw_ok = crg.run_gate({"preset": "cascade3-g2", "rocprof_csv": [str(tp2_ok)]})
+            self.assertEqual(rc_raw_ok, 0, [c for c in rep_raw_ok["checks"] if not c["passed"]])
+            self.assertEqual(rep_raw_ok["rocprofv3"]["csv"][0]["wall_limit_pct"], 36.0)
+
+            # 2. cascade3-g2 2x TP at 30.50% unprofiled (> 30.0% G2-W1) -> FAIL!
+            rc_unprof_fail, rep_unprof_fail = crg.run_gate(
+                {"preset": "cascade3-g2", "rocprof_csv": [str(tp2_ok)], "rocprof_bare_step_ms": 8.900}
+            )
+            self.assertEqual(rc_unprof_fail, 1)
+            self.assertAlmostEqual(rep_unprof_fail["rocprofv3"]["csv"][0]["unprofiled_wall_pct"], 30.50, delta=0.15)
+            self.assertIn(
+                f"rocprof_csv[{tp2_ok.name}].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_unprof_fail["checks"] if not c["passed"]},
+            )
+
+            # 3. cascade3-g2 2x TP at 15.50% active (> 15.0% strict active, even with 28.55% wall <= 30.0%) -> FAIL!
+            tp2_act_fail = p / "c3_tp2_act_fail.csv"
+            _write_trace(tp2_act_fail, ("Agent 1", "Agent 2"), 1_118_015, 6_094_985, 2_000_000)
+            rc_act_fail, rep_act_fail = crg.run_gate(
+                {"preset": "cascade3-g2", "rocprof_csv": [str(tp2_act_fail)], "rocprof_bare_step_ms": 8.530}
+            )
+            self.assertEqual(rc_act_fail, 1)
+            self.assertAlmostEqual(rep_act_fail["rocprofv3"]["csv"][0]["non_gemm_non_fa_pct"], 15.50, delta=0.15)
+            failed_act = {c["name"] for c in rep_act_fail["checks"] if not c["passed"]}
+            self.assertIn(f"rocprof_csv[{tp2_act_fail.name}].non_gemm_non_fa_pct", failed_act)
+            self.assertNotIn(f"rocprof_csv[{tp2_act_fail.name}].non_gemm_non_fa_wall_pct", failed_act)
+
+            # 4. cascade3-g2 2x TP raw profiled at 37.0% (> 36.0% G2-W1) -> FAIL!
+            tp2_raw_fail = p / "c3_tp2_raw_fail.csv"
+            _write_trace(tp2_raw_fail, ("Agent 1", "Agent 2"), 1_027_852, 6_185_148, 2_607_000)
+            rc_raw_fail, rep_raw_fail = crg.run_gate({"preset": "cascade3-g2", "rocprof_csv": [str(tp2_raw_fail)]})
+            self.assertEqual(rc_raw_fail, 1)
+            self.assertGreater(rep_raw_fail["rocprofv3"]["csv"][0]["raw_profiled_wall_pct"], 36.0)
+            self.assertIn(
+                f"rocprof_csv[{tp2_raw_fail.name}].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_raw_fail["checks"] if not c["passed"]},
+            )
+
+            # 5. cascade3-g2 1x (single Agent 1) stays strictly <= 18.5% unprofiled / <= 23.0% raw profiled!
+            c3_1x = p / "c3_1x_strict.csv"
+            _write_trace(c3_1x, ("Agent 1",), 735_000, 10_535_000, 2_058_000)  # 6.52% active, 20.95% raw
+            rc_1x_ok, rep_1x_ok = crg.run_gate(
+                {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x)], "rocprof_bare_step_ms": 12.605}
+            )
+            self.assertEqual(rc_1x_ok, 0, [c for c in rep_1x_ok["checks"] if not c["passed"]])
+            self.assertEqual(rep_1x_ok["rocprofv3"]["csv"][0]["wall_limit_pct"], 18.5)
+            self.assertEqual(rep_1x_ok["rocprofv3"]["csv"][0]["wall_limit_scope"], "default_1x_or_dense")
+
+            rc_1x_fail, rep_1x_fail = crg.run_gate(
+                {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x)], "rocprof_bare_step_ms": 13.350}
+            )
+            self.assertEqual(rc_1x_fail, 1)
+            self.assertGreater(rep_1x_fail["rocprofv3"]["csv"][0]["unprofiled_wall_pct"], 18.5)
+            self.assertLess(rep_1x_fail["rocprofv3"]["csv"][0]["unprofiled_wall_pct"], 30.0)
+            self.assertIn(
+                f"rocprof_csv[{c3_1x.name}].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_1x_fail["checks"] if not c["passed"]},
+            )
+
+            # 6. muse-g1c & muse-g1d remain 100% untouched (28.60% unprofiled & 34.14% raw MUST FAIL on both)!
+            for muse_preset in ("muse-g1c", "muse-g1d"):
+                rc_mu, rep_mu = crg.run_gate(
+                    {"preset": muse_preset, "rocprof_csv": [str(tp2_ok)], "rocprof_bare_step_ms": 8.662}
+                )
+                self.assertEqual(rc_mu, 1, f"{muse_preset} must NOT inherit G2-W1 unprofiled wall limit")
+                self.assertEqual(rep_mu["rocprofv3"]["csv"][0]["wall_limit_pct"], 18.5)
+                rc_mr, rep_mr = crg.run_gate({"preset": muse_preset, "rocprof_csv": [str(tp2_ok)]})
+                self.assertEqual(rc_mr, 1, f"{muse_preset} must NOT inherit G2-W1 raw wall limit")
+                self.assertEqual(rep_mr["rocprofv3"]["csv"][0]["wall_limit_pct"], 23.0)
+
+            # 7. Pre-summarized rocprofv3 JSON under cascade3-g2 also enforces G2-W1 for 2x TP and strict limits for 1x
+            rp_json_ok = p / "c3_tp2_summary_ok.json"
+            rp_json_ok.write_text(
+                json.dumps(
+                    {
+                        "rocprofv3_breakdowns": {
+                            "2x_cascade3_iq4nlm": {
+                                "max_scratch_size_bytes": 0,
+                                "agents": ["Agent 1", "Agent 2"],
+                                "combined_bench": {
+                                    "wall_span_ms": 1000.0,
+                                    "active_union_ms": 768.0,
+                                    "gpu_idle_bubble_ms": 232.0,
+                                    "non_gemm_non_fa_active_ms": 109.44,
+                                    "non_gemm_non_fa_pct": 14.25,
+                                    "unprofiled_wall_pct": 28.60,
+                                    "non_gemm_non_fa_wall_pct": 28.60,
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_j_ok, rep_j_ok = crg.run_gate({"preset": "cascade3-g2", "rocprof_json": str(rp_json_ok)})
+            self.assertEqual(rc_j_ok, 0, [c for c in rep_j_ok["checks"] if not c["passed"]])
+            self.assertTrue(any("G2-W1" in c["detail"] for c in rep_j_ok["checks"]))
+
+            rp_json_bad = p / "c3_tp2_summary_bad.json"
+            bad_doc = json.loads(rp_json_ok.read_text(encoding="utf-8"))
+            bad_doc["rocprofv3_breakdowns"]["2x_cascade3_iq4nlm"]["combined_bench"]["unprofiled_wall_pct"] = 30.50
+            bad_doc["rocprofv3_breakdowns"]["2x_cascade3_iq4nlm"]["combined_bench"]["non_gemm_non_fa_wall_pct"] = 30.50
+            rp_json_bad.write_text(json.dumps(bad_doc), encoding="utf-8")
+            rc_j_fail, rep_j_fail = crg.run_gate({"preset": "cascade3-g2", "rocprof_json": str(rp_json_bad)})
+            self.assertEqual(rc_j_fail, 1)
+            self.assertIn(
+                "rocprof[2x_cascade3_iq4nlm].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_j_fail["checks"] if not c["passed"]},
+            )
+
+    def test_m7_1b_cascade3_quant_presets_and_g2_w4_moe_roofline_note(self) -> None:
+        """M7-1b: cascade3-g2 (Win11 Q3_M >=185), cascade3-g2-iq4nlm (Win11 IQ4_NL_M >=170 & Linux 2x >=285),
+        cascade3-g2-q8 (G2-N1 <=2% vs legacy Q8_0 without 4-bit 285 floor + hardening gates), and G2-W4 tag."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 1. cascade3-g2 enforces win_1x >= 185.0 (Q3_M): 186.0 PASS, 183.0 FAIL
+            win_186 = p / "t2_win_q3m_186.json"
+            _make_synthetic_dev_proxy_json(
+                win_186, decode_tps=186.0, step_ms=15.0, ttft_ms=180.0,
+                prefill_by_depth={1656: 5800.0, 6024: 7100.0, 11984: 7100.0, 23648: 6900.0},
+                wddm_spill_mib=0.0, peak_local_mib=15268.0, dxgi_budget_mib=15419.46,
+            )
+            rc_q3_ok, rep_q3_ok = crg.run_gate(
+                {"preset": "cascade3-g2", "dev_proxy": True, "bb_win_1x": str(win_186)}
+            )
+            self.assertEqual(rc_q3_ok, 0, [c for c in rep_q3_ok["checks"] if not c["passed"]])
+            self.assertTrue(rep_q3_ok["roofline"].get("moe_dense_roofline_skipped"))
+            self.assertIn("[CONCESSION G2-W4, approved 2026-12-31", rep_q3_ok["roofline"].get("moe_roofline_note", ""))
+            moe_chks = [c for c in rep_q3_ok["checks"] if c["name"] == "moe.roofline_scope"]
+            self.assertEqual(len(moe_chks), 1)
+            self.assertTrue(moe_chks[0]["passed"])
+            self.assertIn("[CONCESSION G2-W4, approved 2026-12-31", moe_chks[0]["detail"])
+
+            win_183 = p / "t2_win_q3m_183.json"
+            _make_synthetic_dev_proxy_json(
+                win_183, decode_tps=183.0, step_ms=15.2, ttft_ms=180.0,
+                prefill_by_depth={1656: 5800.0, 6024: 7100.0, 11984: 7100.0, 23648: 6900.0},
+                wddm_spill_mib=0.0, peak_local_mib=15268.0, dxgi_budget_mib=15419.46,
+            )
+            rc_q3_fail, rep_q3_fail = crg.run_gate(
+                {"preset": "cascade3-g2", "dev_proxy": True, "bb_win_1x": str(win_183)}
+            )
+            self.assertEqual(rc_q3_fail, 1)
+            self.assertIn("target.win_1x.decode_tps", {c["name"] for c in rep_q3_fail["checks"] if not c["passed"]})
+
+            # 2. cascade3-g2-iq4nlm enforces win_1x >= 170.0 (172 PASS, 168 FAIL) and linux_2x >= 285.0
+            win_172 = p / "t2_win_iq4_172.json"
+            _make_synthetic_dev_proxy_json(
+                win_172, decode_tps=172.0, step_ms=16.0, ttft_ms=220.0,
+                prefill_by_depth={1656: 5000.0, 6024: 6450.0, 11984: 6450.0, 23648: 6300.0},
+                wddm_spill_mib=0.0, peak_local_mib=15304.0, dxgi_budget_mib=15419.46,
+            )
+            l2_290 = p / "t2_l2_iq4_290.json"
+            _make_synthetic_dev_proxy_json(
+                l2_290, decode_tps=290.0, step_ms=9.5, ttft_ms=58.0,
+                prefill_by_depth={1656: 8900.0, 6024: 9800.0, 11984: 9800.0, 23648: 9400.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_iq_ok, rep_iq_ok = crg.run_gate(
+                {
+                    "preset": "cascade3-g2-iq4nlm",
+                    "dev_proxy": True,
+                    "bb_win_1x": str(win_172),
+                    "bb_linux_2x": str(l2_290),
+                }
+            )
+            self.assertEqual(rc_iq_ok, 0, [c for c in rep_iq_ok["checks"] if not c["passed"]])
+            self.assertIn("CONCESSION G2-W4", rep_iq_ok["roofline"].get("moe_roofline_note", ""))
+
+            win_168 = p / "t2_win_iq4_168.json"
+            _make_synthetic_dev_proxy_json(
+                win_168, decode_tps=168.0, step_ms=16.4, ttft_ms=220.0,
+                prefill_by_depth={1656: 5000.0, 6024: 6450.0, 11984: 6450.0, 23648: 6300.0},
+                wddm_spill_mib=0.0, peak_local_mib=15304.0, dxgi_budget_mib=15419.46,
+            )
+            rc_iq_wfail, rep_iq_wfail = crg.run_gate(
+                {"preset": "cascade3-g2-iq4nlm", "dev_proxy": True, "bb_win_1x": str(win_168)}
+            )
+            self.assertEqual(rc_iq_wfail, 1)
+            self.assertIn("target.win_1x.decode_tps", {c["name"] for c in rep_iq_wfail["checks"] if not c["passed"]})
+
+            l2_280 = p / "t2_l2_iq4_280.json"
+            _make_synthetic_dev_proxy_json(
+                l2_280, decode_tps=280.0, step_ms=9.8, ttft_ms=58.0,
+                prefill_by_depth={1656: 8900.0, 6024: 9800.0, 11984: 9800.0, 23648: 9400.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_iq_l2fail, rep_iq_l2fail = crg.run_gate(
+                {"preset": "cascade3-g2-iq4nlm", "dev_proxy": True, "bb_linux_2x": str(l2_280)}
+            )
+            self.assertEqual(rc_iq_l2fail, 1)
+            self.assertIn("target.linux_2x.decode_tps", {c["name"] for c in rep_iq_l2fail["checks"] if not c["passed"]})
+
+            # 3. cascade3-g2-q8 (G2-N1): 222 t/s Q8_0 PASSES (not compared against 4-bit 285 floor),
+            #    while >2% regression vs legacy Q8_0 (218.1 -> 210.0) FAILS and hardening violations FAIL!
+            l2_q8_ok = p / "t2_l2_q8_ok.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_ok, decode_tps=222.0, step_ms=13.0, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_ok, rep_q8_ok = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_ok)}
+            )
+            self.assertEqual(rc_q8_ok, 0, [c for c in rep_q8_ok["checks"] if not c["passed"]])
+            self.assertNotIn("target.linux_2x.decode_tps", {c["name"] for c in rep_q8_ok["checks"]})
+            leg_q8_chk = [c for c in rep_q8_ok["checks"] if c["name"] == "legacy.linux_2x.decode_tps"][0]
+            self.assertIn("G2-N1", leg_q8_chk["detail"])
+            self.assertIn("CONCESSION G2-W4", rep_q8_ok["roofline"].get("moe_roofline_note", ""))
+
+            l2_q8_slow = p / "t2_l2_q8_slow.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_slow, decode_tps=210.0, step_ms=13.8, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_slow, rep_q8_slow = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_slow)}
+            )
+            self.assertEqual(rc_q8_slow, 1)
+            self.assertIn("legacy.linux_2x.decode_tps", {c["name"] for c in rep_q8_slow["checks"] if not c["passed"]})
+
+            l2_q8_hard_fail = p / "t2_l2_q8_hard_fail.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_hard_fail, decode_tps=222.0, step_ms=13.0, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                cached_tokens_phase1=32, wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_hf, rep_q8_hf = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_hard_fail)}
+            )
+            self.assertEqual(rc_q8_hf, 1)
+            self.assertIn("linux_2x.cold_cache_hygiene", {c["name"] for c in rep_q8_hf["checks"] if not c["passed"]})
+
+            # CLI --preset supports both cascade3-g2-iq4nlm and cascade3-g2-q8 cleanly
+            rc_cli, out_cli, _ = self._run_cli(
+                ["--preset", "cascade3-g2-q8", "--dev-proxy", "--bb-linux-2x", str(l2_q8_ok)]
+            )
+            self.assertEqual(rc_cli, 0)
+            self.assertIn("CONCESSION G2-W4", out_cli)
+            self.assertIn("G2-N1", out_cli)
+
 
 if __name__ == "__main__":
     unittest.main()

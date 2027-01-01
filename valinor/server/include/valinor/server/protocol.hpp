@@ -4,6 +4,8 @@
 #include "valinor/core/result.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -13,8 +15,10 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,13 +64,19 @@ struct InferenceRequest {
     std::vector<std::vector<uint8_t>>          images;
     uint32_t                                   max_tokens               = kUnlimitedMaxTokens;
     engine::spec::ExtendedSamplingConfig       sampling{};
-    bool                                       has_explicit_seed        = false;
+    bool                                       has_explicit_seed             = false;
+    bool                                       has_explicit_reasoning_effort = false;
     std::vector<std::string>                   stop_sequences;
     std::optional<engine::spec::GrammarSpec>   grammar_spec;
     int32_t                                    reasoning_budget_tokens  = -1; // -1=unrestricted, 0=immediate end, >0=cap
     std::optional<uint32_t>                    loop_count_override;
+    bool                                       lora_explicit            = false;
+    std::vector<engine::hooks::ActiveLoraRef>  lora_adapters;
     std::string                                tool_choice              = "auto";
+    std::string                                tool_choice_name;
 };
+
+using GenerationRequest = InferenceRequest;
 
 struct TokenLogprobEntry {
     std::string token;
@@ -145,9 +155,11 @@ struct ModelLoadSpec {
     std::optional<uint32_t>          parallel;
     std::optional<std::string>       kv_k;
     std::optional<std::string>       kv_v;
-    std::optional<bool>              kv_host_sparse;
-    std::optional<uint32_t>          idle_unload_sec;
-    bool                             force = false;
+    std::optional<bool>                     kv_host_sparse;
+    std::optional<uint32_t>                 idle_unload_sec;
+    bool                                    lora_override = false; // true when 'lora' / 'lora_adapters' was supplied (empty => clear)
+    std::vector<engine::hooks::LoraCliSpec> lora_adapters;
+    bool                                    force = false;
 };
 
 struct ModelStatusSnapshot {
@@ -249,9 +261,19 @@ struct ServerMetricsSnapshot {
     uint64_t                  vision_cache_used_bytes          = 0u;
     uint64_t                  vision_cache_budget_bytes        = 0u;
 
+    // Elastic KV dynamic far-tier compression telemetry (M2 Audit C5)
+    uint64_t                  elastic_kv_blocks_downquantized  = 0u;
+    uint64_t                  elastic_kv_bytes_saved           = 0u;
+    uint64_t                  elastic_kv_active_far_blocks     = 0u;
+    uint64_t                  elastic_kv_pressure_events       = 0u;
+
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };
+
+// --- Tool Parameter Schema Extraction for StreamingOutputParser ---
+[[nodiscard]] std::shared_ptr<const ToolParamSchemaMap> extract_tool_param_schemas(
+    const nlohmann::ordered_json& tools);
 
 // --- Pure Request Parsers ---
 [[nodiscard]] core::Result<InferenceRequest> parse_openai_completions_request(
@@ -300,6 +322,68 @@ struct ServerMetricsSnapshot {
     const InferenceResult* final_usage = nullptr);
 
 // --- Control-Plane Parsers & Formatters ---
+// Pure Zone 1 local GGUF path validation & hot-swap preflight (CAT4-R5-H1):
+//   - Syntactic guard rejects empty paths, NUL bytes, and Windows/POSIX UNC/device paths
+//     (\\..., //..., /\..., \/..., \\?\UNC\..., \\.\...) BEFORE any filesystem/SMB syscall.
+//   - Filesystem guard enforces regular-file status and optional canonical --models-dir confinement.
+[[nodiscard]] core::Status validate_local_gguf_path_syntax(
+    std::string_view raw_path,
+    std::string_view field_name = "model");
+
+[[nodiscard]] core::Status validate_local_gguf_path(
+    std::string_view raw_path,
+    const std::filesystem::path& allowed_root = {},
+    std::string_view field_name = "model");
+
+struct HotSwapLoraResolution {
+    std::vector<engine::hooks::LoraCliSpec> effective_loras;
+    std::vector<std::string>                cleared_startup_lora_ids;
+};
+
+[[nodiscard]] core::Result<HotSwapLoraResolution> preflight_model_load_spec(
+    const ModelLoadSpec& spec,
+    std::span<const engine::hooks::LoraCliSpec> startup_loras = {},
+    const std::filesystem::path& allowed_models_dir = {},
+    bool emit_cleared_warnings = true);
+
+// Pure Zone 1 Elastic KV + Autopilot VRAM budget reconciliation (CAT3-R5-M2):
+//   Prevents --elastic-kv from silently promoting auto-selected Q4 KV to Q8 and jumping
+//   +50% over Autopilot's planned KV VRAM budget on tight GPUs.
+struct ElasticKvBudgetInput {
+    engine::kernels::KvDtype kv_k_dtype           = engine::kernels::KvDtype::Q8;
+    engine::kernels::KvDtype kv_v_dtype           = engine::kernels::KvDtype::Q8;
+    bool                     has_explicit_kv_k    = false;
+    bool                     has_explicit_kv_v    = false;
+    uint32_t                 requested_near_tokens = 1024u;
+    uint32_t                 max_ctx              = 4096u;
+    uint32_t                 max_prefill_chunk    = 2048u;
+    uint32_t                 max_parallel_slots   = 1u;
+    uint32_t                 n_full_layers        = 0u;
+    uint32_t                 n_swa_layers         = 0u;
+    uint32_t                 swa_window           = 0u;
+    uint32_t                 rank0_kv_heads       = 0u;
+    uint32_t                 head_dim             = 128u;
+    uint64_t                 spare_vram_bytes     = 0u; // Excess Autopilot headroom above safety margin
+    bool                     enforce_budget       = false;
+};
+
+struct ElasticKvBudgetPlan {
+    bool                       enable_elastic_kv   = false;
+    engine::kernels::KvDtype   resolved_kv_k       = engine::kernels::KvDtype::Q8;
+    engine::kernels::KvDtype   resolved_kv_v       = engine::kernels::KvDtype::Q8;
+    engine::kv::ElasticKvConfig elastic_cfg{};
+    uint64_t                   baseline_kv_bytes   = 0u;
+    uint64_t                   elastic_kv_bytes    = 0u;
+    uint64_t                   budget_kv_bytes     = 0u;
+    bool                       promoted_k          = false;
+    bool                       promoted_v          = false;
+    bool                       shrunk_near_window  = false;
+    bool                       bypassed_for_budget = false;
+};
+
+[[nodiscard]] core::Result<ElasticKvBudgetPlan> plan_server_elastic_kv_under_budget(
+    const ElasticKvBudgetInput& in);
+
 [[nodiscard]] core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body);
 [[nodiscard]] nlohmann::json              format_model_status_json(const ModelStatusSnapshot& st);
 
@@ -318,6 +402,8 @@ struct ServerMetricsSnapshot {
 
 [[nodiscard]] std::string format_prometheus_metrics(const ServerMetricsSnapshot& m);
 [[nodiscard]] nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m);
+// Name of the API key a request used, or null when no key was required.
+[[nodiscard]] nlohmann::json api_key_name_json(const std::string& name);
 [[nodiscard]] nlohmann::json format_error_json(std::string_view error_type, std::string_view message);
 
 } // namespace valinor::server

@@ -99,8 +99,9 @@ public:
                 if (!res.ok()) {
                     return res.status();
                 }
-                buf_     = std::move(res.value());
-                buf_pos_ = 0;
+                buf_          = std::move(res.value());
+                buf_file_off_ = pos_;
+                buf_pos_      = 0;
                 if (buf_.empty()) {
                     return Status::Error(
                         ErrorCode::CorruptFormat,
@@ -188,14 +189,26 @@ public:
         return skip_bytes(len);
     }
 
+    Result<std::vector<uint8_t>> sample_range(uint64_t off, size_t len) const {
+        if (!buf_.empty() && off >= buf_file_off_ &&
+            off <= buf_file_off_ + buf_.size() &&
+            len <= (buf_file_off_ + buf_.size()) - off) {
+            const size_t rel = static_cast<size_t>(off - buf_file_off_);
+            return std::vector<uint8_t>(buf_.begin() + static_cast<ptrdiff_t>(rel),
+                                        buf_.begin() + static_cast<ptrdiff_t>(rel + len));
+        }
+        return fs_.read_range(path_, off, len);
+    }
+
 private:
     const IFileSystem&    fs_;
     std::filesystem::path path_;
-    uint64_t              file_size_ = 0;
-    uint64_t              pos_       = 0;
+    uint64_t              file_size_    = 0;
+    uint64_t              pos_          = 0;
     std::vector<uint8_t>  buf_;
-    size_t                buf_pos_   = 0;
-    uint64_t              hash_      = 14695981039346656037ULL;
+    uint64_t              buf_file_off_ = 0;
+    size_t                buf_pos_      = 0;
+    uint64_t              hash_         = 14695981039346656037ULL;
 };
 
 Result<GgufValueType> parse_value_type(uint32_t raw) {
@@ -815,7 +828,6 @@ Result<GgufFile> read_gguf_file(
         return Status::Error(ErrorCode::Overflow, "GGUF data_offset overflow");
     }
     out.data_offset = aligned_pos & ~align_mask;
-    out.header_hash = cur.header_hash();
 
     if (options.validate_tensor_bounds && out.data_offset > file_size) {
         return Status::Error(
@@ -824,6 +836,51 @@ Result<GgufFile> read_gguf_file(
                 ") exceeds file size (" + std::to_string(file_size) +
                 ") at byte offset " + std::to_string(cur.pos()) + " in " + path.string());
     }
+
+    // Mix file size and deterministic sampled tensor-data bytes into header_hash so
+    // identical-header GGUFs with modified weights invalidate KV snapshots & tuned profiles.
+    uint64_t content_hash = cur.header_hash();
+    {
+        uint8_t sz_le[8]{};
+        std::memcpy(sz_le, &file_size, sizeof(sz_le));
+        content_hash = fnv1a_64(std::span<const uint8_t>(sz_le, sizeof(sz_le)), content_hash);
+    }
+    if (file_size > out.data_offset) {
+        constexpr uint64_t kSampleWindow = 4096ULL;
+        const uint64_t data_bytes = file_size - out.data_offset;
+        auto mix_sample = [&](uint64_t sample_off, uint64_t sample_len) -> Status {
+            uint8_t off_le[8]{};
+            std::memcpy(off_le, &sample_off, sizeof(off_le));
+            content_hash = fnv1a_64(std::span<const uint8_t>(off_le, sizeof(off_le)), content_hash);
+            auto sr = cur.sample_range(sample_off, static_cast<size_t>(sample_len));
+            if (!sr.ok()) {
+                return sr.status();
+            }
+            if (!sr.value().empty()) {
+                content_hash = fnv1a_64(
+                    std::span<const uint8_t>(sr.value().data(), sr.value().size()), content_hash);
+            }
+            return Status::Ok();
+        };
+        if (data_bytes <= 3ULL * kSampleWindow) {
+            if (Status st = mix_sample(out.data_offset, data_bytes); !st.ok()) {
+                return st;
+            }
+        } else {
+            const uint64_t mid_off = out.data_offset + (data_bytes - kSampleWindow) / 2ULL;
+            const uint64_t end_off = file_size - kSampleWindow;
+            if (Status st = mix_sample(out.data_offset, kSampleWindow); !st.ok()) {
+                return st;
+            }
+            if (Status st = mix_sample(mid_off, kSampleWindow); !st.ok()) {
+                return st;
+            }
+            if (Status st = mix_sample(end_off, kSampleWindow); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    out.header_hash = content_hash;
 
     for (auto& t : out.tensors) {
         uint64_t abs_off = 0;
@@ -952,7 +1009,13 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         s.gguf_version      = model.shards[0].version;
         s.primary_file_size = model.shards[0].file_size;
         s.primary_mtime_ns  = model.shards[0].mtime_ns;
-        s.header_hash       = model.shards[0].header_hash;
+        uint64_t combined_hash = model.shards[0].header_hash;
+        for (size_t i = 1; i < model.shards.size(); ++i) {
+            uint8_t sh_le[8]{};
+            std::memcpy(sh_le, &model.shards[i].header_hash, sizeof(sh_le));
+            combined_hash = fnv1a_64(std::span<const uint8_t>(sh_le, sizeof(sh_le)), combined_hash);
+        }
+        s.header_hash       = combined_hash;
     }
 
     auto read_str = [&](std::string_view key, std::string& out) {
@@ -991,19 +1054,49 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         }
         return false;
     };
+    auto read_u32_or_array_max = [&](std::string_view key, uint32_t& out, bool& was_array, uint32_t& nonzero_cnt) {
+        was_array   = false;
+        nonzero_cnt = 0u;
+        if (const auto* v = model.find_kv(key)) {
+            if (auto u = v->as_uint(); u.has_value()) {
+                out = static_cast<uint32_t>(std::min<uint64_t>(*u, std::numeric_limits<uint32_t>::max()));
+                return true;
+            }
+            if (const auto* arr = v->as_array(); arr != nullptr && !arr->elements.empty()) {
+                was_array = true;
+                uint32_t max_v = 0u;
+                for (const auto& elem : arr->elements) {
+                    if (auto u = elem.as_uint(); u.has_value() && *u > 0u) {
+                        const uint32_t val =
+                            static_cast<uint32_t>(std::min<uint64_t>(*u, std::numeric_limits<uint32_t>::max()));
+                        max_v = std::max(max_v, val);
+                        ++nonzero_cnt;
+                    }
+                }
+                out = max_v;
+                return true;
+            }
+        }
+        return false;
+    };
 
     read_str("general.architecture", s.architecture);
     read_str("general.name", s.model_name);
     read_str("general.type", s.general_type);
     read_u32("general.file_type", s.file_type);
 
+    bool     ffn_was_array     = false;
+    uint32_t ffn_array_nonzero = 0u;
+    bool     kv_was_array      = false;
+    uint32_t kv_array_nonzero  = 0u;
+
     if (!s.architecture.empty()) {
         const std::string p = s.architecture + ".";
         read_u32(p + "block_count", s.block_count);
         read_u32(p + "embedding_length", s.embedding_length);
-        read_u32(p + "feed_forward_length", s.feed_forward_length);
+        read_u32_or_array_max(p + "feed_forward_length", s.feed_forward_length, ffn_was_array, ffn_array_nonzero);
         read_u32(p + "attention.head_count", s.head_count);
-        if (!read_u32(p + "attention.head_count_kv", s.head_count_kv)) {
+        if (!read_u32_or_array_max(p + "attention.head_count_kv", s.head_count_kv, kv_was_array, kv_array_nonzero)) {
             s.head_count_kv = s.head_count;
         }
         read_u32(p + "attention.key_length", s.key_length);
@@ -1012,6 +1105,15 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         read_u32(p + "vocab_size", s.vocab_size);
         read_u32(p + "expert_count", s.expert_count);
         read_u32(p + "expert_used_count", s.expert_used_count);
+        read_u32(p + "expert_feed_forward_length", s.expert_feed_forward_length);
+        read_u32(p + "expert_shared_feed_forward_length", s.expert_shared_feed_forward_length);
+        read_bool(p + "expert_weights_norm", s.expert_weights_norm);
+        read_f64(p + "expert_weights_scale", s.expert_weights_scale);
+        read_u32(p + "ssm.conv_kernel", s.ssm_conv_kernel);
+        read_u32(p + "ssm.state_size", s.ssm_state_size);
+        read_u32(p + "ssm.group_count", s.ssm_group_count);
+        read_u32(p + "ssm.inner_size", s.ssm_inner_size);
+        read_u32(p + "ssm.time_step_rank", s.ssm_time_step_rank);
 
         read_u32(p + "attention.sliding_window", s.sliding_window);
         read_f64(p + "rope.freq_base", s.rope_freq_base);
@@ -1164,6 +1266,9 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
 
     // Tensor accounting & quant histogram
     std::set<GgufQuantType> dropped_set;
+    std::set<uint32_t>      attn_layer_set;
+    std::set<uint32_t>      moe_layer_set;
+    std::set<uint32_t>      mamba_layer_set;
     uint64_t best_weight_bytes = 0;
 
     for (const auto& t : model.tensors) {
@@ -1176,6 +1281,34 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
             dropped_set.insert(t.quant_type);
         } else if (qi.support == QuantSupportClass::Unknown) {
             s.has_unknown_quant = true;
+        }
+
+        // Per-layer sublayer classification from tensor names ("blk.<L>.<suffix>").
+        if (t.name.rfind("blk.", 0u) == 0u) {
+            const size_t dot2 = t.name.find('.', 4u);
+            if (dot2 != std::string::npos && dot2 > 4u) {
+                uint32_t layer_idx = 0u;
+                bool     digits_ok = true;
+                for (size_t i = 4u; i < dot2; ++i) {
+                    const char c = t.name[i];
+                    if (c < '0' || c > '9') {
+                        digits_ok = false;
+                        break;
+                    }
+                    layer_idx = layer_idx * 10u + static_cast<uint32_t>(c - '0');
+                }
+                if (digits_ok) {
+                    const std::string_view suffix(t.name.data() + dot2 + 1u, t.name.size() - (dot2 + 1u));
+                    if (suffix.rfind("attn_q", 0u) == 0u) {
+                        attn_layer_set.insert(layer_idx);
+                    } else if (suffix.rfind("ssm_in", 0u) == 0u) {
+                        mamba_layer_set.insert(layer_idx);
+                    } else if (suffix.rfind("ffn_gate_inp", 0u) == 0u ||
+                               suffix.rfind("ffn_up_exps", 0u) == 0u) {
+                        moe_layer_set.insert(layer_idx);
+                    }
+                }
+            }
         }
 
         // Infer vocab size from token_embd.weight or output.weight if KV omitted it.
@@ -1205,6 +1338,20 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
                 s.q4k_dense_bytes += t.byte_size;
             }
         }
+    }
+
+    if (!attn_layer_set.empty() || !moe_layer_set.empty() || !mamba_layer_set.empty()) {
+        s.n_attn_layers  = static_cast<uint32_t>(attn_layer_set.size());
+        s.n_moe_layers   = static_cast<uint32_t>(moe_layer_set.size());
+        s.n_mamba_layers = static_cast<uint32_t>(mamba_layer_set.size());
+    } else if (kv_was_array || ffn_was_array) {
+        s.n_attn_layers = kv_array_nonzero;
+        s.n_moe_layers  = (s.expert_count > 0u) ? ffn_array_nonzero : 0u;
+        if (s.ssm_inner_size > 0u && s.block_count > s.n_attn_layers + s.n_moe_layers) {
+            s.n_mamba_layers = s.block_count - s.n_attn_layers - s.n_moe_layers;
+        }
+    } else if (s.block_count > 0u && s.head_count > 0u && s.ssm_inner_size == 0u) {
+        s.n_attn_layers = s.block_count;
     }
 
     for (const auto& [qt, bytes] : s.quant_byte_counts) {

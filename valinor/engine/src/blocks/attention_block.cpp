@@ -1,5 +1,7 @@
 #include "valinor/engine/blocks/attention_block.hpp"
 
+#include "valinor/engine/kv/elastic_kv.hpp"
+
 #include <algorithm>
 
 namespace valinor::engine::blocks {
@@ -51,26 +53,40 @@ size_t AttentionBlock::required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_
     return std::max(qkvg, wo);
 }
 
-size_t AttentionBlock::required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv) const noexcept {
+size_t AttentionBlock::required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv, bool elastic_kv) const noexcept {
     if (!has_local_work() || T == 0u) {
         return 0u;
     }
     const uint32_t eff_hint = (cfg_.swa_window > 0u)
                                   ? std::min(max_n_kv, cfg_.swa_window + T)
                                   : max_n_kv;
-    return kernels::paged_attention_required_scratch_bytes(
+    size_t req = kernels::paged_attention_required_scratch_bytes(
         T, cfg_.n_head_q_local, cfg_.head_dim, eff_hint);
+    if (elastic_kv && cfg_.swa_window == 0u) {
+        req = std::max(
+            req,
+            kv::elastic_kv_attention_required_scratch_bytes(
+                T, cfg_.n_head_q_local, cfg_.head_dim, eff_hint));
+    }
+    return req;
 }
 
-size_t AttentionBlock::required_fa2_batched_scratch_bytes(uint32_t B, uint32_t max_n_kv) const noexcept {
+size_t AttentionBlock::required_fa2_batched_scratch_bytes(uint32_t B, uint32_t max_n_kv, bool elastic_kv) const noexcept {
     if (!has_local_work() || B == 0u) {
         return 0u;
     }
     const uint32_t eff_hint = (cfg_.swa_window > 0u)
                                   ? std::min(max_n_kv, cfg_.swa_window + 1u)
                                   : max_n_kv;
-    return kernels::paged_attention_batched_required_scratch_bytes(
+    size_t req = kernels::paged_attention_batched_required_scratch_bytes(
         B, cfg_.n_head_q_local, cfg_.head_dim, eff_hint);
+    if (elastic_kv && cfg_.swa_window == 0u) {
+        req = std::max(
+            req,
+            kv::elastic_kv_attention_batched_required_scratch_bytes(
+                B, cfg_.n_head_q_local, cfg_.head_dim, eff_hint));
+    }
+    return req;
 }
 
 core::Status AttentionBlock::forward_local(
@@ -85,6 +101,19 @@ core::Status AttentionBlock::forward_local(
     }
     if (in.out_partial_f32 == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "AttentionBlock: null out_partial_f32");
+    }
+    const bool has_far_k = (in.far_k_pool_dev != nullptr);
+    const bool has_far_v = (in.far_v_pool_dev != nullptr);
+    if (has_far_k != has_far_v) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "AttentionBlock: far_k_pool_dev and far_v_pool_dev must both be null or both be non-null");
+    }
+    if (has_far_k &&
+        (!kernels::is_valid_kv_dtype(in.far_k_dtype) || !kernels::is_valid_kv_dtype(in.far_v_dtype))) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "AttentionBlock: invalid far_k_dtype or far_v_dtype");
     }
 
     if (!has_local_work()) {
@@ -208,49 +237,92 @@ core::Status AttentionBlock::forward_local(
         }
 
         // 3. Paged Split-Scale FlashAttention (+ fused sigmoid gate, SWA, DFS tree mask)
-        kernels::PagedAttentionParams fa2{};
-        fa2.q_f16           = scratch.q_f16;
-        fa2.k_pool          = in.k_pool_dev;
-        fa2.v_pool          = in.v_pool_dev;
-        fa2.gate_f16_opt    = y_gate_opt;
-        fa2.out_f16         = scratch.attn_out_f16;
-        fa2.out_f32         = nullptr;
-        fa2.step_params_dev = in.step_params_dev;
-        fa2.block_table_dev = in.block_table_dev;
-        fa2.tree_mask_dev   = in.tree_mask_dev;
-        fa2.scratch         = scratch.fa2_scratch;
-        fa2.scratch_bytes   = scratch.fa2_bytes;
-        fa2.T               = in.T;
-        fa2.n_head_q        = cfg_.n_head_q_local;
-        fa2.n_head_kv       = cfg_.n_head_kv_local;
-        fa2.head_dim        = cfg_.head_dim;
-        fa2.n_kv            = in.n_kv;
-        fa2.q_pos_base      = in.pos_base;
-        fa2.swa_window      = cfg_.swa_window;
-        fa2.swa_ring_blocks = cfg_.swa_ring_blocks;
-        fa2.max_n_kv_hint       = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
-                                      ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
-                                      : in.max_n_kv_hint;
-        fa2.num_splits_override = in.fa2_splits_override;
-        fa2.scale               = cfg_.attn_scale;
-        fa2.causal          = cfg_.causal;
-        fa2.k_dtype         = cfg_.k_dtype;
-        fa2.v_dtype         = cfg_.v_dtype;
-
-        // Enable exact straddling GQA mapping when a TP rank spans multiple KV heads non-uniformly
+        //    Dispatches mixed-tier Elastic KV kernel ONLY when far pools are active on full-attention layers
+        //    (0.000 ms overhead & identical fast path when far_k_pool_dev == nullptr).
         const bool aligned_gqa =
             (cfg_.n_head_kv_local == 1u) ||
             ((cfg_.n_head_q_local % cfg_.n_head_kv_local) == 0u &&
              (cfg_.q_head_start % cfg_.gqa_ratio_global) == 0u &&
              (cfg_.n_head_q_local / cfg_.n_head_kv_local) == cfg_.gqa_ratio_global);
-        if (!aligned_gqa) {
-            fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
-            fa2.gqa_q_offset       = cfg_.q_head_start;
-            fa2.gqa_kv_offset      = cfg_.kv_head_start;
-        }
+        if (has_far_k && cfg_.swa_window == 0u) {
+            kv::ElasticKvAttentionParams efa{};
+            efa.q_f16               = scratch.q_f16;
+            efa.near_k_pool         = in.k_pool_dev;
+            efa.near_v_pool         = in.v_pool_dev;
+            efa.far_k_pool          = in.far_k_pool_dev;
+            efa.far_v_pool          = in.far_v_pool_dev;
+            efa.gate_f16_opt        = y_gate_opt;
+            efa.out_f16             = scratch.attn_out_f16;
+            efa.out_f32             = nullptr;
+            efa.step_params_dev     = in.step_params_dev;
+            efa.block_table_dev     = in.block_table_dev;
+            efa.tree_mask_dev       = in.tree_mask_dev;
+            efa.scratch             = scratch.fa2_scratch;
+            efa.scratch_bytes       = scratch.fa2_bytes;
+            efa.T                   = in.T;
+            efa.n_head_q            = cfg_.n_head_q_local;
+            efa.n_head_kv           = cfg_.n_head_kv_local;
+            efa.head_dim            = cfg_.head_dim;
+            efa.n_kv                = in.n_kv;
+            efa.q_pos_base          = in.pos_base;
+            efa.swa_window          = 0u;
+            efa.swa_ring_blocks     = 0u;
+            efa.max_n_kv_hint       = in.max_n_kv_hint;
+            efa.num_splits_override = in.fa2_splits_override;
+            efa.scale               = cfg_.attn_scale;
+            efa.causal              = cfg_.causal;
+            efa.near_k_dtype        = cfg_.k_dtype;
+            efa.near_v_dtype        = cfg_.v_dtype;
+            efa.far_k_dtype         = in.far_k_dtype;
+            efa.far_v_dtype         = in.far_v_dtype;
+            if (!aligned_gqa) {
+                efa.gqa_ratio_override = cfg_.gqa_ratio_global;
+                efa.gqa_q_offset       = cfg_.q_head_start;
+                efa.gqa_kv_offset      = cfg_.kv_head_start;
+            }
+            if (auto st = kv::launch_elastic_kv_paged_attention_decode(stream, efa); !st.ok()) {
+                return st;
+            }
+        } else {
+            kernels::PagedAttentionParams fa2{};
+            fa2.q_f16           = scratch.q_f16;
+            fa2.k_pool          = in.k_pool_dev;
+            fa2.v_pool          = in.v_pool_dev;
+            fa2.gate_f16_opt    = y_gate_opt;
+            fa2.out_f16         = scratch.attn_out_f16;
+            fa2.out_f32         = nullptr;
+            fa2.step_params_dev = in.step_params_dev;
+            fa2.block_table_dev = in.block_table_dev;
+            fa2.tree_mask_dev   = in.tree_mask_dev;
+            fa2.scratch         = scratch.fa2_scratch;
+            fa2.scratch_bytes   = scratch.fa2_bytes;
+            fa2.T               = in.T;
+            fa2.n_head_q        = cfg_.n_head_q_local;
+            fa2.n_head_kv       = cfg_.n_head_kv_local;
+            fa2.head_dim        = cfg_.head_dim;
+            fa2.n_kv            = in.n_kv;
+            fa2.q_pos_base      = in.pos_base;
+            fa2.swa_window      = cfg_.swa_window;
+            fa2.swa_ring_blocks = cfg_.swa_ring_blocks;
+            fa2.max_n_kv_hint   = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
+                                      ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
+                                      : in.max_n_kv_hint;
+            fa2.num_splits_override = in.fa2_splits_override;
+            fa2.scale               = cfg_.attn_scale;
+            fa2.causal              = cfg_.causal;
+            fa2.k_dtype             = cfg_.k_dtype;
+            fa2.v_dtype             = cfg_.v_dtype;
 
-        if (auto st = kernels::launch_paged_attention(stream, fa2); !st.ok()) {
-            return st;
+            // Enable exact straddling GQA mapping when a TP rank spans multiple KV heads non-uniformly
+            if (!aligned_gqa) {
+                fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
+                fa2.gqa_q_offset       = cfg_.q_head_start;
+                fa2.gqa_kv_offset      = cfg_.kv_head_start;
+            }
+
+            if (auto st = kernels::launch_paged_attention(stream, fa2); !st.ok()) {
+                return st;
+            }
         }
     }
 
@@ -328,6 +400,19 @@ core::Status AttentionBlock::forward_local_batched(
     }
     if (in.out_partial_f32 == nullptr || in.batch_params_dev == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "AttentionBlock: null out_partial_f32 or batch_params_dev");
+    }
+    const bool has_far_k = (in.far_k_pool_dev != nullptr);
+    const bool has_far_v = (in.far_v_pool_dev != nullptr);
+    if (has_far_k != has_far_v) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "AttentionBlock: far_k_pool_dev and far_v_pool_dev must both be null or both be non-null");
+    }
+    if (has_far_k &&
+        (!kernels::is_valid_kv_dtype(in.far_k_dtype) || !kernels::is_valid_kv_dtype(in.far_v_dtype))) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "AttentionBlock: invalid far_k_dtype or far_v_dtype");
     }
 
     if (!has_local_work()) {
@@ -445,44 +530,82 @@ core::Status AttentionBlock::forward_local_batched(
         }
 
         // 3. Batched Paged Split-Scale FlashAttention across all B slots
-        kernels::PagedAttentionBatchedParams fa2{};
-        fa2.q_f16               = scratch.q_f16;
-        fa2.k_pool              = in.k_pool_dev;
-        fa2.v_pool              = in.v_pool_dev;
-        fa2.gate_f16_opt        = y_gate_opt;
-        fa2.out_f16             = scratch.attn_out_f16;
-        fa2.out_f32             = nullptr;
-        fa2.batch_params_dev    = in.batch_params_dev;
-        fa2.scratch             = scratch.fa2_scratch;
-        fa2.scratch_bytes       = scratch.fa2_bytes;
-        fa2.B                   = in.B;
-        fa2.n_head_q            = cfg_.n_head_q_local;
-        fa2.n_head_kv           = cfg_.n_head_kv_local;
-        fa2.head_dim            = cfg_.head_dim;
-        fa2.swa_window          = cfg_.swa_window;
-        fa2.swa_ring_blocks     = cfg_.swa_ring_blocks;
-        fa2.max_n_kv_hint       = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
-                                      ? std::min(in.max_n_kv_hint, cfg_.swa_window + 1u)
-                                      : in.max_n_kv_hint;
-        fa2.num_splits_override = in.fa2_splits_override;
-        fa2.scale               = cfg_.attn_scale;
-        fa2.causal              = cfg_.causal;
-        fa2.k_dtype             = cfg_.k_dtype;
-        fa2.v_dtype             = cfg_.v_dtype;
-
+        //    Dispatches mixed-tier Elastic KV kernel ONLY when far pools are active on full-attention layers.
         const bool aligned_gqa =
             (cfg_.n_head_kv_local == 1u) ||
             ((cfg_.n_head_q_local % cfg_.n_head_kv_local) == 0u &&
              (cfg_.q_head_start % cfg_.gqa_ratio_global) == 0u &&
              (cfg_.n_head_q_local / cfg_.n_head_kv_local) == cfg_.gqa_ratio_global);
-        if (!aligned_gqa) {
-            fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
-            fa2.gqa_q_offset       = cfg_.q_head_start;
-            fa2.gqa_kv_offset      = cfg_.kv_head_start;
-        }
+        if (has_far_k && cfg_.swa_window == 0u) {
+            kv::ElasticKvAttentionBatchedParams efa{};
+            efa.q_f16               = scratch.q_f16;
+            efa.near_k_pool         = in.k_pool_dev;
+            efa.near_v_pool         = in.v_pool_dev;
+            efa.far_k_pool          = in.far_k_pool_dev;
+            efa.far_v_pool          = in.far_v_pool_dev;
+            efa.gate_f16_opt        = y_gate_opt;
+            efa.out_f16             = scratch.attn_out_f16;
+            efa.out_f32             = nullptr;
+            efa.batch_params_dev    = in.batch_params_dev;
+            efa.scratch             = scratch.fa2_scratch;
+            efa.scratch_bytes       = scratch.fa2_bytes;
+            efa.B                   = in.B;
+            efa.n_head_q            = cfg_.n_head_q_local;
+            efa.n_head_kv           = cfg_.n_head_kv_local;
+            efa.head_dim            = cfg_.head_dim;
+            efa.swa_window          = 0u;
+            efa.swa_ring_blocks     = 0u;
+            efa.max_n_kv_hint       = in.max_n_kv_hint;
+            efa.num_splits_override = in.fa2_splits_override;
+            efa.scale               = cfg_.attn_scale;
+            efa.causal              = cfg_.causal;
+            efa.near_k_dtype        = cfg_.k_dtype;
+            efa.near_v_dtype        = cfg_.v_dtype;
+            efa.far_k_dtype         = in.far_k_dtype;
+            efa.far_v_dtype         = in.far_v_dtype;
+            if (!aligned_gqa) {
+                efa.gqa_ratio_override = cfg_.gqa_ratio_global;
+                efa.gqa_q_offset       = cfg_.q_head_start;
+                efa.gqa_kv_offset      = cfg_.kv_head_start;
+            }
+            if (auto st = kv::launch_elastic_kv_paged_attention_batched(stream, efa); !st.ok()) {
+                return st;
+            }
+        } else {
+            kernels::PagedAttentionBatchedParams fa2{};
+            fa2.q_f16               = scratch.q_f16;
+            fa2.k_pool              = in.k_pool_dev;
+            fa2.v_pool              = in.v_pool_dev;
+            fa2.gate_f16_opt        = y_gate_opt;
+            fa2.out_f16             = scratch.attn_out_f16;
+            fa2.out_f32             = nullptr;
+            fa2.batch_params_dev    = in.batch_params_dev;
+            fa2.scratch             = scratch.fa2_scratch;
+            fa2.scratch_bytes       = scratch.fa2_bytes;
+            fa2.B                   = in.B;
+            fa2.n_head_q            = cfg_.n_head_q_local;
+            fa2.n_head_kv           = cfg_.n_head_kv_local;
+            fa2.head_dim            = cfg_.head_dim;
+            fa2.swa_window          = cfg_.swa_window;
+            fa2.swa_ring_blocks     = cfg_.swa_ring_blocks;
+            fa2.max_n_kv_hint       = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
+                                          ? std::min(in.max_n_kv_hint, cfg_.swa_window + 1u)
+                                          : in.max_n_kv_hint;
+            fa2.num_splits_override = in.fa2_splits_override;
+            fa2.scale               = cfg_.attn_scale;
+            fa2.causal              = cfg_.causal;
+            fa2.k_dtype             = cfg_.k_dtype;
+            fa2.v_dtype             = cfg_.v_dtype;
 
-        if (auto st = kernels::launch_paged_attention_batched(stream, fa2); !st.ok()) {
-            return st;
+            if (!aligned_gqa) {
+                fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
+                fa2.gqa_q_offset       = cfg_.q_head_start;
+                fa2.gqa_kv_offset      = cfg_.kv_head_start;
+            }
+
+            if (auto st = kernels::launch_paged_attention_batched(stream, fa2); !st.ok()) {
+                return st;
+            }
         }
     }
 

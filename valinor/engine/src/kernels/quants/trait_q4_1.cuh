@@ -155,6 +155,9 @@ struct TraitQ4_1 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const uint4 qs = payload[sb * 32u + lane];
             float d = 0.0f;
             float m = 0.0f;

@@ -141,6 +141,7 @@ void ValinorLogState::reset_for_start() {
     pending              = ValinorRequestRecord{};
     active_requests.clear();
     task_vision_images.clear();
+    for (auto & r : recent_requests) r.earlier_run = true;
 }
 
 void ValinorLogState::mark_stopped() {

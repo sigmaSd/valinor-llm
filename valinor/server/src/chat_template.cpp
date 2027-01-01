@@ -182,13 +182,26 @@ std::string strip_leading_think_blocks(const std::string& text) {
     return out;
 }
 
+std::string ordered_string_or_default(
+    const nlohmann::ordered_json& obj,
+    const char* key,
+    std::string_view fallback = "") {
+    if (obj.contains(key) && obj[key].is_string()) {
+        return obj[key].get<std::string>();
+    }
+    return std::string(fallback);
+}
+
 // Normalizes messages so tool_call.function.arguments strings are deserialized into JSON objects,
 // honors reasoning_preserve ("off" strips prior assistant reasoning_content / <think> blocks),
+// preserves lossless <think>...</think> whitespace for GenericThink templates whose Jinja trims
+// `message.reasoning_content` (preventing multi-turn radix prefix cache misses right after `<think>`),
 // and preserves lossless Muse ATEM `to=commentary` + `to=user` boundaries when an assistant turn
 // carries both commentary and user content without tool_calls.
 nlohmann::ordered_json normalize_messages_for_template(
     const nlohmann::ordered_json& messages,
-    std::string_view reasoning_preserve) {
+    std::string_view reasoning_preserve,
+    bool fold_trimmed_think_reasoning = false) {
     if (!messages.is_array()) {
         return nlohmann::ordered_json::array();
     }
@@ -200,12 +213,35 @@ nlohmann::ordered_json normalize_messages_for_template(
             continue;
         }
         nlohmann::ordered_json msg = raw_msg;
-        const bool is_assistant = (msg.value("role", std::string{}) == "assistant");
+        const bool is_assistant = (ordered_string_or_default(msg, "role") == "assistant");
         if (strip_prior_reasoning && is_assistant) {
             msg.erase("reasoning_content");
             msg.erase("reasoning");
             if (msg.contains("content") && msg["content"].is_string()) {
                 msg["content"] = strip_leading_think_blocks(msg["content"].get<std::string>());
+            }
+        } else if (fold_trimmed_think_reasoning && is_assistant &&
+                   msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+                   !msg["reasoning_content"].get_ref<const std::string&>().empty()) {
+            // Lossless <think> + reasoning_content + </think> + content folding:
+            // Templates like Cascade-3 run `(message.reasoning_content | trim)` when passed a
+            // separate `reasoning_content` field, stripping the leading `\n` generated right after
+            // `<think>` and breaking multi-turn radix prefix hits on every assistant turn. Folding
+            // into `content` preserves exact generated whitespace while keeping `truncate_history_thinking`
+            // and tool-call rendering intact.
+            const bool content_is_plain_or_empty =
+                !msg.contains("content") || msg["content"].is_null() || msg["content"].is_string();
+            if (content_is_plain_or_empty) {
+                const std::string c =
+                    (msg.contains("content") && msg["content"].is_string())
+                        ? msg["content"].get<std::string>()
+                        : std::string{};
+                if (c.find("<think>") == std::string::npos && c.find("</think>") == std::string::npos) {
+                    const std::string& rc = msg["reasoning_content"].get_ref<const std::string&>();
+                    msg["content"]        = "<think>" + rc + "</think>" + c;
+                    msg.erase("reasoning_content");
+                    msg.erase("reasoning");
+                }
             }
         }
         if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
@@ -280,7 +316,7 @@ std::string render_chatml_fallback(const ChatTemplateInput& input, const std::st
             if (!msg.is_object()) {
                 continue;
             }
-            const std::string role = msg.value("role", std::string("user"));
+            const std::string role = ordered_string_or_default(msg, "role", "user");
             out += "<|im_start|>";
             out += role;
             out += "\n";
@@ -292,7 +328,7 @@ std::string render_chatml_fallback(const ChatTemplateInput& input, const std::st
                         if (!part.is_object()) {
                             continue;
                         }
-                        const std::string ptype = part.value("type", std::string{});
+                        const std::string ptype = ordered_string_or_default(part, "type");
                         if (ptype == "image" || ptype == "image_url" || ptype == "input_image") {
                             out += "<|patch|>";
                         } else if (part.contains("text") && part["text"].is_string()) {
@@ -468,6 +504,12 @@ core::Result<ChatTemplateEngine> ChatTemplateEngine::create(
         (eng.raw_source_.find("<|start|>assistant to=") != std::string::npos);
     eng.has_think_tag_ =
         (eng.raw_source_.find("<think>") != std::string::npos);
+    eng.has_tool_call_tag_ =
+        (eng.raw_source_.find("<tool_call>") != std::string::npos);
+    eng.trims_think_reasoning_ =
+        !eng.is_muse_atem_ && eng.has_think_tag_ &&
+        ((eng.raw_source_.find("reasoning_content | trim") != std::string::npos) ||
+         (eng.raw_source_.find("reasoning_content|trim") != std::string::npos));
 
     const std::string processed = preprocess_jinja_template(eng.raw_source_);
     try {
@@ -489,62 +531,73 @@ ParserFormat ChatTemplateEngine::recommended_parser_format() const noexcept {
     if (is_muse_atem_) {
         return ParserFormat::MuseAtem;
     }
-    if (has_think_tag_) {
+    if (has_think_tag_ || has_tool_call_tag_) {
         return ParserFormat::GenericThink;
     }
     return ParserFormat::Plain;
 }
 
 core::Result<std::string> ChatTemplateEngine::render(const ChatTemplateInput& input) const {
-    if (uses_fallback_ || !impl_ || !impl_->root) {
-        return render_chatml_fallback(input, bos_token_);
-    }
-
-    nlohmann::ordered_json vars = nlohmann::ordered_json::object();
-    vars["messages"]              = normalize_messages_for_template(input.messages, input.reasoning_preserve);
-    vars["add_generation_prompt"] = input.add_generation_prompt;
-    vars["bos_token"]             = bos_token_;
-    vars["eos_token"]             = eos_token_;
-
-    const bool thinking_disabled =
-        (input.reasoning_mode == "off") || (input.reasoning_effort == "none");
-
-    if (input.tools.is_array() && !input.tools.empty()) {
-        vars["tools"] = input.tools;
-    }
-    if (!input.reasoning_effort.empty()) {
-        if (is_muse_atem_ && (input.reasoning_effort == "none" || input.reasoning_effort == "minimal")) {
-            vars["reasoning_effort"] = "low";
-        } else {
-            vars["reasoning_effort"] = input.reasoning_effort;
-        }
-    }
-    if (thinking_disabled) {
-        vars["enable_thinking"] = false;
-    } else if (input.reasoning_mode == "on") {
-        vars["enable_thinking"] = true;
-    }
-    if (input.response_format.is_object() && !input.response_format.empty()) {
-        vars["response_format"] = input.response_format;
-    }
-    if (input.extra_context.is_object()) {
-        for (auto it = input.extra_context.begin(); it != input.extra_context.end(); ++it) {
-            vars[it.key()] = it.value();
-        }
-    }
-
-    int64_t epoch_sec = 0;
-    if (input.epoch_seconds_override.has_value()) {
-        epoch_sec = *input.epoch_seconds_override;
-    } else if (clock_ != nullptr) {
-        epoch_sec = clock_->system_epoch_ns() / 1'000'000'000LL;
-    } else {
-        core::RealClock rc;
-        epoch_sec = rc.system_epoch_ns() / 1'000'000'000LL;
-    }
-
     try {
+        if (uses_fallback_ || !impl_ || !impl_->root) {
+            return render_chatml_fallback(input, bos_token_);
+        }
+
+        nlohmann::ordered_json vars = nlohmann::ordered_json::object();
+        vars["messages"]              = normalize_messages_for_template(
+            input.messages, input.reasoning_preserve, trims_think_reasoning_);
+        vars["add_generation_prompt"] = input.add_generation_prompt;
+        vars["bos_token"]             = bos_token_;
+        vars["eos_token"]             = eos_token_;
+
+        const bool thinking_disabled =
+            (input.reasoning_mode == "off") || (input.reasoning_effort == "none");
+
+        if (input.tools.is_array() && !input.tools.empty()) {
+            vars["tools"] = input.tools;
+        }
+        if (!input.reasoning_effort.empty()) {
+            if (is_muse_atem_ && (input.reasoning_effort == "none" || input.reasoning_effort == "minimal")) {
+                vars["reasoning_effort"] = "low";
+            } else {
+                vars["reasoning_effort"] = input.reasoning_effort;
+            }
+        }
+        if (thinking_disabled) {
+            vars["enable_thinking"] = false;
+        } else if (input.reasoning_mode == "on") {
+            vars["enable_thinking"] = true;
+        }
+        if (input.response_format.is_object() && !input.response_format.empty()) {
+            vars["response_format"] = input.response_format;
+        }
+        if (input.extra_context.is_object()) {
+            for (auto it = input.extra_context.begin(); it != input.extra_context.end(); ++it) {
+                vars[it.key()] = it.value();
+            }
+        }
+
+        int64_t epoch_sec = 0;
+        if (input.epoch_seconds_override.has_value()) {
+            epoch_sec = *input.epoch_seconds_override;
+        } else if (clock_ != nullptr) {
+            epoch_sec = clock_->system_epoch_ns() / 1'000'000'000LL;
+        } else {
+            core::RealClock rc;
+            epoch_sec = rc.system_epoch_ns() / 1'000'000'000LL;
+        }
+
         auto ctx = minja::Context::make(std::move(vars));
+        // Break minja MacroNode self-referential shared_ptr<Context> cycles on scope exit
+        // (including exceptions) so templates defining `{% macro %}` never leak request context.
+        struct CtxCycleBreaker {
+            std::shared_ptr<minja::Context>& ctx_ref;
+            ~CtxCycleBreaker() {
+                for (const auto& k : ctx_ref->keys()) {
+                    ctx_ref->set(k, minja::Value());
+                }
+            }
+        } ctx_guard{ctx};
         install_valinor_jinja_extensions(ctx, epoch_sec);
         std::string rendered = impl_->root->render(ctx);
         if (thinking_disabled && input.add_generation_prompt) {

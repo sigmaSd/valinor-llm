@@ -173,6 +173,9 @@ struct TraitFP8 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t c16 = 0; c16 < 16u; ++c16) {
+            if (k_tile_base + c16 * 16u >= K) {
+                break;
+            }
             const uint4 raw = slab[c16 * 32u + lane];
             float xv0[8];
             float xv1[8];

@@ -2,7 +2,10 @@
 
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/kernels/mamba2.hpp"
+#include "valinor/engine/kernels/moe_kernels.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/reference_cpu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -440,15 +443,18 @@ void apply_interleaved_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, do
     }
 }
 
-void matvec_f64(const float* W, const double* x, double* y, uint32_t N, uint32_t K) noexcept {
-    for (uint32_t n = 0u; n < N; ++n) {
-        const float* row = W + static_cast<size_t>(n) * K;
-        double acc = 0.0;
-        for (uint32_t k = 0u; k < K; ++k) {
-            acc += static_cast<double>(row[k]) * x[k];
-        }
-        y[n] = acc;
-    }
+void matvec_f64(
+    const float* W,
+    const double* x,
+    double* y,
+    uint32_t N,
+    uint32_t K,
+    bool fp16_wmma_input_rounding = false) noexcept {
+    cpu_reference_matvec_f64(
+        std::span<const float>(W, static_cast<size_t>(N) * K),
+        std::span<const double>(x, K),
+        std::span<double>(y, N),
+        N, K, fp16_wmma_input_rounding);
 }
 
 core::Result<std::vector<float>> load_matrix_f32_cpu(
@@ -754,7 +760,9 @@ core::Status write_toy_dflash2_gguf(
         tensors.push_back(std::move(t));
     };
 
-    const QuantId cb_q = cfg.use_f16_codebooks ? QuantId::F16 : QuantId::BF16;
+    const QuantId cb_q = cfg.use_q4_0_codebooks
+                             ? QuantId::Q4_0
+                             : (cfg.use_f16_codebooks ? QuantId::F16 : QuantId::BF16);
 
     // Context projection, norms, and bilinear selector weights
     add_mat("fc.weight", H, n_taps * H, QuantId::Q4_K, 0.7f);
@@ -806,7 +814,7 @@ core::Status write_toy_dflash2_gguf(
     kv_writer.write_kv_u32("dflash.feed_forward_length", FFN);
     kv_writer.write_kv_u32("dflash.attention.head_count", cfg.n_head_q);
     kv_writer.write_kv_u32("dflash.attention.head_count_kv", cfg.n_head_kv);
-    kv_writer.write_kv_bool("dflash.attention.causal", false);
+    kv_writer.write_kv_bool("dflash.attention.causal", cfg.causal);
     kv_writer.write_kv_u32("dflash.attention.key_length", cfg.head_dim);
     kv_writer.write_kv_u32("dflash.attention.value_length", cfg.head_dim);
     kv_writer.write_kv_u32("dflash.attention.sliding_window", cfg.sliding_window);
@@ -855,7 +863,8 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
     engine::kernels::KvDtype kv_v_dtype,
-    const engine::LoopAdapter* loop_adapter) {
+    const engine::LoopAdapter* loop_adapter,
+    bool fp16_wmma_input_rounding) {
     if (tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU reference requires non-empty tokens");
     }
@@ -1080,11 +1089,19 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
             }
 
             rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
-            matvec_f64(lw.Wq.data(), norm.data(), q_chunk[pos].data(), n_hq * D, H);
-            matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
-            matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+            matvec_f64(lw.Wq.data(), norm.data(), q_chunk[pos].data(), n_hq * D, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H, fp16_wmma_input_rounding);
             if (lw.has_gate) {
-                matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[pos].data(), n_hq * D, H);
+                matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[pos].data(), n_hq * D, H, fp16_wmma_input_rounding);
+            }
+            if (fp16_wmma_input_rounding) {
+                cpu_reference_round_fp16_inplace(q_chunk[pos]);
+                cpu_reference_round_fp16_inplace(k);
+                cpu_reference_round_fp16_inplace(v);
+                if (lw.has_gate) {
+                    cpu_reference_round_fp16_inplace(gate_chunk[pos]);
+                }
             }
 
             for (uint32_t h = 0u; h < n_hq; ++h) {
@@ -1092,6 +1109,9 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 if (is_swa) {
                     apply_interleaved_rope_f64(q_chunk[pos].data() + h * D, rope_dim, pos, cur_fb);
                 }
+            }
+            if (fp16_wmma_input_rounding) {
+                cpu_reference_round_fp16_inplace(q_chunk[pos]);
             }
             for (uint32_t h = 0u; h < n_hkv; ++h) {
                 rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
@@ -1101,7 +1121,10 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
                 if (is_valid_kv_dtype(kv_k_dtype)) {
                     std::vector<float> kf(D), kdq(D);
-                    for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        const float kv_val = static_cast<float>(k[h * D + d]);
+                        kf[d] = fp16_wmma_input_rounding ? kv_val : f16_to_f32(f32_to_f16(kv_val));
+                    }
                     std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
                     (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
                     (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
@@ -1166,21 +1189,21 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 }
             }
 
-            matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+            matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D, fp16_wmma_input_rounding);
             rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
             for (uint32_t i = 0u; i < H; ++i) {
                 res[i] += sub_norm[i];
             }
 
             rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
-            matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
-            matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+            matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H, fp16_wmma_input_rounding);
             for (uint32_t i = 0u; i < FFN; ++i) {
                 const double g = ffn_g[i];
                 const double silu = g / (1.0 + std::exp(-g));
                 ffn_h[i] = silu * ffn_u[i];
             }
-            matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+            matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN, fp16_wmma_input_rounding);
             rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
             for (uint32_t i = 0u; i < H; ++i) {
                 res[i] += sub_norm[i];
@@ -1190,7 +1213,7 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
 
     for (uint32_t pos = 0u; pos < T; ++pos) {
         rmsnorm_f64(res_all[pos].data(), out_norm_r.value().data(), norm.data(), H, eps);
-        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H, fp16_wmma_input_rounding);
 
         int32_t best_id = 0;
         float   best_v  = -std::numeric_limits<float>::infinity();
@@ -1224,7 +1247,8 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
     engine::kernels::KvDtype kv_v_dtype,
-    const engine::LoopAdapter* loop_adapter) {
+    const engine::LoopAdapter* loop_adapter,
+    bool fp16_wmma_input_rounding) {
     if (prompt_tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU greedy reference requires non-empty prompt");
     }
@@ -1447,17 +1471,28 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                 }
 
                 rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
-                matvec_f64(lw.Wq.data(), norm.data(), q_chunk[ci].data(), n_hq * D, H);
-                matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
-                matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+                matvec_f64(lw.Wq.data(), norm.data(), q_chunk[ci].data(), n_hq * D, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H, fp16_wmma_input_rounding);
                 if (lw.has_gate) {
-                    matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[ci].data(), n_hq * D, H);
+                    matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[ci].data(), n_hq * D, H, fp16_wmma_input_rounding);
+                }
+                if (fp16_wmma_input_rounding) {
+                    cpu_reference_round_fp16_inplace(q_chunk[ci]);
+                    cpu_reference_round_fp16_inplace(k);
+                    cpu_reference_round_fp16_inplace(v);
+                    if (lw.has_gate) {
+                        cpu_reference_round_fp16_inplace(gate_chunk[ci]);
+                    }
                 }
                 for (uint32_t h = 0u; h < n_hq; ++h) {
                     rmsnorm_f64(q_chunk[ci].data() + h * D, lw.q_norm.data(), q_chunk[ci].data() + h * D, D, eps);
                     if (is_swa) {
                         apply_interleaved_rope_f64(q_chunk[ci].data() + h * D, rope_dim, pos, cur_fb);
                     }
+                }
+                if (fp16_wmma_input_rounding) {
+                    cpu_reference_round_fp16_inplace(q_chunk[ci]);
                 }
                 for (uint32_t h = 0u; h < n_hkv; ++h) {
                     rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
@@ -1467,7 +1502,10 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                     const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
                     if (is_valid_kv_dtype(kv_k_dtype)) {
                         std::vector<float> kf(D), kdq(D);
-                        for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            const float kv_val = static_cast<float>(k[h * D + d]);
+                            kf[d] = fp16_wmma_input_rounding ? kv_val : f16_to_f32(f32_to_f16(kv_val));
+                        }
                         std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
                         (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
                         (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
@@ -1532,21 +1570,21 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                     }
                 }
 
-                matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+                matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D, fp16_wmma_input_rounding);
                 rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
                 for (uint32_t i = 0u; i < H; ++i) {
                     res[i] += sub_norm[i];
                 }
 
                 rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
-                matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
-                matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+                matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H, fp16_wmma_input_rounding);
                 for (uint32_t i = 0u; i < FFN; ++i) {
                     const double g = ffn_g[i];
                     const double silu = g / (1.0 + std::exp(-g));
                     ffn_h[i] = silu * ffn_u[i];
                 }
-                matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+                matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN, fp16_wmma_input_rounding);
                 rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
                 for (uint32_t i = 0u; i < H; ++i) {
                     res[i] += sub_norm[i];
@@ -1555,7 +1593,7 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
         }
 
         rmsnorm_f64(res_all.back().data(), out_norm_r.value().data(), norm.data(), H, eps);
-        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H, fp16_wmma_input_rounding);
         int32_t best_id = 0;
         float   best_v  = -std::numeric_limits<float>::infinity();
         if (out_last_logits != nullptr) {
@@ -1847,6 +1885,470 @@ core::Status write_toy_muse_mmproj_gguf(
     }
     RealFileSystem io;
     return io.write_all(path, file.bytes());
+}
+
+core::Status write_toy_cascade3_gguf(
+    const std::filesystem::path& path,
+    const ToyCascade3Config& cfg) {
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t V = cfg.vocab_size;
+    const uint32_t d_inner = cfg.ssm_n_heads * cfg.ssm_head_dim;
+    const uint32_t conv_dim = d_inner + 2u * cfg.ssm_n_groups * cfg.ssm_d_state;
+    const uint32_t proj_dim = 2u * d_inner + 2u * cfg.ssm_n_groups * cfg.ssm_d_state + cfg.ssm_n_heads;
+    const uint32_t q_dim = cfg.attn_n_head_q * cfg.attn_head_dim;
+    const uint32_t kv_dim = cfg.attn_n_head_kv * cfg.attn_head_dim;
+
+    if (H == 0u || (H % 64u) != 0u || V == 0u || cfg.ssm_n_heads == 0u || cfg.ssm_head_dim == 0u ||
+        cfg.ssm_n_groups == 0u || (cfg.ssm_n_heads % cfg.ssm_n_groups) != 0u ||
+        cfg.moe_n_experts == 0u || cfg.moe_top_k == 0u || cfg.moe_top_k > cfg.moe_n_experts ||
+        cfg.moe_expert_ffn == 0u || (cfg.moe_expert_ffn % 64u) != 0u ||
+        cfg.attn_n_head_q == 0u || cfg.attn_n_head_kv == 0u || (cfg.attn_n_head_q % cfg.attn_n_head_kv) != 0u) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid ToyCascade3Config dimensions");
+    }
+
+    uint64_t rng = cfg.seed ? cfg.seed : 1ull;
+    std::vector<StagedTensor> tensors;
+
+    auto make_dims = [&](std::initializer_list<uint64_t> base) {
+        std::vector<uint64_t> d(base);
+        if (cfg.use_4d_dims) {
+            while (d.size() < 4u) d.push_back(1u);
+        }
+        return d;
+    };
+
+    auto add_f32_1d = [&](std::string name, uint32_t dim, float base_v, float noise_std) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = make_dims({dim});
+        t.qtype = GgufQuantType::F32;
+        std::vector<float> vals(dim);
+        for (uint32_t i = 0u; i < dim; ++i) vals[i] = base_v + rand_scaled(rng, noise_std);
+        t.data.resize(vals.size() * sizeof(float));
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_f32_2d = [&](std::string name, uint32_t rows, uint32_t cols, float scale_mult) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = make_dims({cols, rows});
+        t.qtype = GgufQuantType::F32;
+        std::vector<float> vals(static_cast<size_t>(rows) * cols);
+        const float s = scale_mult / std::sqrt(static_cast<float>(cols));
+        for (size_t i = 0u; i < vals.size(); ++i) vals[i] = rand_scaled(rng, s);
+        t.data.resize(vals.size() * sizeof(float));
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_mat = [&](std::string name, uint32_t rows, uint32_t cols, QuantId q, float scale_mult = 1.0f) {
+        if ((q == QuantId::Q4_K || q == QuantId::Q5_K || q == QuantId::Q6_K) && (cols % 256u) != 0u) {
+            q = QuantId::Q8_0;
+        }
+        std::vector<float> w(static_cast<size_t>(rows) * cols);
+        const float std_w = scale_mult / std::sqrt(static_cast<float>(cols));
+        for (size_t i = 0u; i < w.size(); ++i) w[i] = rand_scaled(rng, std_w);
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = make_dims({cols, rows});
+        t.qtype = quant_id_to_gguf(q);
+        t.data  = quantize_matrix(q, rows, cols, w);
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_exps_3d = [&](std::string name, uint32_t n_exp, uint32_t rows, uint32_t cols, QuantId q, float scale_mult) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = make_dims({cols, rows, n_exp});
+        t.qtype = quant_id_to_gguf(q);
+        const float std_w = scale_mult / std::sqrt(static_cast<float>(cols));
+        for (uint32_t e = 0u; e < n_exp; ++e) {
+            std::vector<float> w(static_cast<size_t>(rows) * cols);
+            for (size_t i = 0u; i < w.size(); ++i) w[i] = rand_scaled(rng, std_w);
+            auto enc = quantize_matrix(q, rows, cols, w);
+            t.data.insert(t.data.end(), enc.begin(), enc.end());
+        }
+        tensors.push_back(std::move(t));
+    };
+
+    // Embeddings & LM Head
+    add_mat("token_embd.weight", V, H, QuantId::Q8_0, 1.8f);
+    add_mat("output.weight", V, H, cfg.mixed_quants ? QuantId::Q6_K : QuantId::Q8_0, 2.0f);
+    add_f32_1d("output_norm.weight", H, 1.0f, 0.08f);
+
+    // Layer 0: Mamba-2
+    add_f32_1d("blk.0.attn_norm.weight", H, 1.0f, 0.08f);
+    add_mat("blk.0.ssm_in.weight", proj_dim, H, cfg.mixed_quants ? QuantId::Q4_0 : QuantId::Q8_0, 0.7f);
+    add_mat("blk.0.ssm_out.weight", H, d_inner, cfg.mixed_quants ? QuantId::BF16 : QuantId::Q8_0, 0.6f);
+    add_f32_2d("blk.0.ssm_conv1d.weight", conv_dim, cfg.ssm_d_conv, 0.5f);
+    add_f32_1d("blk.0.ssm_conv1d.bias", conv_dim, 0.0f, 0.05f);
+    add_f32_1d("blk.0.ssm_dt.bias", cfg.ssm_n_heads, 0.2f, 0.1f);
+    add_f32_1d("blk.0.ssm_a", cfg.ssm_n_heads, -1.2f, 0.4f); // Strictly negative A < 0
+    add_f32_1d("blk.0.ssm_d", cfg.ssm_n_heads, 1.0f, 0.1f);
+    add_f32_1d("blk.0.ssm_norm.weight", d_inner, 1.0f, 0.08f);
+
+    // Layer 1: MoE (routed + shared expert with independent up/down quants)
+    add_f32_1d("blk.1.attn_norm.weight", H, 1.0f, 0.08f);
+    add_f32_2d("blk.1.ffn_gate_inp.weight", cfg.moe_n_experts, H, 1.0f);
+    add_f32_1d("blk.1.exp_probs_b.bias", cfg.moe_n_experts, 0.0f, 0.15f);
+    const QuantId exp_up_q = cfg.mixed_quants ? QuantId::Q4_0 : QuantId::Q8_0;
+    const QuantId exp_dn_q = cfg.mixed_quants ? QuantId::Q8_0 : QuantId::Q8_0;
+    add_exps_3d("blk.1.ffn_up_exps.weight", cfg.moe_n_experts, cfg.moe_expert_ffn, H, exp_up_q, 0.6f);
+    add_exps_3d("blk.1.ffn_down_exps.weight", cfg.moe_n_experts, H, cfg.moe_expert_ffn, exp_dn_q, 0.5f);
+    if (cfg.moe_shared_ffn > 0u) {
+        add_mat("blk.1.ffn_up_shexp.weight", cfg.moe_shared_ffn, H, cfg.mixed_quants ? QuantId::F16 : QuantId::Q8_0, 0.6f);
+        add_mat("blk.1.ffn_down_shexp.weight", H, cfg.moe_shared_ffn, cfg.mixed_quants ? QuantId::BF16 : QuantId::Q8_0, 0.5f);
+    }
+
+    // Layer 2: NoPE GQA Attention
+    add_f32_1d("blk.2.attn_norm.weight", H, 1.0f, 0.08f);
+    add_mat("blk.2.attn_q.weight", q_dim, H, cfg.mixed_quants ? QuantId::Q4_0 : QuantId::Q8_0, 0.7f);
+    add_mat("blk.2.attn_k.weight", kv_dim, H, cfg.mixed_quants ? QuantId::BF16 : QuantId::Q8_0, 0.7f);
+    add_mat("blk.2.attn_v.weight", kv_dim, H, cfg.mixed_quants ? QuantId::F16  : QuantId::Q8_0, 0.7f);
+    add_mat("blk.2.attn_output.weight", H, q_dim, QuantId::Q8_0, 0.6f);
+
+    uint64_t rel_cursor = 0u;
+    for (auto& t : tensors) {
+        const uint64_t rem = rel_cursor % kGgufAlignment;
+        if (rem != 0u) rel_cursor += (kGgufAlignment - rem);
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+
+    BinaryWriter kv;
+    kv.write_kv_string("general.architecture", "nemotron_h_moe");
+    kv.write_kv_string("general.name", cfg.mixed_quants ? "Toy-Cascade3-Mixed" : "Toy-Cascade3-Q8");
+    kv.write_kv_u32("general.alignment", kGgufAlignment);
+    kv.write_kv_u32("nemotron_h_moe.block_count", 3u);
+    kv.write_kv_u32("nemotron_h_moe.embedding_length", H);
+    kv.write_kv_u32_array("nemotron_h_moe.feed_forward_length", {0u, cfg.moe_shared_ffn, 0u});
+    kv.write_kv_u32("nemotron_h_moe.attention.head_count", cfg.attn_n_head_q);
+    kv.write_kv_u32_array("nemotron_h_moe.attention.head_count_kv", {0u, 0u, cfg.attn_n_head_kv});
+    kv.write_kv_u32("nemotron_h_moe.attention.key_length", cfg.attn_head_dim);
+    kv.write_kv_u32("nemotron_h_moe.attention.value_length", cfg.attn_head_dim);
+    kv.write_kv_u32("nemotron_h_moe.rope.dimension_count", cfg.attn_head_dim);
+    kv.write_kv_f32("nemotron_h_moe.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    kv.write_kv_u32("nemotron_h_moe.context_length", cfg.context_length);
+    kv.write_kv_u32("nemotron_h_moe.vocab_size", V);
+    kv.write_kv_u32("nemotron_h_moe.expert_count", cfg.moe_n_experts);
+    kv.write_kv_u32("nemotron_h_moe.expert_used_count", cfg.moe_top_k);
+    kv.write_kv_u32("nemotron_h_moe.expert_feed_forward_length", cfg.moe_expert_ffn);
+    kv.write_kv_u32("nemotron_h_moe.expert_shared_feed_forward_length", cfg.moe_shared_ffn);
+    kv.write_kv_bool("nemotron_h_moe.expert_weights_norm", true);
+    kv.write_kv_f32("nemotron_h_moe.expert_weights_scale", cfg.moe_weight_scale);
+    kv.write_kv_u32("nemotron_h_moe.ssm.conv_kernel", cfg.ssm_d_conv);
+    kv.write_kv_u32("nemotron_h_moe.ssm.state_size", cfg.ssm_d_state);
+    kv.write_kv_u32("nemotron_h_moe.ssm.group_count", cfg.ssm_n_groups);
+    kv.write_kv_u32("nemotron_h_moe.ssm.inner_size", d_inner);
+    kv.write_kv_u32("nemotron_h_moe.ssm.time_step_rank", cfg.ssm_n_heads);
+
+    const std::vector<std::string> vocab_tokens = toy_muse_vocab(V);
+    kv.write_kv_string("tokenizer.model", "gpt2");
+    kv.write_kv_string("tokenizer.pre", "llama-bpe");
+    kv.write_kv_string_array("tokenizer.tokens", vocab_tokens);
+    kv.write_kv_string_array("tokenizer.merges", {"t h", "e r"});
+    kv.write_kv_u32("tokenizer.bos_token_id", 0u);
+    kv.write_kv_u32("tokenizer.eos_token_id", 1u);
+
+    BinaryWriter file;
+    file.write_le<uint32_t>(kGgufMagicLE);
+    file.write_le<uint32_t>(kGgufVersion3);
+    file.write_le<uint64_t>(tensors.size());
+    file.write_le<uint64_t>(kv.kv_count());
+    file.append_bytes(kv.bytes());
+    for (const auto& t : tensors) {
+        file.write_string(t.name);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) file.write_le<uint64_t>(d);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.qtype));
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+    file.pad_to(kGgufAlignment);
+    const size_t data_base = file.bytes().size();
+    file.bytes().resize(data_base + static_cast<size_t>(rel_cursor), 0u);
+    for (const auto& t : tensors) {
+        std::memcpy(file.bytes().data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+    RealFileSystem io;
+    return io.write_all(path, file.bytes());
+}
+
+core::Result<CpuReferenceOutput> nemotron_h_moe_cpu_reference_forward(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> tokens) {
+    if (tokens.empty()) {
+        return Status::Error(ErrorCode::InvalidArgument, "CPU ref requires non-empty tokens");
+    }
+    RealFileSystem io;
+    GgufReadOptions opts{};
+    opts.skip_large_arrays      = true;
+    opts.large_array_threshold  = 1024u;
+    opts.validate_tensor_bounds = true;
+    auto gguf_res = read_gguf_sharded(gguf_path, opts, &io);
+    if (!gguf_res.ok()) return gguf_res.status();
+    const auto& gguf = gguf_res.value();
+    const auto  sum  = summarize_gguf_model(gguf);
+
+    const uint32_t T        = static_cast<uint32_t>(tokens.size());
+    const uint32_t n_layers = sum.block_count;
+    const uint32_t H        = sum.embedding_length;
+    const uint32_t V        = sum.vocab_size;
+    const double   eps      = (sum.rms_norm_eps > 0.0) ? sum.rms_norm_eps : 1e-5;
+
+    auto W_embd_r = load_matrix_f32_cpu(gguf, io, "token_embd.weight", V, H);
+    if (!W_embd_r.ok()) return W_embd_r.status();
+    const std::string lm_name = gguf.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+    auto W_lm_r = load_matrix_f32_cpu(gguf, io, lm_name, V, H);
+    if (!W_lm_r.ok()) return W_lm_r.status();
+    auto out_norm_r = load_matrix_f32_cpu(gguf, io, "output_norm.weight", 1u, H);
+    if (!out_norm_r.ok()) return out_norm_r.status();
+
+    std::vector<std::vector<double>> res_all(T, std::vector<double>(H, 0.0));
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint32_t tid = static_cast<uint32_t>(tokens[t]);
+        if (tid >= V) return Status::Error(ErrorCode::InvalidArgument, "CPU ref token out of range");
+        for (uint32_t i = 0u; i < H; ++i) {
+            res_all[t][i] = static_cast<double>(W_embd_r.value()[static_cast<size_t>(tid) * H + i]);
+        }
+    }
+
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto an_r = load_matrix_f32_cpu(gguf, io, p + "attn_norm.weight", 1u, H);
+        if (!an_r.ok()) return an_r.status();
+
+        std::vector<std::vector<double>> norm_all(T, std::vector<double>(H, 0.0));
+        std::vector<uint16_t> norm_f16(static_cast<size_t>(T) * H, 0u);
+        for (uint32_t t = 0u; t < T; ++t) {
+            rmsnorm_f64(res_all[t].data(), an_r.value().data(), norm_all[t].data(), H, eps);
+            for (uint32_t i = 0u; i < H; ++i) {
+                norm_f16[static_cast<size_t>(t) * H + i] = f32_to_f16(static_cast<float>(norm_all[t][i]));
+            }
+        }
+
+        if (gguf.find_tensor(p + "ssm_in.weight") != nullptr) {
+            Mamba2Config mcfg{};
+            mcfg.d_model          = H;
+            mcfg.n_heads          = sum.ssm_time_step_rank;
+            mcfg.head_dim         = sum.ssm_inner_size / std::max(1u, sum.ssm_time_step_rank);
+            mcfg.d_state          = sum.ssm_state_size;
+            mcfg.n_groups         = sum.ssm_group_count;
+            mcfg.d_conv           = sum.ssm_conv_kernel;
+            mcfg.rms_eps          = static_cast<float>(eps);
+            mcfg.norm_before_gate = false;
+            const uint32_t proj_dim = mcfg.proj_dim();
+            const uint32_t conv_dim = mcfg.conv_dim();
+            const uint32_t d_inner  = mcfg.d_inner();
+
+            auto win_r   = load_matrix_f32_cpu(gguf, io, p + "ssm_in.weight", proj_dim, H);
+            auto wout_r  = load_matrix_f32_cpu(gguf, io, p + "ssm_out.weight", H, d_inner);
+            auto cw_r    = load_matrix_f32_cpu(gguf, io, p + "ssm_conv1d.weight", conv_dim, mcfg.d_conv);
+            auto cb_r    = load_matrix_f32_cpu(gguf, io, p + "ssm_conv1d.bias", 1u, conv_dim);
+            auto a_r     = load_matrix_f32_cpu(gguf, io, p + "ssm_a", 1u, mcfg.n_heads);
+            auto d_r     = load_matrix_f32_cpu(gguf, io, p + "ssm_d", 1u, mcfg.n_heads);
+            auto dtb_r   = load_matrix_f32_cpu(gguf, io, p + "ssm_dt.bias", 1u, mcfg.n_heads);
+            auto snw_r   = load_matrix_f32_cpu(gguf, io, p + "ssm_norm.weight", 1u, d_inner);
+            if (!win_r.ok() || !wout_r.ok() || !cw_r.ok() || !cb_r.ok() ||
+                !a_r.ok() || !d_r.ok() || !dtb_r.ok() || !snw_r.ok()) {
+                return Status::Error(ErrorCode::CorruptFormat, "CPU ref missing Mamba2 tensors");
+            }
+
+            std::vector<uint16_t> proj_f16(static_cast<size_t>(T) * proj_dim, 0u);
+            std::vector<double> tmp_p(proj_dim, 0.0);
+            for (uint32_t t = 0u; t < T; ++t) {
+                matvec_f64(win_r.value().data(), norm_all[t].data(), tmp_p.data(), proj_dim, H);
+                for (uint32_t i = 0u; i < proj_dim; ++i) {
+                    proj_f16[static_cast<size_t>(t) * proj_dim + i] = f32_to_f16(static_cast<float>(tmp_p[i]));
+                }
+            }
+            std::vector<float> conv_st(static_cast<size_t>(mcfg.conv_state_elems()), 0.0f);
+            std::vector<float> ssm_st(static_cast<size_t>(mcfg.ssm_state_elems()), 0.0f);
+            std::vector<uint16_t> y_norm_f16(static_cast<size_t>(T) * d_inner, 0u);
+            if (auto st = mamba2_reference_cpu(
+                    mcfg, proj_f16, cw_r.value(), cb_r.value(), a_r.value(), d_r.value(),
+                    dtb_r.value(), snw_r.value(), conv_st, ssm_st, y_norm_f16, T); !st.ok()) {
+                return st;
+            }
+            std::vector<double> yn_d(d_inner, 0.0);
+            std::vector<double> delta(H, 0.0);
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t i = 0u; i < d_inner; ++i) {
+                    yn_d[i] = static_cast<double>(f16_to_f32(y_norm_f16[static_cast<size_t>(t) * d_inner + i]));
+                }
+                matvec_f64(wout_r.value().data(), yn_d.data(), delta.data(), H, d_inner);
+                for (uint32_t i = 0u; i < H; ++i) res_all[t][i] += delta[i];
+            }
+        } else if (gguf.find_tensor(p + "ffn_up_exps.weight") != nullptr) {
+            const uint32_t E = sum.expert_count;
+            const uint32_t K = sum.expert_used_count;
+            const uint32_t Ne = sum.expert_feed_forward_length;
+            const uint32_t Ns = sum.expert_shared_feed_forward_length;
+
+            auto rw_r = load_matrix_f32_cpu(gguf, io, p + "ffn_gate_inp.weight", E, H);
+            if (!rw_r.ok()) return rw_r.status();
+            std::vector<float> rb;
+            if (gguf.find_tensor(p + "exp_probs_b.bias") != nullptr) {
+                auto rb_r = load_matrix_f32_cpu(gguf, io, p + "exp_probs_b.bias", 1u, E);
+                if (!rb_r.ok()) return rb_r.status();
+                rb = std::move(rb_r.value());
+            }
+
+            MoeRouterConfig rcfg{};
+            rcfg.hidden_size       = H;
+            rcfg.n_experts         = E;
+            rcfg.top_k             = K;
+            rcfg.activation        = MoeRouterActivation::Sigmoid;
+            rcfg.normalize_weights = sum.expert_weights_norm;
+            rcfg.weight_scale      = (sum.expert_weights_scale > 0.0f) ? sum.expert_weights_scale : 1.0f;
+
+            std::vector<int32_t> topk_ids(static_cast<size_t>(T) * K, 0);
+            std::vector<float>   topk_w(static_cast<size_t>(T) * K, 0.0f);
+            if (auto st = moe_router_reference_cpu(rcfg, norm_f16, rw_r.value(), rb, T, topk_ids, topk_w); !st.ok()) {
+                return st;
+            }
+
+            auto up_all_r = load_matrix_f32_cpu(gguf, io, p + "ffn_up_exps.weight", E * Ne, H);
+            auto dn_all_r = load_matrix_f32_cpu(gguf, io, p + "ffn_down_exps.weight", E * H, Ne);
+            if (!up_all_r.ok() || !dn_all_r.ok()) return Status::Error(ErrorCode::CorruptFormat, "CPU ref missing MoE exps");
+
+            std::vector<float> sh_up, sh_dn;
+            if (Ns > 0u && gguf.find_tensor(p + "ffn_up_shexp.weight") != nullptr) {
+                auto su_r = load_matrix_f32_cpu(gguf, io, p + "ffn_up_shexp.weight", Ns, H);
+                auto sd_r = load_matrix_f32_cpu(gguf, io, p + "ffn_down_shexp.weight", H, Ns);
+                if (!su_r.ok() || !sd_r.ok()) return Status::Error(ErrorCode::CorruptFormat, "CPU ref missing shexp");
+                sh_up = std::move(su_r.value());
+                sh_dn = std::move(sd_r.value());
+            }
+
+            std::vector<double> inter(Ne, 0.0), delta(H, 0.0), sh_inter(Ns, 0.0);
+            for (uint32_t t = 0u; t < T; ++t) {
+                std::vector<double> acc(H, 0.0);
+                if (!sh_up.empty()) {
+                    matvec_f64(sh_up.data(), norm_all[t].data(), sh_inter.data(), Ns, H);
+                    for (uint32_t i = 0u; i < Ns; ++i) {
+                        const double v = (sh_inter[i] > 0.0) ? sh_inter[i] : 0.0;
+                        sh_inter[i] = v * v;
+                    }
+                    matvec_f64(sh_dn.data(), sh_inter.data(), delta.data(), H, Ns);
+                    for (uint32_t i = 0u; i < H; ++i) acc[i] += delta[i];
+                }
+                for (uint32_t k = 0u; k < K; ++k) {
+                    const uint32_t eid = static_cast<uint32_t>(topk_ids[static_cast<size_t>(t) * K + k]);
+                    const double   w   = static_cast<double>(topk_w[static_cast<size_t>(t) * K + k]);
+                    const float* w_up = up_all_r.value().data() + static_cast<size_t>(eid) * Ne * H;
+                    const float* w_dn = dn_all_r.value().data() + static_cast<size_t>(eid) * H * Ne;
+                    matvec_f64(w_up, norm_all[t].data(), inter.data(), Ne, H);
+                    for (uint32_t i = 0u; i < Ne; ++i) {
+                        const double v = (inter[i] > 0.0) ? inter[i] : 0.0;
+                        inter[i] = v * v;
+                    }
+                    matvec_f64(w_dn, inter.data(), delta.data(), H, Ne);
+                    for (uint32_t i = 0u; i < H; ++i) acc[i] += w * delta[i];
+                }
+                for (uint32_t i = 0u; i < H; ++i) res_all[t][i] += acc[i];
+            }
+        } else {
+            const uint32_t n_hq  = sum.head_count;
+            const uint32_t n_hkv = sum.head_count_kv;
+            const uint32_t D     = sum.key_length ? sum.key_length : (H / n_hq);
+            const uint32_t gqa   = n_hq / n_hkv;
+            const double   sc    = 1.0 / std::sqrt(static_cast<double>(D));
+
+            auto wq_r = load_matrix_f32_cpu(gguf, io, p + "attn_q.weight", n_hq * D, H);
+            auto wk_r = load_matrix_f32_cpu(gguf, io, p + "attn_k.weight", n_hkv * D, H);
+            auto wv_r = load_matrix_f32_cpu(gguf, io, p + "attn_v.weight", n_hkv * D, H);
+            auto wo_r = load_matrix_f32_cpu(gguf, io, p + "attn_output.weight", H, n_hq * D);
+            if (!wq_r.ok() || !wk_r.ok() || !wv_r.ok() || !wo_r.ok()) {
+                return Status::Error(ErrorCode::CorruptFormat, "CPU ref missing Attn tensors");
+            }
+
+            std::vector<std::vector<double>> Q(T, std::vector<double>(n_hq * D, 0.0));
+            std::vector<std::vector<double>> K(T, std::vector<double>(n_hkv * D, 0.0));
+            std::vector<std::vector<double>> Val(T, std::vector<double>(n_hkv * D, 0.0));
+            for (uint32_t t = 0u; t < T; ++t) {
+                matvec_f64(wq_r.value().data(), norm_all[t].data(), Q[t].data(), n_hq * D, H);
+                matvec_f64(wk_r.value().data(), norm_all[t].data(), K[t].data(), n_hkv * D, H);
+                matvec_f64(wv_r.value().data(), norm_all[t].data(), Val[t].data(), n_hkv * D, H);
+            }
+            std::vector<double> aout(n_hq * D, 0.0), delta(H, 0.0);
+            for (uint32_t t = 0u; t < T; ++t) {
+                std::vector<double> scores(t + 1u, 0.0);
+                for (uint32_t hq = 0u; hq < n_hq; ++hq) {
+                    const uint32_t hkv = hq / gqa;
+                    const double*  qh  = Q[t].data() + hq * D;
+                    double max_s = -std::numeric_limits<double>::infinity();
+                    for (uint32_t s = 0u; s <= t; ++s) {
+                        const double* kh = K[s].data() + hkv * D;
+                        double dot = 0.0;
+                        for (uint32_t d = 0u; d < D; ++d) dot += qh[d] * kh[d];
+                        scores[s] = dot * sc;
+                        if (scores[s] > max_s) max_s = scores[s];
+                    }
+                    double sum_e = 0.0;
+                    for (uint32_t s = 0u; s <= t; ++s) {
+                        scores[s] = std::exp(scores[s] - max_s);
+                        sum_e += scores[s];
+                    }
+                    double* oh = aout.data() + hq * D;
+                    std::fill(oh, oh + D, 0.0);
+                    for (uint32_t s = 0u; s <= t; ++s) {
+                        const double  w  = scores[s] / sum_e;
+                        const double* vh = Val[s].data() + hkv * D;
+                        for (uint32_t d = 0u; d < D; ++d) oh[d] += w * vh[d];
+                    }
+                }
+                matvec_f64(wo_r.value().data(), aout.data(), delta.data(), H, n_hq * D);
+                for (uint32_t i = 0u; i < H; ++i) res_all[t][i] += delta[i];
+            }
+        }
+    }
+
+    CpuReferenceOutput out{};
+    out.all_logits_f32.resize(static_cast<size_t>(T) * V, 0.0f);
+    out.argmax_per_pos.resize(T, 0);
+    std::vector<double> norm(H, 0.0), logits(V, 0.0);
+    for (uint32_t t = 0u; t < T; ++t) {
+        rmsnorm_f64(res_all[t].data(), out_norm_r.value().data(), norm.data(), H, eps);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        int32_t best_id = 0;
+        float   best_v  = -std::numeric_limits<float>::infinity();
+        float*  dst     = out.all_logits_f32.data() + static_cast<size_t>(t) * V;
+        for (uint32_t v = 0u; v < V; ++v) {
+            const float xf = static_cast<float>(logits[v]);
+            dst[v] = xf;
+            if (xf > best_v) {
+                best_v  = xf;
+                best_id = static_cast<int32_t>(v);
+            }
+        }
+        out.argmax_per_pos[t] = best_id;
+    }
+    out.last_logits_f32.assign(
+        out.all_logits_f32.end() - static_cast<std::ptrdiff_t>(V),
+        out.all_logits_f32.end());
+    return out;
+}
+
+core::Result<std::vector<int32_t>> nemotron_h_moe_cpu_reference_greedy(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> prompt_tokens,
+    uint32_t n_generate,
+    std::vector<float>* out_first_step_logits) {
+    std::vector<int32_t> seq(prompt_tokens.begin(), prompt_tokens.end());
+    std::vector<int32_t> gen;
+    gen.reserve(n_generate);
+    for (uint32_t s = 0u; s < n_generate; ++s) {
+        auto r = nemotron_h_moe_cpu_reference_forward(gguf_path, seq);
+        if (!r.ok()) return r.status();
+        if (s == 0u && out_first_step_logits != nullptr) {
+            *out_first_step_logits = r.value().last_logits_f32;
+        }
+        const int32_t tok = r.value().argmax_per_pos.back();
+        gen.push_back(tok);
+        seq.push_back(tok);
+    }
+    return gen;
 }
 
 } // namespace valinor::test_e2e

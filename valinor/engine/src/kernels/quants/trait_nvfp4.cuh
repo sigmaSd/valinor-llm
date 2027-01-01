@@ -190,6 +190,9 @@ struct TraitNVFP4 {
         const _Float16 kOne = static_cast<_Float16>(1.0f);
         #pragma unroll 1
         for (uint32_t pair = 0; pair < 8u; ++pair) {
+            if (k_tile_base + pair * 32u >= K) {
+                break;
+            }
             const uint4 qs = load_u4_nt_dev(payload + pair * 32u + lane);
             // Sub-block 0 (elems 0..15)
             {

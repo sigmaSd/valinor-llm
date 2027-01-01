@@ -7,6 +7,7 @@
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/reference_cpu.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 #include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/server/api_keys.hpp"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -111,6 +113,7 @@ struct CpuServerStartOptions {
     bool                                     dev_reconfigure_enabled  = false;
     bool                                     enable_webui             = true;
     uint32_t                                 num_slots                = 1u;
+    uint32_t                                 max_ctx                  = 2048u;
     uint32_t                                 decode_deadline_ms       = 0u;
     uint32_t                                 interleave_prefill_chunk = 256u;
     uint32_t                                 idle_unload_sec          = 0u;
@@ -126,7 +129,11 @@ struct CpuServerStartOptions {
     std::shared_ptr<ConversationCacheManager> conversation_cache;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder;
+    std::shared_ptr<engine::hooks::LoraHook>           lora_hook;
+    std::vector<engine::hooks::ActiveLoraRef>          default_lora_adapters;
     ModelLoaderFn                            model_loader;
+    ModelPreflightFn                         model_preflight;
+    std::string                              chat_template_source;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
 };
@@ -158,7 +165,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
         const int32_t  eos_id   = tok.eos_token_id();
 
-        runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
+        runner = std::make_unique<MockModelRunner>(vocab_sz, opts.max_ctx, eos_id);
         if (opts.hidden_size_override > 0u) {
             runner->set_hidden_size(opts.hidden_size_override);
         }
@@ -170,7 +177,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
             drafter          = std::move(md);
         }
 
-        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        auto tmpl_res = ChatTemplateEngine::create(opts.chat_template_source, "<|begin_of_text|>", "<|end_of_text|>");
         REQUIRE(tmpl_res.ok());
         tmpl = std::move(tmpl_res.value());
     }
@@ -195,11 +202,13 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
     scfg.enable_grammar_cache     = opts.enable_grammar;
     scfg.enable_prompt_cache      = opts.enable_prompt_cache;
-    scfg.auto_detect_parser       = false;
+    scfg.auto_detect_parser       = !opts.chat_template_source.empty();
     scfg.forced_parser_format     = ParserFormat::MuseAtem;
     scfg.idle_unload_sec          = opts.idle_unload_sec;
     scfg.idle_park_delay_ms       = opts.idle_park_delay_ms;
     scfg.auto_reload_on_request   = opts.auto_reload_on_request;
+    scfg.default_lora_adapters    = opts.default_lora_adapters;
+    scfg.model_preflight          = opts.model_preflight;
 
     srv->scheduler = std::make_unique<ServerScheduler>(
         scfg,
@@ -216,7 +225,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         nullptr,
         opts.vision_encoder,
         srv->monitor_store.get(),
-        opts.modality_encoder);
+        opts.modality_encoder,
+        opts.lora_hook);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -320,9 +330,11 @@ TEST_CASE("B3/B4/L3/M3: Open-Access Comment-Only --api-key-file, Hot-Add/Hot-Rev
         CHECK(cli.Get("/dev/reconfigure")->status == 401);
         CHECK(cli.Post("/dev/reconfigure", R"({"no_graphs":true})", "application/json")->status == 401);
 
-        // /health & /metrics remain open without API key
+        // /health remains open without API key; /metrics is auth-protected (CAT4-R5-M1)!
         CHECK(cli.Get("/health")->status == 200);
-        CHECK(cli.Get("/metrics")->status == 200);
+        CHECK(cli.Get("/metrics")->status == 401);
+        CHECK(cli.Get("/metrics", laptop_bearer)->status == 200);
+        CHECK(cli.Get("/metrics", laptop_xkey)->status == 200);
 
         // Auth works with both Bearer and x-api-key, and L3 parses Launcher name "Chris Laptop"!
         CHECK(cli.Get("/v1/models", laptop_bearer)->status == 200);
@@ -441,6 +453,30 @@ TEST_CASE("B3/L1/M5: All 4 API Protocols, Multi-Token Stop Holdback, ATEM Tools/
         const auto j_lp = nlohmann::json::parse(r_lp->body);
         REQUIRE(j_lp["choices"][0]["logprobs"].is_object());
         CHECK(j_lp["choices"][0]["logprobs"]["tokens"].size() >= 1u);
+
+        // A character split over several tokens: each token alone is invalid UTF-8
+        const auto parrot = encode_script("\xF0\x9F\xA6\x9C<|end_of_text|>");
+        REQUIRE(parrot.size() == 5u);
+        srv->runner_raw->set_scripted_tokens(parrot);
+        auto r_split = cli.Post("/v1/completions", lp_req.dump(), "application/json");
+        REQUIRE(r_split != nullptr);
+        CHECK(r_split->status == 200);
+        const auto j_split = nlohmann::json::parse(r_split->body, nullptr, false);
+        REQUIRE(j_split.is_object());
+        CHECK(j_split["choices"][0]["text"] == "\xF0\x9F\xA6\x9C");
+        CHECK(j_split["choices"][0]["logprobs"]["tokens"][0] == "\xEF\xBF\xBD");
+
+        srv->runner_raw->set_scripted_tokens(parrot);
+        const nlohmann::json lp_chat{
+            {"messages", {{{"role", "user"}, {"content", "Logprobs"}}}},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"logprobs", true},
+            {"top_logprobs", 2},
+        };
+        auto r_split_chat = cli.Post("/v1/chat/completions", lp_chat.dump(), "application/json");
+        REQUIRE(r_split_chat != nullptr);
+        CHECK(r_split_chat->status == 200);
 
         // Invalid JSON / empty body / bad schema -> 400
         CHECK(cli.Post("/v1/completions", "", "application/json")->status == 400);
@@ -1441,9 +1477,11 @@ TEST_CASE("WP1B.3: Per-API-Key Priority Lanes, HTTP 429 Quotas (max_concurrent/r
         REQUIRE(r4 != nullptr);
         CHECK(r4->status == 200);
 
-        // Verify Prometheus counter incremented
-        auto met = cli.Get("/metrics");
+        // Verify Prometheus counter incremented (CAT4-R5-M1: /metrics requires valid API key)
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", vip_hdr);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_quota_rejections_total ") != std::string::npos);
         CHECK(srv->api_keys->quota_rejections_total() >= 5u);
     }
@@ -1637,14 +1675,15 @@ TEST_CASE("WP1B.3: --decode-deadline-ms Prefill/Decode Interleaving, SystemHealt
 
     // 2. SystemHealthGuard Warm & Critical transitions reflected in /metrics & /api/snapshot
     {
-        sensor->set(90.0, 0.50); // Warm!
+        sensor->set(90.0, 0.50); // Thermal-only Warm!
         auto rw = cli.Post("/v1/completions", R"({"prompt":"warm","max_tokens":4})", "application/json");
         REQUIRE(rw != nullptr);
         CHECK(rw->status == 200);
         auto snap_w = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
         CHECK(snap_w["throttle_state"] == "warm");
         CHECK(snap_w["thermal_throttle_active"] == true);
-        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() <= 4u);
+        // M2 E4: thermal-only Warm preserves draft_n_max (only VRAM Warm halves it)
+        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() == 8u);
 
         sensor->set(97.0, 0.50); // Critical!
         auto rc = cli.Post("/v1/completions", R"({"prompt":"crit","max_tokens":4})", "application/json");
@@ -2120,8 +2159,10 @@ TEST_CASE("WP1B.5: Zero-Restart Model Hot-Swap, Standby Mode, Auth, Error Rollba
         CHECK(inf->status == 503);
         CHECK(nlohmann::json::parse(inf->body)["error"]["type"] == "model_unloaded");
 
-        auto met = cli.Get("/metrics");
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", auth);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_model_loaded 0\n") != std::string::npos);
     }
 
@@ -2198,8 +2239,10 @@ TEST_CASE("WP1B.5: Zero-Restart Model Hot-Swap, Standby Mode, Auth, Error Rollba
         CHECK(inf_b->status == 200);
         CHECK(nlohmann::json::parse(inf_b->body)["choices"][0]["text"] == "world");
 
-        auto met = cli.Get("/metrics");
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto met = cli.Get("/metrics", auth);
         REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
         CHECK(met->body.find("valinor_model_loaded 1\n") != std::string::npos);
         CHECK(met->body.find("valinor_model_hotswaps_total 1\n") != std::string::npos);
         CHECK(met->body.find("valinor_loop_count_active 1\n") != std::string::npos);
@@ -2949,9 +2992,11 @@ TEST_CASE("WP1B.6 Server CPU: Monitor Web UI, --no-webui, One-Click Bench/AutoTu
         CHECK(cli.Post("/api/autotune/run", "{}", "application/json")->status == 401);
         CHECK(cli.Get("/api/autotune/status")->status == 401);
 
-        // Pre-image metrics & snapshot checks
-        auto m0 = cli.Get("/metrics");
+        // Pre-image metrics & snapshot checks (CAT4-R5-M1: /metrics requires auth)
+        CHECK(cli.Get("/metrics")->status == 401);
+        auto m0 = cli.Get("/metrics", auth);
         REQUIRE(m0 != nullptr);
+        CHECK(m0->status == 200);
         CHECK(m0->body.find("valinor_vision_encodes_total 0") != std::string::npos);
         CHECK(m0->body.find("valinor_vision_gpu_resident_bytes 0") != std::string::npos);
         auto sn0 = cli.Get("/api/snapshot", auth);
@@ -5289,7 +5334,6 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
             CHECK(static_cast<uint32_t>(tree.parents[i]) < i);
             child_counts[static_cast<size_t>(tree.parents[i])] += 1u;
         }
-        std::array<float, engine::DraftTree::kMaxNodes> child_prob_sums{};
         bool saw_multi_sibling = false;
         for (uint32_t i = 1u; i < tree.n_nodes; ++i) {
             const uint32_t p = static_cast<uint32_t>(tree.parents[i]);
@@ -5297,15 +5341,11 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
             if (n_sib > 1u) {
                 saw_multi_sibling = true;
             }
-            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f / static_cast<float>(n_sib)));
-            child_prob_sums[p] += tree.draft_probs[i];
+            // M1: deterministic pre-TTFT header trees must emit point-mass 1.0f (never 1/n)
+            // so k_gpu_dfs_reject_sample executes exact sequential conditional verification at temp > 0.
+            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
         }
         CHECK(saw_multi_sibling);
-        for (uint32_t p = 0u; p < tree.n_nodes; ++p) {
-            if (child_counts[p] > 0u) {
-                CHECK(child_prob_sums[p] == doctest::Approx(1.0f));
-            }
-        }
 
         // Non-matching anchor returns a single-root tree (n_nodes == 1 -> skipped by scheduler)
         const auto miss_tree = build_pre_ttft_header_tree(999999, muse_cands, 8u);
@@ -5890,12 +5930,20 @@ TEST_CASE("Hotfix: Omitted/null/-1 max_tokens defaults to kUnlimitedMaxTokens ac
         CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"json_schema", 42}}, defs, "m").ok());
 
         CHECK_FALSE(parse_openai_chat_request({{"messages", "not_array"}}, defs, "m").ok());
+        // CAT4-R5-M2 (L1 Residual): non-object messages / content parts return InvalidArgument (HTTP 400),
+        // while valid messages with non-numeric reasoning_budget still parse cleanly!
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({42})},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({42})}},
+            })},
+        }, defs, "m").ok());
         CHECK(parse_openai_chat_request({
             {"messages", nlohmann::json::array({
-                42,
                 {{"role", "user"}},
                 {{"role", "user"}, {"content", nlohmann::json::array({
-                    42,
                     {{"type", "text"}, {"text", "hi"}},
                 })}},
             })},
@@ -6602,6 +6650,7 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         r_cancel.t_end     = now_s - 5.0; // t_end < t_start guard + zero-timing cancel
         r_cancel.cancelled = true;
         r_cancel.client    = c_raw;
+        r_cancel.api_key_name = "anonymous"; // no key required => reported as null
         store.record_request(r_cancel);
 
         CompletedRequestRecord r_zeroms{};
@@ -6614,6 +6663,7 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         r_zeroms.gen_n             = 10u;
         r_zeroms.gen_ms            = 0.0;
         r_zeroms.has_gen_timing    = true;
+        r_zeroms.api_key_name      = "Cursor IDE";
         store.record_request(r_zeroms);
 
         // Trigger retention prune via retention_days update (folds old_rec into rollup!), then test retention_days=0
@@ -6736,6 +6786,15 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         // Requests, summary & stats across all range options
         const auto reqs_all = store.get_requests(10, -1.0);
         CHECK(reqs_all.size() == 5u);
+        const auto key_name_of = [](const nlohmann::json& rows, const std::string& task) {
+            for (const auto& row : rows) {
+                if (row["task"] == task) return row["api_key_name"];
+            }
+            return nlohmann::json("row not found");
+        };
+        CHECK(key_name_of(reqs_all, "req-zeroms") == "Cursor IDE");
+        CHECK(key_name_of(reqs_all, "req-cancel").is_null());
+        CHECK(key_name_of(reqs_all, "req-1").is_null());
         const auto reqs_cap = store.get_requests(2, -1.0);
         CHECK(reqs_cap.size() == 2u);
         const auto reqs_before = store.get_requests(10, now_s - 6.0);
@@ -6766,6 +6825,8 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         rcfg_small.max_in_memory_requests = 3u;
         MonitorStore reloaded(rcfg_small);
         CHECK(reloaded.get_requests(10, -1.0).size() == 3u);
+        CHECK(key_name_of(reloaded.get_requests(10, -1.0), "req-zeroms") == "Cursor IDE");
+        CHECK(key_name_of(reloaded.get_requests(10, -1.0), "req-cancel").is_null());
         CHECK(reloaded.live_window_seconds() == 300u);
 
         {
@@ -6924,6 +6985,8 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         REQUIRE(rq != nullptr);
         CHECK(rq->status == 200);
         CHECK(nlohmann::json::parse(rq->body).size() == 1u);
+        CHECK(nlohmann::json::parse(rq->body)[0]["api_key_name"] == "admin");
+        CHECK(rq->body.find("sk-mon-key") == std::string::npos);
 
         auto sm = cli.Get("/api/summary", auth);
         REQUIRE(sm != nullptr);
@@ -7517,7 +7580,8 @@ TEST_CASE("Round 1 CAT5-H2: ServerScheduler flushes deferred drafter work strict
 }
 
 TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-R2-01 / F-R2-SEH-01 regressions") {
-    // 1. CAT5-R2-B4: compute_interleave_prefill_chunk honors decode_deadline_ms (~64 tok @ 50 ms)
+    // 1. CAT5-R2-B4 + E3: compute_interleave_prefill_chunk honors decode_deadline_ms (~64 tok @ 50 ms)
+    //    and adapts smoothly via closed-loop hysteresis when actual slice duration is measured.
     CHECK(compute_interleave_prefill_chunk(0u, 0u) == 128u);
     CHECK(compute_interleave_prefill_chunk(128u, 0u) == 128u);
     CHECK(compute_interleave_prefill_chunk(128u, 50u) == 64u);
@@ -7526,6 +7590,38 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
     CHECK(compute_interleave_prefill_chunk(128u, 25u) == 32u);
     CHECK(compute_interleave_prefill_chunk(128u, 10u) == 16u);
     CHECK(compute_interleave_prefill_chunk(8u, 50u) == 8u);
+    // Closed-loop measured latency adaptation (decode-aware slice_budget_ms)
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 0.0, 0u, 13.0) == 128u);  // fast decode (<=35% deadline) -> 128
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 0.0, 0u, 20.0) == 64u);   // slower decode (>35% deadline) -> 64
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 30.0, 64u, 9.0) == 96u);  // <90% of 38ms budget -> +32
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 10.0, 128u, 9.0) == 128u);// clamped at 128
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 36.0, 64u, 9.0) == 64u);  // inside [90%,105%] deadband -> hold
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 64u, 9.0) == 16u);  // steep over budget -> scale down
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 41.0, 64u, 9.0) == 48u);  // >105% slight over -> -16 min step
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 16u, 9.0) == 16u);  // floored at 16
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, std::numeric_limits<double>::quiet_NaN(), 64u) == 64u);
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 20.0, 8u) == 64u);   // <16 tok tail ignored -> fallback
+    // Shortest-Remaining-Prefill-First (SRPF) + anti-starvation aging
+    CHECK(select_next_prefill_slot_index({}) == 0u);
+    {
+        const std::array<PrefillCandidateInfo, 3> srpf = {{
+            PrefillCandidateInfo{256u, 0u, 100LL},
+            PrefillCandidateInfo{64u,  0u, 300LL},
+            PrefillCandidateInfo{64u,  0u, 200LL},
+        }};
+        CHECK(select_next_prefill_slot_index(srpf) == 2u); // Shortest remaining (64), FIFO tie-break (200 < 300)
+        const std::array<PrefillCandidateInfo, 3> aged = {{
+            PrefillCandidateInfo{256u, 4u, 100LL},
+            PrefillCandidateInfo{32u,  0u, 200LL},
+            PrefillCandidateInfo{128u, 5u, 300LL},
+        }};
+        CHECK(select_next_prefill_slot_index(aged, 4u) == 2u); // Aged highest deferrals (5 > 4)
+        const std::array<PrefillCandidateInfo, 2> aged_tie = {{
+            PrefillCandidateInfo{256u, 4u, 300LL},
+            PrefillCandidateInfo{128u, 4u, 100LL},
+        }};
+        CHECK(select_next_prefill_slot_index(aged_tie, 4u) == 1u); // Aged tie-break by earliest t_start_ns
+    }
 
     // 2. F-R2-CONC-01 / CAT5-R2-B3: PendingIdlePark MUST gate on true continuous idle time
     //    (now_ns - last_activity_ns_ >= idle_park_delay_ms), NOT stale enqueue ready_at_ns!
@@ -8819,6 +8915,7 @@ TEST_CASE("User Manual Fix #1: Single-token (gen_n <= 1) requests suppress bogus
         CHECK(reqs_r->status == 200);
         const auto reqs_j = nlohmann::json::parse(reqs_r->body);
         REQUIRE(reqs_j.size() == 1u);
+        CHECK(reqs_j[0]["api_key_name"].is_null()); // server without keys
         CHECK(reqs_j[0]["gen_n"].get<uint32_t>() == 1u);
         CHECK(reqs_j[0]["gen_ms"].is_null());
         CHECK(reqs_j[0]["decode_tps"].is_null());
@@ -8928,4 +9025,2380 @@ TEST_CASE("User Manual Fix #1: Single-token (gen_n <= 1) requests suppress bogus
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
+}
+
+TEST_CASE("WP2.2F: Zero-token stop numeric decode_tps=0.0 & fail_slot free_seq recovery (no slot leak)") {
+    CpuServerStartOptions opts{};
+    opts.enable_webui = true;
+    auto srv = start_cpu_server_opts("wp22f_zero_tok_and_fail_recovery", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Immediate EOS (0-token completed stop) -> numeric gen_n=0, decode_tps=0.0 in /api/requests!
+    srv->runner_raw->set_scripted_tokens(encode_script("<|end_of_text|>"));
+    const nlohmann::json req0{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Immediate stop probe"},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto r0 = cli.Post("/v1/completions", req0.dump(), "application/json");
+    REQUIRE(r0 != nullptr);
+    CHECK(r0->status == 200);
+    const auto j0 = nlohmann::json::parse(r0->body);
+    CHECK(j0["usage"]["completion_tokens"].get<uint32_t>() == 0u);
+    CHECK(j0["choices"][0]["finish_reason"].get<std::string>() == "stop");
+
+    auto reqs_r = cli.Get("/api/requests?limit=10");
+    REQUIRE(reqs_r != nullptr);
+    CHECK(reqs_r->status == 200);
+    const auto reqs_j = nlohmann::json::parse(reqs_r->body);
+    REQUIRE(reqs_j.size() == 1u);
+    CHECK(reqs_j[0]["gen_n"].get<uint32_t>() == 0u);
+    CHECK(reqs_j[0]["decode_tps"].is_number());
+    CHECK(reqs_j[0]["decode_tps"].get<double>() == doctest::Approx(0.0));
+
+    // 2. Injected decode failure -> fail_slot frees sequence cleanly (never parks corrupt KV, never leaks slot!)
+    srv->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+    srv->runner_raw->set_fail_decode(true);
+    const nlohmann::json req_fail{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Decode failure probe"},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto rf = cli.Post("/v1/completions", req_fail.dump(), "application/json");
+    REQUIRE(rf != nullptr);
+    CHECK(rf->status >= 500);
+    srv->runner_raw->set_fail_decode(false);
+
+    // Next request on the same single-slot server must succeed immediately with zero leaked sequence!
+    srv->runner_raw->set_scripted_tokens(encode_script("recovered cleanly<|end_of_text|>"));
+    const nlohmann::json req_ok{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Post-failure recovery probe"},
+        {"max_tokens", 32},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto rok = cli.Post("/v1/completions", req_ok.dump(), "application/json");
+    REQUIRE(rok != nullptr);
+    CHECK(rok->status == 200);
+    const auto jok = nlohmann::json::parse(rok->body);
+    CHECK(jok["choices"][0]["text"].get<std::string>() == "recovered cleanly");
+}
+
+TEST_CASE("WP2.2F: GenericThink reasoning_effort budget mapping & active </think> close") {
+    CpuServerStartOptions opts{};
+    // Minimal Cascade-3-style GenericThink template: supports enable_thinking & <think>, NOT reasoning_effort
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("wp22f_generic_think_budget_close", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Model scripts 16 thinking tokens without ever emitting </think>, followed by final answer tokens.
+    // With reasoning_effort="minimal" + max_tokens=48 -> budget = min(128, 48*25/100=12) tokens;
+    // scheduler must actively inject </think>\n and allow subsequent tokens to land in visible `content`!
+    std::vector<int32_t> scripted;
+    const auto think_tok = encode_script("x");
+    REQUIRE(!think_tok.empty());
+    for (int i = 0; i < 22; ++i) {
+        scripted.push_back(think_tok.front());
+    }
+    const auto ans_toks = encode_script("final answer<|end_of_text|>");
+    scripted.insert(scripted.end(), ans_toks.begin(), ans_toks.end());
+    srv->runner_raw->set_scripted_tokens(scripted);
+    const nlohmann::json req{
+        {"model", "Mock-Muse-CPU"},
+        {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Solve this"}}})},
+        {"max_tokens", 48},
+        {"reasoning_effort", "minimal"},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    const auto body = nlohmann::json::parse(res->body);
+    const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+    const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+    CHECK(reasoning.size() == 12u); // Exact budget=12: zero dropped boundary token!
+    CHECK(!content.empty());
+    CHECK(content.find("final") != std::string::npos);
+
+    // 2. Omitting `reasoning_effort` MUST NOT impose a synthetic budget cap on GenericThink!
+    {
+        std::vector<int32_t> s2;
+        for (int i = 0; i < 20; ++i) s2.push_back(think_tok.front());
+        const auto close_and_ans = encode_script("</think>done<|end_of_text|>");
+        s2.insert(s2.end(), close_and_ans.begin(), close_and_ans.end());
+        srv->runner_raw->set_scripted_tokens(s2);
+        const nlohmann::json req2{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "No effort param"}}})},
+            {"max_tokens", 48},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        REQUIRE(res2 != nullptr);
+        REQUIRE(res2->status == 200);
+        const auto b2 = nlohmann::json::parse(res2->body);
+        CHECK(b2["choices"][0]["message"].value("reasoning_content", std::string{}).size() == 20u);
+        CHECK(b2["choices"][0]["message"].value("content", std::string{}).find("done") != std::string::npos);
+    }
+
+    // 3. Premature EOG emitted inside <think> with zero content recovers by closing </think>\n!
+    {
+        std::vector<int32_t> s3;
+        for (int i = 0; i < 4; ++i) s3.push_back(think_tok.front());
+        const auto eog_tok = encode_script("<|end_of_text|>");
+        s3.insert(s3.end(), eog_tok.begin(), eog_tok.end());
+        // Padding tokens consumed while forced </think>\n tokens are popped on mock scripted runner
+        for (int i = 0; i < 12; ++i) s3.push_back(think_tok.front());
+        const auto ans_recovered = encode_script("recovered<|end_of_text|>");
+        s3.insert(s3.end(), ans_recovered.begin(), ans_recovered.end());
+        srv->runner_raw->set_scripted_tokens(s3);
+        const nlohmann::json req3{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Premature EOG"}}})},
+            {"max_tokens", 48},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res3 = cli.Post("/v1/chat/completions", req3.dump(), "application/json");
+        REQUIRE(res3 != nullptr);
+        REQUIRE(res3->status == 200);
+        const auto b3 = nlohmann::json::parse(res3->body);
+        CHECK(b3["choices"][0]["message"].value("reasoning_content", std::string{}).size() == 4u);
+        CHECK(b3["choices"][0]["message"].value("content", std::string{}).find("recovered") != std::string::npos);
+    }
+}
+
+TEST_CASE("WP2.2G: Scheduler GenericThink effort levels, multi-turn whitespace trim & api_key_name JSON") {
+    // 1. All GenericThink reasoning_effort budget mappings (none, low, medium, high) and uncapped default >=4096
+    {
+        CpuServerStartOptions opts{};
+        opts.attach_drafter = true;
+        opts.chat_template_source =
+            "{%- for m in messages %}{{ m.role }}: {{ m.content | trim }}<|im_end|>\n{%- endfor %}"
+            "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+        auto srv = start_cpu_server_opts("wp22g_efforts_and_ws_trim", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        const auto think_tok = encode_script("x");
+        REQUIRE(!think_tok.empty());
+
+        for (const char* effort : {"none", "low", "medium", "high"}) {
+            std::vector<int32_t> s;
+            for (int i = 0; i < 6; ++i) s.push_back(think_tok.front());
+            const auto tail = encode_script("</think>ok<|end_of_text|>");
+            s.insert(s.end(), tail.begin(), tail.end());
+            srv->runner_raw->set_scripted_tokens(s);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", std::string("effort=") + effort}}})},
+                {"max_tokens", 32},
+                {"reasoning_effort", effort},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+        }
+
+        // Large max_tokens >= 4096 without explicit reasoning_effort stays uncapped (no silent budget)
+        {
+            const auto tail = encode_script("a</think>done<|end_of_text|>");
+            srv->runner_raw->set_scripted_tokens(tail);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "large budget"}}})},
+                {"max_tokens", 4096},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+        }
+
+        // Multi-turn trailing whitespace trim retention (Turn 1 emits trailing " \n", Turn 2 template trims before <|im_end|>)
+        {
+            srv->runner_raw->set_scripted_tokens(encode_script("</think>reply \n<|end_of_text|>"));
+            const nlohmann::json turn1{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hello"}}})},
+                {"max_tokens", 32},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r1 = cli.Post("/v1/chat/completions", turn1.dump(), "application/json");
+            REQUIRE(r1 != nullptr);
+            REQUIRE(r1->status == 200);
+
+            srv->runner_raw->set_scripted_tokens(encode_script("</think>second<|end_of_text|>"));
+            const nlohmann::json turn2{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({
+                    {{"role", "user"}, {"content", "hello"}},
+                    {{"role", "assistant"}, {"content", "reply"}},
+                    {{"role", "user"}, {"content", "follow up"}},
+                })},
+                {"max_tokens", 32},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r2 = cli.Post("/v1/chat/completions", turn2.dump(), "application/json");
+            REQUIRE(r2 != nullptr);
+            CHECK(r2->status == 200);
+        }
+
+        // Speculative close-tag natural exit clears queued forced </think> before pop starts
+        {
+            std::vector<int32_t> s;
+            for (int i = 0; i < 4; ++i) s.push_back(think_tok.front());
+            const auto natural = encode_script("</think>natural<|end_of_text|>");
+            s.insert(s.end(), natural.begin(), natural.end());
+            srv->runner_raw->set_scripted_tokens(s);
+            srv->drafter_raw->set_draft_chain(std::vector<int32_t>(s.begin() + 1, s.end()));
+            srv->drafter_raw->set_enabled(true);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "spec close"}}})},
+                {"max_tokens", 16},
+                {"reasoning_effort", "minimal"},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+            srv->drafter_raw->set_enabled(false);
+        }
+    }
+
+    // 2. api_key_name_json + MonitorStore disk round-trip with api_key_name
+    {
+        CHECK(api_key_name_json("").is_null());
+        CHECK(api_key_name_json("anonymous").is_null());
+        CHECK(api_key_name_json("ci-bot").get<std::string>() == "ci-bot");
+
+        const auto dir = std::filesystem::temp_directory_path() / "valinor_wp22g_apikey_store";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        {
+            MonitorStoreConfig mcfg{};
+            mcfg.data_dir = dir;
+            MonitorStore store(mcfg);
+            CompletedRequestRecord rec{};
+            rec.task_id      = "req-ak-1";
+            rec.t_start      = 1798700000.0;
+            rec.t_end        = 1798700001.0;
+            rec.model        = "Cascade-3";
+            rec.api_key_name = "ops-sender";
+            rec.prompt_n     = 16u;
+            rec.gen_n        = 8u;
+            rec.prompt_ms    = 4.0;
+            rec.gen_ms       = 40.0;
+            rec.has_prompt_timing = true;
+            rec.has_gen_timing    = true;
+            store.record_request(rec);
+        }
+        {
+            MonitorStoreConfig mcfg{};
+            mcfg.data_dir = dir;
+            MonitorStore reloaded(mcfg);
+            const auto arr = reloaded.get_requests(10, -1.0);
+            REQUIRE(arr.size() == 1u);
+            CHECK(arr[0]["api_key_name"].get<std::string>() == "ops-sender");
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+}
+
+TEST_CASE("Cascade-3 XML tool calling end-to-end across OpenAI Chat, Anthropic Messages, Responses, stop & tool_choice") {
+    const std::string cascade3_tmpl =
+        "{%- if messages[0]['role'] == 'system' %}"
+        "{{- '<|im_start|>system\\n' ~ messages[0]['content'] }}"
+        "{%- set loop_messages = messages[1:] %}"
+        "{%- else %}"
+        "{{- '<|im_start|>system\\n' }}"
+        "{%- set loop_messages = messages %}"
+        "{%- endif %}"
+        "{%- if tools is defined and tools is iterable and tools | length > 0 %}"
+        "{{- '\\n# Tools\\n<tools>' }}"
+        "{%- for t in tools %}"
+        "{%- set fn = t.function if t.function is defined else t %}"
+        "{{- '\\n<function><name>' ~ fn.name ~ '</name></function>' }}"
+        "{%- endfor %}"
+        "{{- '\\n</tools>' }}"
+        "{%- endif %}"
+        "{{- '<|im_end|>\\n' }}"
+        "{%- for m in loop_messages %}"
+        "{%- if m.role == 'assistant' %}"
+        "{%- if m.reasoning_content is defined and m.reasoning_content is string and m.reasoning_content | trim | length > 0 %}"
+        "{%- set c = '<think>' ~ (m.reasoning_content | trim) ~ '</think>' ~ (m.content | default('', true) | string | trim) %}"
+        "{%- else %}"
+        "{%- set c = m.content | default('', true) | string %}"
+        "{%- if '<think>' not in c and '</think>' not in c %}{%- set c = '<think></think>' ~ c %}{%- endif %}"
+        "{%- endif %}"
+        "{{- '<|im_start|>assistant\\n' }}"
+        "{%- if m.tool_calls is defined and m.tool_calls is iterable and m.tool_calls | length > 0 %}"
+        "{{- (c | trim) ~ '\\n' }}"
+        "{%- for tc in m.tool_calls %}"
+        "{%- set f = tc.function if tc.function is defined else tc %}"
+        "{{- '<tool_call>\\n<function=' ~ f.name ~ '>\\n' }}"
+        "{%- if f.arguments is defined %}"
+        "{%- for k, v in f.arguments|items %}"
+        "{{- '<parameter=' ~ k ~ '>\\n' ~ (v | string) ~ '\\n</parameter>\\n' }}"
+        "{%- endfor %}"
+        "{%- endif %}"
+        "{{- '</function>\\n</tool_call>\\n' }}"
+        "{%- endfor %}"
+        "{%- else %}"
+        "{{- (c | trim) }}"
+        "{%- endif %}"
+        "{{- '<|im_end|>\\n' }}"
+        "{%- elif m.role == 'tool' %}"
+        "{{- '<|im_start|>tool\\n<tool_response>\\n' ~ m.content ~ '\\n</tool_response>\\n<|im_end|>\\n' }}"
+        "{%- else %}"
+        "{{- '<|im_start|>' ~ m.role ~ '\\n' ~ m.content ~ '<|im_end|>\\n' }}"
+        "{%- endif %}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>' }}{%- endif %}";
+
+    // Build Tekken-style tokenizer with UserDefined <think>/</think>/<tool_call>/</tool_call>
+    auto make_cascade3_tok = []() {
+        using engine::vocab::PreTokenizerKind;
+        using engine::vocab::Tokenizer;
+        using engine::vocab::TokenizerModel;
+        using engine::vocab::TokenizerSpec;
+        using TokKind = engine::vocab::TokenType;
+        TokenizerSpec spec{};
+        spec.model         = TokenizerModel::ByteBpe;
+        spec.pre_tokenizer = PreTokenizerKind::Tekken;
+        auto push = [&](const std::string& s, TokKind tt) -> int32_t {
+            const int32_t id = static_cast<int32_t>(spec.tokens.size());
+            spec.tokens.push_back(s);
+            spec.token_types.push_back(static_cast<int32_t>(tt));
+            return id;
+        };
+        spec.unk_token_id     = push("<unk>", TokKind::Control);
+        spec.bos_token_id     = push("<s>", TokKind::Control);
+        (void)push("</s>", TokKind::Control);
+        (void)push("<|im_start|>", TokKind::Control);
+        spec.eos_token_id     = push("<|im_end|>", TokKind::Control);
+        (void)push("<think>", TokKind::UserDefined);
+        (void)push("</think>", TokKind::UserDefined);
+        (void)push("<tool_call>", TokKind::UserDefined);
+        (void)push("</tool_call>", TokKind::UserDefined);
+        (void)push("<tool_response>", TokKind::UserDefined);
+        (void)push("</tool_response>", TokKind::UserDefined);
+        for (int b = 0; b < 256; ++b) {
+            const char ch = static_cast<char>(b);
+            (void)push(engine::vocab::gpt2_bytes_to_unicode(std::string_view(&ch, 1u)), TokKind::Normal);
+        }
+        spec.add_bos_token = true;
+        auto r = Tokenizer::from_spec(std::move(spec));
+        REQUIRE(r.ok());
+        return std::move(r.value());
+    };
+
+    const auto tok_ref = make_cascade3_tok();
+    auto enc_c3 = [&](std::string_view text) {
+        auto r = tok_ref.encode(text, engine::vocab::EncodeOptions{false, false, true});
+        REQUIRE(r.ok());
+        return std::move(r.value());
+    };
+
+    auto tmpl_r = ChatTemplateEngine::create(cascade3_tmpl, "<s>", "<|im_end|>");
+    REQUIRE(tmpl_r.ok());
+    REQUIRE(tmpl_r.value().recommended_parser_format() == ParserFormat::GenericThink);
+
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok_ref.vocab_size()), 4096u, tok_ref.eos_token_id());
+    runner->set_model_identity("Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M", "nemotron_h_moe");
+    MockModelRunner* runner_raw = runner.get();
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    SchedulerConfig scfg{};
+    scfg.model_id           = "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M";
+    scfg.num_slots          = 1u;
+    scfg.auto_detect_parser = true;
+    ServerScheduler sched(
+        scfg,
+        std::move(runner),
+        nullptr,
+        make_cascade3_tok(),
+        std::move(tmpl_r.value()),
+        &rt_store);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    const nlohmann::json tools_def = nlohmann::json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "search_files"},
+                {"description", "Search files"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}}},
+                        {"pattern", {{"type", "string"}}},
+                        {"max_results", {{"type", "integer"}}},
+                    }},
+                    {"required", nlohmann::json::array({"path", "pattern"})},
+                }},
+            }},
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "read_file"},
+                {"description", "Read file"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {{"path", {{"type", "string"}}}}},
+                    {"required", nlohmann::json::array({"path"})},
+                }},
+            }},
+        },
+    });
+
+    const std::string live_cascade3_xml =
+        "Let me use search_files.</think>\n"
+        "<tool_call>\n"
+        "<function=search_files>\n"
+        "<parameter=path>\n"
+        "C:\\Users\\Chris\\Documents\\LLM Output\\zombie-wave-survival\n"
+        "</parameter>\n"
+        "<parameter=pattern>\n"
+        "[0-9]+ startWave\n"
+        "</parameter>\n"
+        "<parameter=max_results>\n"
+        "25\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<|im_end|>";
+
+    // 1. OpenAI /v1/chat/completions non-streaming: exact structured tool_calls + content:null + finish_reason:"tool_calls"
+    runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+    const nlohmann::json chat_req{
+        {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+        {"messages", nlohmann::json::array({
+            {{"role", "system"}, {"content", "You are a helpful coding assistant."}},
+            {{"role", "user"}, {"content", "Search for startWave."}},
+        })},
+        {"tools", tools_def},
+        {"tool_choice", "auto"},
+        {"temperature", 0.0},
+        {"max_tokens", 256},
+        {"stream", false},
+    };
+    {
+        auto r = cli.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+        const auto j = nlohmann::json::parse(r->body);
+        CHECK(j["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j["choices"][0]["message"]["content"].is_null());
+        CHECK(j["choices"][0]["message"]["reasoning_content"] == "Let me use search_files.");
+        REQUIRE(j["choices"][0]["message"]["tool_calls"].size() == 1u);
+        const auto& tc = j["choices"][0]["message"]["tool_calls"][0];
+        CHECK(tc["id"] == "call_0");
+        CHECK(tc["type"] == "function");
+        CHECK(tc["function"]["name"] == "search_files");
+        const auto args = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
+        CHECK(args["path"] == "C:\\Users\\Chris\\Documents\\LLM Output\\zombie-wave-survival");
+        CHECK(args["pattern"] == "[0-9]+ startWave");
+        CHECK(args["max_results"].is_number_integer());
+        CHECK(args["max_results"] == 25);
+
+        // Turn 2 round-trip with assistant reasoning_content + content:null + tool_calls + tool response -> prefix hit!
+        runner_raw->set_scripted_tokens(enc_c3("Got it.</think>\nFound startWave at line 42.<|im_end|>"));
+        nlohmann::json turn2 = chat_req;
+        turn2["messages"].push_back(j["choices"][0]["message"]);
+        turn2["messages"].push_back({
+            {"role", "tool"},
+            {"tool_call_id", "call_0"},
+            {"content", "game.js:42: function startWave() {"},
+        });
+        auto r2 = cli.Post("/v1/chat/completions", turn2.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        REQUIRE(r2->status == 200);
+        const auto j2 = nlohmann::json::parse(r2->body);
+        CHECK(j2["choices"][0]["finish_reason"] == "stop");
+        CHECK(j2["choices"][0]["message"]["content"] == "\nFound startWave at line 42.");
+        CHECK(j2["timings"]["cache_n"].get<uint32_t>() >= 16u);
+    }
+
+    // 2. OpenAI /v1/chat/completions SSE streaming: ZERO delta.content leakage, clean delta.tool_calls + finish_reason:"tool_calls"!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stream_req = chat_req;
+        stream_req["stream"] = true;
+        auto rs = cli.Post("/v1/chat/completions", stream_req.dump(), "application/json");
+        REQUIRE(rs != nullptr);
+        REQUIRE(rs->status == 200);
+        const auto frames = parse_sse_json_frames(rs->body);
+        bool saw_content_delta = false;
+        bool saw_tool_delta    = false;
+        std::string final_reason;
+        std::string streamed_reasoning;
+        for (const auto& f : frames) {
+            const auto& ch = f["choices"][0];
+            if (ch["delta"].contains("content")) {
+                saw_content_delta = true;
+            }
+            if (ch["delta"].contains("reasoning_content")) {
+                streamed_reasoning += ch["delta"]["reasoning_content"].get<std::string>();
+            }
+            if (ch["delta"].contains("tool_calls")) {
+                saw_tool_delta = true;
+                CHECK(ch["delta"]["tool_calls"][0]["index"] == 0);
+                CHECK(ch["delta"]["tool_calls"][0]["id"] == "call_0");
+                CHECK(ch["delta"]["tool_calls"][0]["function"]["name"] == "search_files");
+            }
+            if (!ch["finish_reason"].is_null()) {
+                final_reason = ch["finish_reason"].get<std::string>();
+            }
+        }
+        CHECK_FALSE(saw_content_delta);
+        CHECK(saw_tool_delta);
+        CHECK(streamed_reasoning == "Let me use search_files.");
+        CHECK(final_reason == "tool_calls");
+    }
+
+    // 3. Stop sequence at `</tool_call>` and `</function>` + bare `<function=...>` without `<tool_call>`!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stop_tc = chat_req;
+        stop_tc["stop"] = nlohmann::json::array({"</tool_call>"});
+        auto r_st1 = cli.Post("/v1/chat/completions", stop_tc.dump(), "application/json");
+        REQUIRE(r_st1 != nullptr);
+        REQUIRE(r_st1->status == 200);
+        const auto j_st1 = nlohmann::json::parse(r_st1->body);
+        CHECK(j_st1["choices"][0]["finish_reason"] == "tool_calls");
+        REQUIRE(j_st1["choices"][0]["message"]["tool_calls"].size() == 1u);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stop_fn = chat_req;
+        stop_fn["stop"] = nlohmann::json::array({"</function>"});
+        auto r_st2 = cli.Post("/v1/chat/completions", stop_fn.dump(), "application/json");
+        REQUIRE(r_st2 != nullptr);
+        REQUIRE(r_st2->status == 200);
+        const auto j_st2 = nlohmann::json::parse(r_st2->body);
+        CHECK(j_st2["choices"][0]["finish_reason"] == "tool_calls");
+        REQUIRE(j_st2["choices"][0]["message"]["tool_calls"].size() == 1u);
+
+        // Bare unclosed <function=...> directly from Chris's live Hermes bug report!
+        const std::string bare_xml =
+            "plan</think>\n"
+            "<function=search_files>\n"
+            "<parameter=path>\nC:\\proj\n</parameter>\n"
+            "<parameter=pattern>\nfunction startWave\n</parameter>\n"
+            "<|im_end|>";
+        runner_raw->set_scripted_tokens(enc_c3(bare_xml));
+        auto r_bare = cli.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+        REQUIRE(r_bare != nullptr);
+        REQUIRE(r_bare->status == 200);
+        const auto j_bare = nlohmann::json::parse(r_bare->body);
+        CHECK(j_bare["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j_bare["choices"][0]["message"]["content"].is_null());
+        REQUIRE(j_bare["choices"][0]["message"]["tool_calls"].size() == 1u);
+        CHECK(j_bare["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "search_files");
+    }
+
+    // 4. tool_choice: "none" (suppresses tools), "required", and {"type":"function","function":{"name":"search_files"}}
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_none = chat_req;
+        tc_none["tool_choice"] = "none";
+        auto r_none = cli.Post("/v1/chat/completions", tc_none.dump(), "application/json");
+        REQUIRE(r_none != nullptr);
+        REQUIRE(r_none->status == 200);
+        const auto j_none = nlohmann::json::parse(r_none->body);
+        CHECK(j_none["choices"][0]["finish_reason"] == "stop");
+        CHECK_FALSE(j_none["choices"][0]["message"].contains("tool_calls"));
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_req = chat_req;
+        tc_req["tool_choice"] = "required";
+        auto r_req = cli.Post("/v1/chat/completions", tc_req.dump(), "application/json");
+        REQUIRE(r_req != nullptr);
+        REQUIRE(r_req->status == 200);
+        CHECK(nlohmann::json::parse(r_req->body)["choices"][0]["finish_reason"] == "tool_calls");
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_named = chat_req;
+        tc_named["tool_choice"] = {{"type", "function"}, {"function", {{"name", "search_files"}}}};
+        auto r_named = cli.Post("/v1/chat/completions", tc_named.dump(), "application/json");
+        REQUIRE(r_named != nullptr);
+        REQUIRE(r_named->status == 200);
+        const auto j_named = nlohmann::json::parse(r_named->body);
+        CHECK(j_named["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j_named["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "search_files");
+
+        // Named tool_choice not matching any declared tool falls back cleanly to full tool list
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_unmatched = chat_req;
+        tc_unmatched["tool_choice"] = {{"type", "function"}, {"function", {{"name", "missing_fn"}}}};
+        auto r_unm = cli.Post("/v1/chat/completions", tc_unmatched.dump(), "application/json");
+        REQUIRE(r_unm != nullptr);
+        REQUIRE(r_unm->status == 200);
+        CHECK(nlohmann::json::parse(r_unm->body)["choices"][0]["finish_reason"] == "tool_calls");
+    }
+
+    // 5. Anthropic /v1/messages (non-stream + SSE) & OpenAI /v1/responses (non-stream + SSE) with Cascade-3 XML!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        const nlohmann::json anth_req{
+            {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+            {"max_tokens", 256},
+            {"temperature", 0.0},
+            {"tools", nlohmann::json::array({
+                {
+                    {"name", "search_files"},
+                    {"description", "Search files"},
+                    {"input_schema", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"path", {{"type", "string"}}},
+                            {"pattern", {{"type", "string"}}},
+                            {"max_results", {{"type", "integer"}}},
+                        }},
+                    }},
+                },
+            })},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Search"}}})},
+            {"stream", false},
+        };
+        auto ra = cli.Post("/v1/messages", anth_req.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        REQUIRE(ra->status == 200);
+        const auto ja = nlohmann::json::parse(ra->body);
+        CHECK(ja["stop_reason"] == "tool_use");
+        REQUIRE(ja["content"].size() == 2u); // thinking + tool_use (no stray empty text block!)
+        CHECK(ja["content"][0]["type"] == "thinking");
+        CHECK(ja["content"][1]["type"] == "tool_use");
+        CHECK(ja["content"][1]["name"] == "search_files");
+        CHECK(ja["content"][1]["input"]["max_results"] == 25);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json anth_s = anth_req;
+        anth_s["stream"] = true;
+        auto ras = cli.Post("/v1/messages", anth_s.dump(), "application/json");
+        REQUIRE(ras != nullptr);
+        REQUIRE(ras->status == 200);
+        CHECK(ras->body.find("input_json_delta") != std::string::npos);
+        CHECK(ras->body.find("tool_use") != std::string::npos);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        const nlohmann::json resp_req{
+            {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+            {"input", "Search"},
+            {"tools", tools_def},
+            {"max_output_tokens", 256},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto rr = cli.Post("/v1/responses", resp_req.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        REQUIRE(rr->status == 200);
+        const auto jr = nlohmann::json::parse(rr->body);
+        REQUIRE(jr["output"].size() == 2u); // reasoning + function_call (no stray empty message!)
+        CHECK(jr["output"][0]["type"] == "reasoning");
+        CHECK(jr["output"][1]["type"] == "function_call");
+        CHECK(jr["output"][1]["name"] == "search_files");
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json resp_s = resp_req;
+        resp_s["stream"] = true;
+        auto rrs = cli.Post("/v1/responses", resp_s.dump(), "application/json");
+        REQUIRE(rrs != nullptr);
+        REQUIRE(rrs->status == 200);
+        CHECK(rrs->body.find("response.function_call_arguments.done") != std::string::npos);
+    }
+
+    http.stop();
+    sched.stop();
+}
+
+TEST_CASE("WP2.3B Server CPU E2E: Startup --lora-default, Opt-Out, Default-Scale & LoRA-Keyed Multi-Turn Cache Isolation") {
+    using namespace valinor::engine::hooks;
+    using valinor::core::GgufQuantType;
+    using valinor::engine::ProjectionKind;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_wp23b_server_e2e";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // Build two distinct synthetic LoRAs (including TokenEmbd) on disk
+    const auto path_ablit = tmp_dir / "ablit.gguf";
+    const auto path_style = tmp_dir / "style.gguf";
+    {
+        SyntheticLoraSpec s_ablit{};
+        s_ablit.name  = "Ablit-LoRA";
+        s_ablit.alpha = 8.0f;
+        s_ablit.seed  = 0xAA11ull;
+        s_ablit.pairs = {
+            SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, 32u, 16u, 4u, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 16u, 16u, 4u, GgufQuantType::F16, {}, {}},
+        };
+        REQUIRE(write_synthetic_lora_gguf(path_ablit, s_ablit).ok());
+
+        SyntheticLoraSpec s_style = s_ablit;
+        s_style.name              = "Style-LoRA";
+        s_style.seed              = 0xBB22ull;
+        REQUIRE(write_synthetic_lora_gguf(path_style, s_style).ok());
+    }
+
+    auto lora_hook = std::make_shared<LoraHook>();
+    REQUIRE(lora_hook->registry().load_from_gguf(path_ablit, "ablit", 0.75f).ok());
+    REQUIRE(lora_hook->registry().load_from_gguf(path_style, "style", 0.40f).ok());
+
+    const auto tok = make_cpu_server_tokenizer();
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 4096u, tok.eos_token_id());
+    runner->set_model_identity("WP23B-LoRA-TestModel", "muse-glimmer");
+    MockModelRunner* runner_raw = runner.get();
+
+    // Script short reply "hello" + EOS
+    auto reply_toks = tok.encode("hello", engine::vocab::EncodeOptions{false, false, false});
+    REQUIRE(reply_toks.ok());
+    reply_toks.value().push_back(tok.eos_token_id());
+
+    ConversationCacheConfig ccfg{};
+    ccfg.ram_budget_bytes        = 32ull * 1024ull * 1024ull;
+    ccfg.disk_enabled            = true;
+    ccfg.disk_budget_bytes       = 64ull * 1024ull * 1024ull;
+    ccfg.disk_dir                = tmp_dir / "kv_disk";
+    ccfg.prompt_learn_enabled    = true;
+    ccfg.learned_prefixes_path   = tmp_dir / "learned.json";
+    ccfg.prompt_learn_min_tokens = 32u;
+    ccfg.prompt_learn_min_hits   = 2u;
+    ccfg.prompt_learn_max_pinned = 4u;
+    auto conv_cache = std::make_shared<ConversationCacheManager>(ccfg);
+    REQUIRE(conv_cache->initialize(runner_raw->kv_cache_fingerprint()).ok());
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    auto tmpl_r = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl_r.ok());
+
+    // Configure startup --lora-default ablit (at default_scale=0.75)
+    const std::array<LoraDefaultCliSpec, 1> def_cli = {parse_lora_default_cli_spec("ablit").value()};
+    auto resolved_defaults = resolve_default_lora_specs(lora_hook->registry(), def_cli);
+    REQUIRE(resolved_defaults.ok());
+
+    SchedulerConfig scfg{};
+    scfg.model_id              = "WP23B-LoRA-TestModel";
+    scfg.num_slots             = 2u;
+    scfg.enable_prompt_cache   = true;
+    scfg.idle_park_delay_ms    = 0u; // Immediate post-completion parking for deterministic RAM/Disk verification
+    scfg.default_lora_adapters = std::move(resolved_defaults.value());
+
+    ServerScheduler sched(
+        scfg,
+        std::move(runner),
+        nullptr,
+        make_cpu_server_tokenizer(),
+        std::move(tmpl_r.value()),
+        &rt_store,
+        nullptr,
+        nullptr,
+        nullptr,
+        conv_cache,
+        {},
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        lora_hook);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Long (>320 tokens) shared prompt so both VRAM & RAM/Disk (>256 token import floor) trigger cleanly
+    std::string long_sys;
+    for (int i = 0; i < 40; ++i) {
+        long_sys += "You are a helpful deterministic Valinor Native assistant handling LoRA cache tests. ";
+    }
+    const std::string prompt_t1 = long_sys + "Question one.";
+    const std::string prompt_t2 = long_sys + "Question two.";
+
+    auto post_comp = [&](const nlohmann::json& extra) -> nlohmann::json {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json body = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"prompt", prompt_t1},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        for (auto it = extra.begin(); it != extra.end(); ++it) {
+            body[it.key()] = it.value();
+        }
+        auto res = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+
+    // 1. Omitted "lora" activates startup default (ablit@0.75), cold miss on turn 1
+    const auto j1 = post_comp(nlohmann::json::object());
+    CHECK(j1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(0.75f));
+    const uint64_t fp_ablit_075 = lora_hook->registry().compute_lora_fingerprint(lora_hook->active_adapters());
+    CHECK(fp_ablit_075 != 0ull);
+    CHECK(runner_raw->active_lora_fingerprint() == fp_ablit_075);
+
+    // 2. Turn 2 with "lora": null also uses startup default AND hits VRAM LoRA prefix cache!
+    const auto j2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", nullptr}});
+    const uint32_t hit_t2 = j2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>();
+    CHECK(hit_t2 >= 256u);
+    CHECK(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+
+    // 3. Clear VRAM prefix cache -> Turn 3 with default LoRA restores from RAM/Disk cache!
+    runner_raw->clear_prefix_cache();
+    const auto j3 = post_comp(nlohmann::json{{"prompt", long_sys + "Question three."}});
+    CHECK(j3["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+    CHECK(conv_cache->stats().ram_hits_total >= 1u);
+
+    // 4. Explicit opt-out via "lora": [] runs BASE model with ZERO cross-contamination!
+    const auto j_base_1 = post_comp(nlohmann::json{{"lora", nlohmann::json::array()}});
+    CHECK(j_base_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    CHECK(lora_hook->active_adapters().empty());
+    CHECK(runner_raw->active_lora_fingerprint() == 0ull);
+
+    // 5. Explicit opt-out via "lora": "NONE" reuses BASE cache (not ablit!)
+    const auto j_base_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", "NONE"}});
+    CHECK(j_base_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+    CHECK(lora_hook->active_adapters().empty());
+
+    // 6. Per-request override "lora": "style" resolves style's registered default_scale (0.40) & isolates cache!
+    const auto j_style_1 = post_comp(nlohmann::json{{"lora", "style"}});
+    CHECK(j_style_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "style");
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(0.40f));
+
+    const auto j_style_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", "style"}});
+    CHECK(j_style_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+
+    // 7. Same adapter "ablit" at DIFFERENT explicit scale (1.2) MUST miss ablit@0.75 cache, then hit on turn 2!
+    const nlohmann::json ablit_12 = nlohmann::json::array({{{"id", "ablit"}, {"scale", 1.2}}});
+    const auto j_scale_1 = post_comp(nlohmann::json{{"lora", ablit_12}});
+    CHECK(j_scale_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(1.2f));
+
+    const auto j_scale_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", ablit_12}});
+    CHECK(j_scale_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+
+    // 8. Anthropic /v1/messages & OpenAI /v1/responses honor default LoRA + "none" opt-out!
+    {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json anth = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"max_tokens", 8},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hello"}}})},
+        };
+        auto ra = cli.Post("/v1/messages", anth.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        REQUIRE(ra->status == 200);
+        REQUIRE(lora_hook->active_adapters().size() == 1u);
+        CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json resp = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"input", "hello"},
+            {"max_output_tokens", 8},
+            {"lora", "none"},
+        };
+        auto rr = cli.Post("/v1/responses", resp.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        REQUIRE(rr->status == 200);
+        CHECK(lora_hook->active_adapters().empty());
+    }
+
+    http.stop();
+    sched.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("WP2.3B: deferred idle-park and cross-LoRA pinned prefix eviction") {
+    using namespace valinor::engine::hooks;
+    using valinor::core::GgufQuantType;
+    using valinor::engine::ProjectionKind;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_wp23b_deferred_lora_evict";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto path_la = tmp_dir / "la.gguf";
+    const auto path_lb = tmp_dir / "lb.gguf";
+    {
+        SyntheticLoraSpec sp{};
+        sp.name  = "LA";
+        sp.alpha = 4.0f;
+        sp.seed  = 0x1111ull;
+        sp.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, 32u, 16u, 2u, GgufQuantType::F16, {}, {}}};
+        REQUIRE(write_synthetic_lora_gguf(path_la, sp).ok());
+        sp.name = "LB";
+        sp.seed = 0x2222ull;
+        REQUIRE(write_synthetic_lora_gguf(path_lb, sp).ok());
+    }
+
+    auto lora_hook = std::make_shared<LoraHook>();
+    REQUIRE(lora_hook->registry().load_from_gguf(path_la, "la", 1.0f).ok());
+    REQUIRE(lora_hook->registry().load_from_gguf(path_lb, "lb", 1.0f).ok());
+
+    const auto tok = make_cpu_server_tokenizer();
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 4096u, tok.eos_token_id());
+    runner->set_model_identity("WP23B-Deferred", "muse-glimmer");
+    MockModelRunner* runner_raw = runner.get();
+
+    auto reply_toks = tok.encode("ok", engine::vocab::EncodeOptions{false, false, false});
+    REQUIRE(reply_toks.ok());
+    reply_toks.value().push_back(tok.eos_token_id());
+
+    ConversationCacheConfig ccfg{};
+    ccfg.ram_budget_bytes        = 64ull * 1024ull * 1024ull;
+    ccfg.disk_enabled            = true;
+    ccfg.disk_dir                = tmp_dir / "kv";
+    ccfg.disk_budget_bytes       = 64ull * 1024ull * 1024ull;
+    ccfg.prompt_learn_enabled    = true;
+    ccfg.learned_prefixes_path   = tmp_dir / "learned.json";
+    ccfg.prompt_learn_min_hits   = 2u;
+    ccfg.prompt_learn_min_tokens = 32u;
+    ccfg.prompt_learn_max_pinned = 1u; // Forces cross-LoRA eviction when LoRA-B promotes!
+    auto conv_cache = std::make_shared<ConversationCacheManager>(ccfg);
+    REQUIRE(conv_cache->initialize(runner_raw->kv_cache_fingerprint()).ok());
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    auto tmpl_r = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl_r.ok());
+
+    SchedulerConfig scfg{};
+    scfg.model_id            = "WP23B-Deferred";
+    scfg.num_slots           = 2u;
+    scfg.enable_prompt_cache = true;
+    scfg.idle_park_delay_ms  = 60000u; // Keep queued in pending_idle_parks_ until stop() flushes!
+
+    ServerScheduler sched(
+        scfg, std::move(runner), nullptr, make_cpu_server_tokenizer(), std::move(tmpl_r.value()),
+        &rt_store, nullptr, nullptr, nullptr, conv_cache, {}, nullptr, nullptr, nullptr, nullptr, lora_hook);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    std::string sys_a, sys_b;
+    for (int i = 0; i < 12; ++i) {
+        sys_a += "Alpha system prompt prefix for LoRA A pinning test. ";
+        sys_b += "Bravo different prompt prefix for LoRA B eviction test. ";
+    }
+    auto send = [&](const std::string& prompt, const nlohmann::json& lora) {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json body = {
+            {"model", "WP23B-Deferred"},
+            {"prompt", prompt},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"stream", false},
+            {"lora", lora},
+        };
+        auto r = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+    };
+
+    // 1. Two requests under LoRA-A promote & enqueue pinned sys_a in pending_idle_parks_ (fpA)
+    send(sys_a + "one", "la");
+    send(sys_a + "two", "la");
+    // 2. Third request under LoRA-A hits already-pinned sys_a (exercises matched_pinned_prefix + same-LoRA dedup)
+    send(sys_a + "three", "la");
+    // 3. Two requests under LoRA-B enqueue in pending_idle_parks_ alongside fpA (exercises cross-LoRA skip
+    //    in enqueue_pending_idle_park) AND promote sys_b, evicting pinned sys_a across LoRA namespaces!
+    send(sys_b + "one", "lb");
+    send(sys_b + "two", "lb");
+
+    // 4. Stopping scheduler flushes all remaining pending_idle_parks_ across LoRA namespaces
+    http.stop();
+    sched.stop();
+    CHECK(conv_cache->stats().ram_entries >= 1u);
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("M2 Audit C4: 2-slot concurrent Cascade-3 decode_batch premature-think-EOG recovery") {
+    CpuServerStartOptions opts{};
+    opts.num_slots = 2u;
+    // Cascade-3-style GenericThink template starting inside <think>
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("m2_c4_concurrent_think_eog", opts);
+
+    // Scripted sequence:
+    //   - 3 thinking tokens ("t", "h", "i")
+    //   - premature EOG (<|end_of_text|>) emitted while still inside <think> during B=2 decode_batch()
+    //   - padding tokens consumed while scheduler forces remaining tokens of "</think>\n"
+    //   - visible content "recovered_batch_reply" followed by final EOG
+    const auto close_toks = encode_script("</think>\n");
+    REQUIRE(close_toks.size() >= 2u);
+    std::vector<int32_t> scripted = encode_script("thi<|end_of_text|>");
+    const auto pad_tok = encode_script("p");
+    REQUIRE(!pad_tok.empty());
+    for (size_t i = 1u; i < close_toks.size(); ++i) {
+        scripted.push_back(pad_tok.front());
+    }
+    const auto tail = encode_script("recovered_batch_reply<|end_of_text|>");
+    scripted.insert(scripted.end(), tail.begin(), tail.end());
+    srv->runner_raw->set_scripted_tokens(scripted);
+
+    // Deterministic barrier: hold Slot 0 inside prefill() until Slot 1 is enqueued so the worker
+    // is guaranteed to admit Slot 1 on the next tick and decode both slots together in decode_batch()!
+    std::mutex              bar_mu;
+    std::condition_variable bar_cv;
+    bool                    slot0_in_prefill = false;
+    bool                    slot1_submitted  = false;
+    std::atomic<uint32_t>   prefill_calls{0u};
+    srv->runner_raw->set_prefill_hook([&]() {
+        if (prefill_calls.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+            std::unique_lock<std::mutex> lk(bar_mu);
+            slot0_in_prefill = true;
+            bar_cv.notify_all();
+            bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slot1_submitted; });
+        }
+    });
+
+    auto make_chat_req = [](const std::string& req_id, const std::string& prompt) {
+        InferenceRequest req{};
+        req.request_id = req_id;
+        req.is_chat    = true;
+        req.stream     = false;
+        req.max_tokens = 64u;
+        req.sampling.base.temperature = 0.0f;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", prompt}}});
+        req.chat_input.add_generation_prompt = true;
+        return req;
+    };
+
+    auto h0 = srv->scheduler->submit(make_chat_req("c4-slot0", "First concurrent chat"));
+    {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        REQUIRE(bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slot0_in_prefill; }));
+    }
+    auto h1 = srv->scheduler->submit(make_chat_req("c4-slot1", "Second concurrent chat"));
+    {
+        std::lock_guard<std::mutex> lk(bar_mu);
+        slot1_submitted = true;
+    }
+    bar_cv.notify_all();
+
+    auto r0 = h0.wait_for_result();
+    auto r1 = h1.wait_for_result();
+    REQUIRE(r0.ok());
+    REQUIRE(r1.ok());
+
+    // Prove both slots actually ran together through decode_batch() (B=2)
+    CHECK(srv->runner_raw->decode_batch_calls.load() >= 1u);
+    CHECK(srv->runner_raw->max_batch_seen.load() == 2u);
+
+    // Slot 0 hit premature EOG inside decode_batch() while Slot 1 was concurrently decoding:
+    // BEFORE C4 fix, r0.value().content was ""! AFTER C4 fix, both slots recover via </think>\n!
+    INFO("slot0 reasoning='" << r0.value().reasoning_content << "' content='" << r0.value().content << "'");
+    INFO("slot1 reasoning='" << r1.value().reasoning_content << "' content='" << r1.value().content << "'");
+    CHECK(r0.value().reasoning_content == "thi");
+    CHECK(r0.value().content.size() > 0u);
+    CHECK(r0.value().content.find("recovered_batch_reply") != std::string::npos);
+    CHECK(r1.value().reasoning_content == "thi");
+    CHECK(r1.value().content.size() > 0u);
+    CHECK(r1.value().content.find("recovered_batch_reply") != std::string::npos);
+}
+
+TEST_CASE("M2 Audit M1: Pre-TTFT deterministic header tree emits point-mass 1.0f probs for temp > 0") {
+    // 1. Multi-sibling synthetic header tree (anchor 10 with 3 siblings 20, 21, 22)
+    PreTtftHeaderCandidates cands{};
+    cands.sequences.push_back({10, 20, 40});
+    cands.sequences.push_back({10, 21, 41});
+    cands.sequences.push_back({10, 22, 42});
+
+    const auto tree = build_pre_ttft_header_tree(10, cands, engine::DraftTree::kMaxNodes);
+    REQUIRE(tree.n_nodes == 7u);
+    for (uint32_t i = 0u; i < tree.n_nodes; ++i) {
+        INFO("node=" << i << " parent=" << tree.parents[i] << " draft_prob=" << tree.draft_probs[i]);
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+    }
+
+    // 2. Verify exact unbiased stochastic sampling at temp=1.0 via cpu_reference_dfs_reject_sample:
+    //    8 equiprobable target tokens {20, 21, 22, 30, 31, 32, 33, 34} -> true p(any sibling) = 3/8 = 0.375.
+    //    Heuristic 1/3 sibling probs inflated acceptance to ~0.756; point-mass 1.0f achieves exact ~0.375.
+    std::vector<engine::kernels::VTopKRow> rows(tree.n_nodes);
+    for (uint32_t n = 0u; n < tree.n_nodes; ++n) {
+        rows[n].k = 8u;
+        const std::array<int32_t, 8> tids{20, 21, 22, 30, 31, 32, 33, 34};
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            rows[n].ids[j]    = tids[j];
+            rows[n].logits[j] = 0.0f;
+        }
+        rows[n].lse = std::log(8.0f);
+    }
+
+    uint32_t first_tok_in_siblings = 0u;
+    uint32_t first_tok_is_sib0     = 0u;
+    constexpr uint32_t kTrials     = 2000u;
+    for (uint32_t t = 0u; t < kTrials; ++t) {
+        engine::kernels::CpuDfsSampleConfig scfg{};
+        scfg.step_seq    = 1u;
+        scfg.n_nodes     = tree.n_nodes;
+        scfg.temperature = 1.0f;
+        scfg.top_p       = 1.0f;
+        scfg.rng_seed    = 0xCAFEBABE12340000ULL + t;
+        scfg.rng_counter = 1u;
+        const auto mb = engine::kernels::cpu_reference_dfs_reject_sample(
+            rows,
+            std::span<const int32_t>(tree.tokens.data(), tree.n_nodes),
+            std::span<const int32_t>(tree.parents.data(), tree.n_nodes),
+            std::span<const float>(tree.draft_probs.data(), tree.n_nodes),
+            {},
+            scfg);
+        REQUIRE(mb.accepted_count >= 1u);
+        const int32_t tok0 = mb.accepted_tokens[0];
+        if (tok0 == 20 || tok0 == 21 || tok0 == 22) {
+            ++first_tok_in_siblings;
+        }
+        if (tok0 == 20) {
+            ++first_tok_is_sib0;
+        }
+    }
+    const double p_any_sib = static_cast<double>(first_tok_in_siblings) / static_cast<double>(kTrials);
+    const double p_sib0    = static_cast<double>(first_tok_is_sib0) / static_cast<double>(kTrials);
+    INFO("p_any_sib=" << p_any_sib << " (expected 0.375), p_sib0=" << p_sib0 << " (expected 0.125)");
+    CHECK(p_any_sib == doctest::Approx(0.375).epsilon(0.035));
+    CHECK(p_sib0 == doctest::Approx(0.125).epsilon(0.025));
+}
+
+TEST_CASE("M2 Audit H7: Scheduler worker exception guard catches exceptions, logs diagnostics, fails affected slot cleanly, and keeps serving") {
+    // 1. Live HTTP test: throwing std::runtime_error AND non-std exception inside prefill hook
+    //    must NEVER terminate the server; returns HTTP 500 cleanly, emits structured diagnostic,
+    //    and serves the very next request with HTTP 200!
+    {
+        CpuServerStartOptions opts{};
+        opts.num_slots = 1u;
+        opts.model_loader = [](const ModelLoadSpec&) -> core::Result<LoadedModelBundle> {
+            throw std::runtime_error("injected loader exception");
+        };
+        auto srv = start_cpu_server_opts("m2_h7_http_exception_guard", opts);
+        srv->runner_raw->set_scripted_tokens(encode_script("alive after exception<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        std::atomic<uint32_t> call_idx{0u};
+        srv->runner_raw->set_prefill_hook([&]() {
+            const uint32_t n = call_idx.fetch_add(1u, std::memory_order_acq_rel);
+            if (n == 0u) {
+                throw std::runtime_error("injected prefill boom");
+            }
+            if (n == 1u) {
+                throw 42; // Non-std::exception path
+            }
+        });
+
+        const nlohmann::json req_body{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "trigger fault"}}})},
+            {"max_tokens", 32},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+
+        // 1a. std::exception inside prefill -> HTTP 500 + structured [scheduler] ERROR log
+        {
+            core::ScopedDiagnosticCapture cap;
+            auto r1 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r1 != nullptr);
+            CHECK(r1->status == 500);
+            CHECK(r1->body.find("injected prefill boom") != std::string::npos);
+            bool saw_sched_err = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("[valinor-server] ERROR [scheduler]") != std::string::npos &&
+                    line.find("injected prefill boom") != std::string::npos) {
+                    saw_sched_err = true;
+                }
+            }
+            CHECK(saw_sched_err);
+        }
+
+        // 1b. Non-std::exception inside prefill -> HTTP 500 + structured [scheduler] ERROR log
+        {
+            core::ScopedDiagnosticCapture cap;
+            auto r2 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r2 != nullptr);
+            CHECK(r2->status == 500);
+            CHECK(r2->body.find("unknown non-std exception") != std::string::npos);
+            bool saw_unknown_err = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("[valinor-server] ERROR [scheduler]") != std::string::npos &&
+                    line.find("unknown non-std exception") != std::string::npos) {
+                    saw_unknown_err = true;
+                }
+            }
+            CHECK(saw_unknown_err);
+        }
+
+        // 1c. Next request succeeds cleanly with HTTP 200 -> scheduler worker stayed alive & no slot leaked!
+        {
+            auto r3 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r3 != nullptr);
+            REQUIRE(r3->status == 200);
+            const auto j3 = nlohmann::json::parse(r3->body);
+            CHECK(j3["choices"][0]["message"]["content"].get<std::string>() == "alive after exception");
+            CHECK_FALSE(srv->scheduler->is_busy());
+        }
+
+        // 1d. Exception inside ControlOp (load_model) completes control op with InternalError (never hangs!)
+        {
+            ModelLoadSpec spec{};
+            spec.model_path = "dummy.gguf";
+            spec.force      = true;
+            auto lst = srv->scheduler->load_model(spec);
+            CHECK_FALSE(lst.ok());
+            CHECK(lst.code == core::ErrorCode::InternalError);
+            CHECK(lst.message.find("injected loader exception") != std::string::npos);
+        }
+    }
+
+    // 2. Decode-step & admission-step exception guard using a throwing IModelRunner wrapper
+    {
+        class ThrowingDecodeAndAdmitRunner final : public engine::IModelRunner {
+        public:
+            explicit ThrowingDecodeAndAdmitRunner(uint32_t vocab_sz, int32_t eos_id)
+                : inner_(vocab_sz, 2048u, eos_id) {
+                engine::LoopConfig lc{};
+                lc.loop_count     = 1u;
+                lc.max_loop_count = 4u;
+                lc.loop_start     = 0u;
+                lc.loop_end       = 2u;
+                inner_.set_loop_config(lc);
+            }
+            void set_scripted_tokens(std::vector<int32_t> toks) { inner_.set_scripted_tokens(std::move(toks)); }
+            void set_throw_on_decode(bool v) noexcept { throw_decode_.store(v, std::memory_order_release); }
+            void set_throw_on_set_loop(bool v) noexcept { throw_set_loop_.store(v, std::memory_order_release); }
+
+            core::Status load(const engine::EngineLoadConfig& cfg) override { return inner_.load(cfg); }
+            core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+                return inner_.prefill(req);
+            }
+            core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+                if (throw_decode_.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::runtime_error("injected decode boom");
+                }
+                return inner_.decode_step(req);
+            }
+            core::Result<engine::StepOutput> verify_tree(
+                uint32_t seq_id, const engine::DraftTree& tree, const engine::SamplingConfig& s, bool ct) override {
+                return inner_.verify_tree(seq_id, tree, s, ct);
+            }
+            core::Result<std::vector<float>> get_last_logits_f32() const override {
+                return inner_.get_last_logits_f32();
+            }
+            core::Status set_loop_count(uint32_t lc) override {
+                if (throw_set_loop_.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::runtime_error("injected admit loop boom");
+                }
+                return inner_.set_loop_count(lc);
+            }
+            void reset_graphs() noexcept override { inner_.reset_graphs(); }
+            void clear_kv() noexcept override { inner_.clear_kv(); }
+            void free_seq(uint32_t seq_id) noexcept override { inner_.free_seq(seq_id); }
+            void set_graphs_enabled(bool enabled) noexcept override { inner_.set_graphs_enabled(enabled); }
+            const engine::ModelSpec& spec() const noexcept override { return inner_.spec(); }
+            engine::RunnerTelemetry telemetry() const noexcept override { return inner_.telemetry(); }
+            uint32_t world_size() const noexcept override { return inner_.world_size(); }
+            engine::kv::KvCacheFingerprint kv_cache_fingerprint() const override {
+                return inner_.kv_cache_fingerprint();
+            }
+
+        private:
+            MockModelRunner   inner_;
+            std::atomic<bool> throw_decode_{false};
+            std::atomic<bool> throw_set_loop_{false};
+        };
+
+        class ThrowingClock final : public core::IClock {
+        public:
+            void arm_throw_on_epoch_call(uint32_t target_call) noexcept {
+                epoch_calls_.store(0u, std::memory_order_release);
+                throw_on_epoch_.store(target_call, std::memory_order_release);
+            }
+            int64_t steady_ns() const override { return real_.steady_ns(); }
+            int64_t system_epoch_ns() const override {
+                const uint32_t n = epoch_calls_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                const uint32_t target = throw_on_epoch_.load(std::memory_order_acquire);
+                if (target != 0u && n == target) {
+                    throw_on_epoch_.store(0u, std::memory_order_release);
+                    throw std::runtime_error("injected post-assign clock boom");
+                }
+                return real_.system_epoch_ns();
+            }
+
+        private:
+            core::RealClock               real_{};
+            mutable std::atomic<uint32_t> epoch_calls_{0u};
+            mutable std::atomic<uint32_t> throw_on_epoch_{0u};
+        };
+
+        ThrowingClock clk;
+        auto tok = make_cpu_server_tokenizer();
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+        auto runner = std::make_unique<ThrowingDecodeAndAdmitRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), tok.eos_token_id());
+        auto* raw = runner.get();
+        raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        RuntimeConfigStore rcs;
+        SchedulerConfig scfg{};
+        scfg.model_id  = "H7DecodeAdmitTest";
+        scfg.num_slots = 2u;
+        ServerScheduler sched(
+            scfg, std::move(runner), nullptr, std::move(tok), std::move(tmpl_res.value()), &rcs, &clk);
+        sched.start();
+
+        // 2a. Throw inside decode_step -> fails slot cleanly with InternalError, worker stays alive
+        raw->set_throw_on_decode(true);
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-decode-throw";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+            CHECK(res.status().message.find("injected decode boom") != std::string::npos);
+        }
+
+        // 2b. Throw inside try_start_slot BEFORE slot.ch is moved -> picked.ch receives InternalError (never hangs!)
+        raw->set_throw_on_set_loop(true);
+        {
+            InferenceRequest req{};
+            req.request_id          = "h7-admit-throw";
+            req.is_chat             = false;
+            req.raw_prompt          = "hi";
+            req.max_tokens          = 16u;
+            req.loop_count_override = 2u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+        }
+
+        // 2c. Throw inside try_start_slot AFTER slot.phase=Prefill & slot.ch=move(job.ch):
+        //     admit_queued_jobs sees picked.ch==null, rethrows, worker_loop sweeps active slots & fails slot 0 cleanly!
+        clk.arm_throw_on_epoch_call(2u);
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-post-assign-throw";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+            CHECK(res.status().message.find("injected post-assign clock boom") != std::string::npos);
+        }
+
+        // 2d. Subsequent normal request succeeds cleanly!
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-after-recover";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE(res.ok());
+            CHECK(res.value().content == "hello world");
+        }
+        sched.stop();
+    }
+}
+
+TEST_CASE("M2 Audit E4: ServerScheduler logs health-guard WARN/INFO on throttle transitions without steady-state spam") {
+    struct MutableHealthSensor final : public core::IHealthSensor {
+        std::mutex          mu;
+        core::HealthReading reading{72.0, true, 0.50, true, 8000u, 16000u};
+        core::Result<core::HealthReading> read() override {
+            std::lock_guard<std::mutex> lk(mu);
+            return reading;
+        }
+        void set_temp(double temp_c) {
+            std::lock_guard<std::mutex> lk(mu);
+            reading.max_temp_c = temp_c;
+        }
+    };
+
+    auto sensor = std::make_shared<MutableHealthSensor>();
+    core::HealthGuardConfig hcfg{};
+    hcfg.enabled              = true;
+    hcfg.thermal_soft_c       = 92.0;
+    hcfg.thermal_hard_c       = 98.0;
+    hcfg.thermal_hysteresis_c = 5.0;
+    hcfg.critical_cooldown_ms = 1u;
+    hcfg.poll_interval_ms     = 0u;
+    auto guard = std::make_shared<core::SystemHealthGuard>(hcfg, sensor);
+
+    CpuServerStartOptions opts{};
+    opts.num_slots           = 4u;
+    opts.attach_drafter      = true;
+    opts.enable_prompt_cache = false;
+    opts.idle_park_delay_ms  = 0u;
+    opts.health_guard        = guard;
+    auto srv = start_cpu_server_opts("m2_e4_health_diag", opts);
+    srv->runner_raw->set_scripted_tokens(encode_script(" to=user<|message|>ok<|eot|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Warm up one Normal request first so startup state is settled at Normal.
+    {
+        auto r0 = cli.Post("/v1/completions", R"({"prompt":"init","max_tokens":2})", "application/json");
+        REQUIRE(r0 != nullptr);
+        CHECK(r0->status == 200);
+    }
+
+    auto count_matching = [](const std::vector<std::string>& lines, const std::string& needle) {
+        size_t n = 0u;
+        for (const auto& line : lines) {
+            if (line.find(needle) != std::string::npos) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    core::ScopedDiagnosticCapture cap;
+
+    // 1. Steady Normal -> zero health-guard diagnostics emitted
+    {
+        auto r = cli.Post("/v1/completions", R"({"prompt":"steady_normal","max_tokens":2})", "application/json");
+        REQUIRE(r != nullptr);
+        CHECK(r->status == 200);
+        CHECK(count_matching(cap.lines(), "[health-guard]") == 0u);
+    }
+
+    // 2. Normal -> Warm (thermal-only): emits exactly ONE WARN across multiple requests while steady at Warm!
+    {
+        cap.clear();
+        sensor->set_temp(93.0);
+        auto r1 = cli.Post("/v1/completions", R"({"prompt":"warm1","max_tokens":4})", "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        auto r2 = cli.Post("/v1/completions", R"({"prompt":"warm2","max_tokens":4})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 1u);
+        CHECK(count_matching(lines, "[valinor-server] INFO [health-guard]") == 0u);
+        bool saw_details = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] WARN [health-guard]") != std::string::npos &&
+                line.find("normal -> warm") != std::string::npos &&
+                line.find("max_temp_c=93.0") != std::string::npos &&
+                line.find("vram_pressure_ratio=") != std::string::npos &&
+                line.find("max_active_slots=2") != std::string::npos &&
+                line.find("draft_n_max_cap=8") != std::string::npos &&
+                line.find("Fix:") != std::string::npos) {
+                saw_details = true;
+            }
+        }
+        CHECK(saw_details);
+
+        auto snap_w = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(snap_w["throttle_state"] == "warm");
+        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() == 8u);
+    }
+
+    // 3. Warm -> Normal recovery: emits exactly ONE INFO across multiple steady Normal requests!
+    {
+        cap.clear();
+        sensor->set_temp(72.0);
+        auto r1 = cli.Post("/v1/completions", R"({"prompt":"cool1","max_tokens":4})", "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        auto r2 = cli.Post("/v1/completions", R"({"prompt":"cool2","max_tokens":4})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] INFO [health-guard]") == 1u);
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 0u);
+        bool saw_recovery = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] INFO [health-guard]") != std::string::npos &&
+                line.find("warm -> normal") != std::string::npos &&
+                line.find("max_temp_c=72.0") != std::string::npos &&
+                line.find("max_active_slots=4") != std::string::npos &&
+                line.find("draft_n_max_cap=8") != std::string::npos) {
+                saw_recovery = true;
+            }
+        }
+        CHECK(saw_recovery);
+    }
+
+    // 4. Normal -> Critical -> Normal transitions also emit WARN then INFO
+    {
+        cap.clear();
+        sensor->set_temp(99.0);
+        auto rc = cli.Post("/v1/completions", R"({"prompt":"crit1","max_tokens":4})", "application/json");
+        REQUIRE(rc != nullptr);
+        CHECK(rc->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 1u);
+        bool saw_crit = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] WARN [health-guard]") != std::string::npos &&
+                line.find("normal -> critical") != std::string::npos &&
+                line.find("max_active_slots=1") != std::string::npos &&
+                line.find("draft_n_max_cap=0") != std::string::npos) {
+                saw_crit = true;
+            }
+        }
+        CHECK(saw_crit);
+
+        cap.clear();
+        sensor->set_temp(72.0);
+        auto rn = cli.Post("/v1/completions", R"({"prompt":"norm_after_crit","max_tokens":4})", "application/json");
+        REQUIRE(rn != nullptr);
+        CHECK(rn->status == 200);
+        CHECK(count_matching(cap.lines(), "[valinor-server] INFO [health-guard]") == 1u);
+        CHECK(count_matching(cap.lines(), "critical -> normal") == 1u);
+    }
+}
+
+TEST_CASE("M2 Audit M3: Cascade-3 GenericThink stays uncapped by default and enforces explicit effort/budget caps") {
+    CpuServerStartOptions opts{};
+    opts.max_ctx                 = 8192u;
+    opts.dev_reconfigure_enabled = true;
+    // Cascade-3-style GenericThink template: supports enable_thinking & <think>, NOT reasoning_effort
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("m2_m3_cascade3_uncapped_thinking", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    const auto think_tok = encode_script("x");
+    REQUIRE(think_tok.size() == 1u);
+    const auto close_toks = encode_script("</think>\n");
+    REQUIRE(!close_toks.empty());
+
+    // 1a. max_tokens omitted (resolves to max_allowed_gen > 4096) with NO explicit reasoning_effort
+    //     or reasoning_budget MUST remain uncapped (effective_reasoning_budget == -1) and NOT inject
+    //     </think> at 2048 tokens!
+    {
+        std::vector<int32_t> s;
+        s.reserve(2250u);
+        for (int i = 0; i < 2200; ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("</think>uncapped omitted<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Deep reasoning omitted max"}}})},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == 2200u);
+        CHECK(content.find("uncapped omitted") != std::string::npos);
+        CHECK(content.find("</think>") == std::string::npos);
+    }
+
+    // 1b. Explicit large max_tokens >= 4096 with NO explicit reasoning_effort or reasoning_budget
+    //     MUST also remain uncapped!
+    {
+        std::vector<int32_t> s;
+        s.reserve(2250u);
+        for (int i = 0; i < 2200; ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("</think>uncapped large<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Deep reasoning large max"}}})},
+            {"max_tokens", 6000},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == 2200u);
+        CHECK(content.find("uncapped large") != std::string::npos);
+        CHECK(content.find("</think>") == std::string::npos);
+    }
+
+    // 2. Explicit reasoning_effort ("low", "medium", "high") STILL enforces mapped budget caps
+    //    and actively injects </think>\n cleanly!
+    struct EffortExpectation {
+        const char* effort;
+        size_t      expected_cap;
+    };
+    const EffortExpectation cases[] = {
+        {"low", 384u},
+        {"medium", 1024u},
+        {"high", 2048u},
+    };
+    for (const auto& tc : cases) {
+        std::vector<int32_t> s;
+        s.reserve(tc.expected_cap + close_toks.size() + 32u);
+        for (size_t i = 0; i < tc.expected_cap + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script(std::string("effort_") + tc.effort + "_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", std::string("Explicit ") + tc.effort}}})},
+            {"max_tokens", 6000},
+            {"reasoning_effort", tc.effort},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == tc.expected_cap);
+        CHECK(content.find(std::string("effort_") + tc.effort + "_ok") != std::string::npos);
+    }
+
+    // 3a. Explicit per-request reasoning_budget STILL enforces that exact budget cleanly!
+    {
+        constexpr size_t kReqBudget = 15u;
+        std::vector<int32_t> s;
+        for (size_t i = 0; i < kReqBudget + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("req_budget_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Explicit req budget"}}})},
+            {"max_tokens", 6000},
+            {"reasoning_budget", static_cast<int>(kReqBudget)},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == kReqBudget);
+        CHECK(content.find("req_budget_ok") != std::string::npos);
+    }
+
+    // 3b. Server default --reasoning-budget (via runtime config) STILL enforces that exact budget cleanly!
+    {
+        constexpr size_t kSrvBudget = 20u;
+        REQUIRE(srv->runtime_store.apply_json({{"reasoning_budget", static_cast<int>(kSrvBudget)}}).ok());
+        std::vector<int32_t> s;
+        for (size_t i = 0; i < kSrvBudget + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("srv_budget_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Server default budget"}}})},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == kSrvBudget);
+        CHECK(content.find("srv_budget_ok") != std::string::npos);
+        REQUIRE(srv->runtime_store.apply_json({{"reasoning_budget", -1}}).ok());
+    }
+}
+
+TEST_CASE("CAT4-R5-H1: POST /api/models/load Path Validation, Preflight Active-Model Retention & Cross-Arch LoRA Hot-Swap") {
+    auto write_minimal_arch_gguf = [](const std::filesystem::path& p, const std::string& arch) {
+        std::vector<uint8_t> out = {'G', 'G', 'U', 'F'};
+        auto push_le = [&out](auto v) {
+            const size_t n = out.size();
+            out.resize(n + sizeof(v));
+            std::memcpy(out.data() + n, &v, sizeof(v));
+        };
+        auto push_str = [&](std::string_view s) {
+            push_le(static_cast<uint64_t>(s.size()));
+            out.insert(out.end(), s.begin(), s.end());
+        };
+        push_le(uint32_t{3u}); // version
+        push_le(uint64_t{1u}); // tensor count
+        push_le(uint64_t{1u}); // kv count
+        push_str("general.architecture");
+        push_le(static_cast<uint32_t>(core::GgufValueType::String));
+        push_str(arch);
+        push_str("dummy.weight");
+        push_le(uint32_t{1u}); // n_dims
+        push_le(uint64_t{4u}); // dim[0]
+        push_le(static_cast<uint32_t>(core::GgufQuantType::F32));
+        push_le(uint64_t{0u}); // offset
+        while (out.size() % 32u != 0u) out.push_back(0u);
+        for (int i = 0; i < 4; ++i) push_le(float{1.0f});
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        ofs.flush();
+        REQUIRE(ofs.good());
+    };
+
+    const auto root_dir   = make_temp_dir("cat4_r5_h1_hotswap");
+    const auto models_dir = root_dir / "models";
+    std::error_code ec;
+    std::filesystem::create_directories(models_dir, ec);
+
+    const auto muse_gguf    = models_dir / "muse.gguf";
+    const auto c3_gguf      = models_dir / "cascade3.gguf";
+    const auto bad_arch_g   = models_dir / "exotic.gguf";
+    const auto corrupt_g    = models_dir / "corrupt.gguf";
+    const auto outside_g    = root_dir / "outside_escape.gguf";
+    const auto muse_lora    = models_dir / "muse_style.gguf";
+    const auto c3_lora      = models_dir / "c3_style.gguf";
+    const auto bad_lora_g   = models_dir / "not_a_lora.gguf";
+
+    write_minimal_arch_gguf(muse_gguf, "muse-glimmer");
+    write_minimal_arch_gguf(c3_gguf, "nemotron_h_moe");
+    write_minimal_arch_gguf(bad_arch_g, "exotic_arch_v99");
+    write_minimal_arch_gguf(outside_g, "muse-glimmer");
+    write_minimal_arch_gguf(bad_lora_g, "muse-glimmer");
+    write_text_file(corrupt_g, "NOT_GGUF_DATA");
+
+    engine::hooks::SyntheticLoraSpec mls{};
+    mls.name         = "Muse-Style";
+    mls.architecture = "muse-glimmer";
+    mls.alpha        = 8.0f;
+    mls.pairs.push_back(engine::hooks::SyntheticLoraPairSpec{
+        0u, engine::ProjectionKind::AttnQ, 32u, 32u, 4u, core::GgufQuantType::F16, {}, {}});
+    REQUIRE(engine::hooks::write_synthetic_lora_gguf(muse_lora, mls).ok());
+
+    engine::hooks::SyntheticLoraSpec c3ls = mls;
+    c3ls.name         = "Cascade3-Style";
+    c3ls.architecture = "nemotron_h_moe";
+    REQUIRE(engine::hooks::write_synthetic_lora_gguf(c3_lora, c3ls).ok());
+
+    std::vector<engine::hooks::LoraCliSpec> startup_loras{
+        engine::hooks::LoraCliSpec{"muse_style", muse_lora, 0.8f},
+    };
+
+    auto init_lora_hook = std::make_shared<engine::hooks::LoraHook>();
+    REQUIRE(init_lora_hook->registry().load_from_gguf(muse_lora, "muse_style", 0.8f, nullptr, "muse-glimmer").ok());
+
+    std::atomic<int> loader_invocations{0};
+
+    CpuServerStartOptions opts{};
+    opts.model_path            = muse_gguf.string();
+    opts.lora_hook             = init_lora_hook;
+    opts.default_lora_adapters = {engine::hooks::ActiveLoraRef{"muse_style", 0.8f, false}};
+    opts.model_preflight       = [startup_loras, models_dir](const ModelLoadSpec& spec) -> core::Status {
+        auto pre = preflight_model_load_spec(spec, startup_loras, models_dir, /*emit_cleared_warnings=*/false);
+        return pre.ok() ? core::Status::Ok() : pre.status();
+    };
+    opts.model_loader = [startup_loras, models_dir, &loader_invocations](
+                            const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+        loader_invocations.fetch_add(1, std::memory_order_relaxed);
+        auto pre = preflight_model_load_spec(spec, startup_loras, models_dir, /*emit_cleared_warnings=*/true);
+        if (!pre.ok()) {
+            return pre.status();
+        }
+        auto gguf = core::read_gguf_file(std::filesystem::path(spec.model_path));
+        if (!gguf.ok()) {
+            return gguf.status();
+        }
+        std::string arch = "muse-glimmer";
+        if (const auto* kv = gguf.value().find_kv("general.architecture"); kv != nullptr) {
+            arch = std::string(kv->as_string().value_or("muse-glimmer"));
+        }
+        auto tok  = make_cpu_server_tokenizer();
+        auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 2048u, tok.eos_token_id());
+        const std::string tag = (arch == "nemotron_h_moe") ? "Cascade3-Swapped" : "Muse-Swapped";
+        runner->set_model_identity(tag, arch);
+        runner->set_scripted_tokens(encode_script("swapped_ok<|end_of_text|>"));
+
+        std::shared_ptr<engine::hooks::LoraHook> lh;
+        if (!pre.value().effective_loras.empty()) {
+            lh = std::make_shared<engine::hooks::LoraHook>();
+            for (const auto& ls : pre.value().effective_loras) {
+                if (auto lst = lh->registry().load_from_gguf(ls.path, ls.id, ls.scale, nullptr, arch); !lst.ok()) {
+                    return lst;
+                }
+            }
+        }
+
+        LoadedModelBundle b{};
+        b.lora_hook     = std::move(lh);
+        b.runner        = std::move(runner);
+        b.tokenizer     = std::move(tok);
+        b.chat_template = std::move(tmpl.value());
+        b.model_id      = tag;
+        b.model_path    = spec.model_path;
+        b.load_options  = spec;
+        return b;
+    };
+
+    auto srv = start_cpu_server_opts("cat4_r5_h1_srv", opts);
+    srv->runner_raw->set_scripted_tokens(encode_script("still_alive<|end_of_text|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    auto assert_active_preserved = [&]() {
+        auto st = cli.Get("/api/models/status");
+        REQUIRE(st != nullptr);
+        CHECK(st->status == 200);
+        const auto sj = nlohmann::json::parse(st->body);
+        CHECK(sj["state"] == "loaded");
+        CHECK(sj["model_loaded"] == true);
+        CHECK(sj["model_id"] == "Mock-Muse-CPU");
+        CHECK(loader_invocations.load() == 0);
+    };
+
+    // (a) UNC paths rejected with HTTP 400 BEFORE touching filesystem or unloading active model!
+    {
+        for (const std::string& unc : std::vector<std::string>{
+                 R"(\\attacker\share\evil.gguf)",
+                 "//attacker/share/evil.gguf",
+                 R"(\\?\UNC\attacker\share\evil.gguf)",
+                 R"(\\.\pipe\evil)",
+             }) {
+            auto r = cli.Post("/api/models/load", nlohmann::json{{"model", unc}}.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 400);
+            assert_active_preserved();
+        }
+    }
+
+    // (b) Nonexistent / directory / outside --models-dir / corrupt / unsupported-arch fail preflight AND keep active model loaded!
+    {
+        auto r_miss = cli.Post("/api/models/load", nlohmann::json{{"model", (models_dir / "missing.gguf").string()}}.dump(), "application/json");
+        REQUIRE(r_miss != nullptr);
+        CHECK(r_miss->status == 404);
+        CHECK(r_miss->body.find("prior_model_state=retained") != std::string::npos);
+        assert_active_preserved();
+
+        auto r_dir = cli.Post("/api/models/load", nlohmann::json{{"model", models_dir.string()}}.dump(), "application/json");
+        REQUIRE(r_dir != nullptr);
+        CHECK(r_dir->status == 400);
+        assert_active_preserved();
+
+        auto r_esc = cli.Post("/api/models/load", nlohmann::json{{"model", outside_g.string()}}.dump(), "application/json");
+        REQUIRE(r_esc != nullptr);
+        CHECK(r_esc->status == 403);
+        assert_active_preserved();
+
+        auto r_cor = cli.Post("/api/models/load", nlohmann::json{{"model", corrupt_g.string()}}.dump(), "application/json");
+        REQUIRE(r_cor != nullptr);
+        CHECK(r_cor->status == 400);
+        assert_active_preserved();
+
+        auto r_arch = cli.Post("/api/models/load", nlohmann::json{{"model", bad_arch_g.string()}}.dump(), "application/json");
+        REQUIRE(r_arch != nullptr);
+        CHECK(r_arch->status == 400);
+        assert_active_preserved();
+
+        // Corrupt auxiliary draft_model / mmproj / loop_adapter also fail preflight cleanly
+        auto r_aux = cli.Post("/api/models/load", nlohmann::json{{"model", muse_gguf.string()}, {"draft_model", corrupt_g.string()}}.dump(), "application/json");
+        REQUIRE(r_aux != nullptr);
+        CHECK(r_aux->status == 400);
+        assert_active_preserved();
+
+        // Explicit incompatible LoRA (Cascade-3 LoRA targeting Muse) or non-LoRA GGUF fails preflight WITHOUT unloading active model!
+        auto r_bad_lora = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", muse_gguf.string()},
+                {"lora", nlohmann::json::array({nlohmann::json{{"id", "c3_style"}, {"path", c3_lora.string()}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_bad_lora != nullptr);
+        CHECK(r_bad_lora->status == 400);
+        assert_active_preserved();
+
+        auto r_non_lora = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", muse_gguf.string()},
+                {"lora", nlohmann::json::array({nlohmann::json{{"id", "bad"}, {"path", bad_lora_g.string()}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_non_lora != nullptr);
+        CHECK(r_non_lora->status == 400);
+        assert_active_preserved();
+
+        // Active model still serves inference with 0 downtime!
+        auto inf = cli.Post("/v1/completions", R"({"prompt":"ping","max_tokens":32})", "application/json");
+        REQUIRE(inf != nullptr);
+        CHECK(inf->status == 200);
+        CHECK(nlohmann::json::parse(inf->body)["choices"][0]["text"] == "still_alive");
+    }
+
+    // (c) Cross-arch hot-swap (muse-glimmer -> nemotron_h_moe) WITHOUT explicit lora clears incompatible startup LoRA cleanly!
+    {
+        core::ScopedDiagnosticCapture cap;
+        auto r_swap = cli.Post("/api/models/load", nlohmann::json{{"model", c3_gguf.string()}}.dump(), "application/json");
+        REQUIRE(r_swap != nullptr);
+        CHECK(r_swap->status == 200);
+        const auto sj = nlohmann::json::parse(r_swap->body);
+        CHECK(sj["state"] == "loaded");
+        CHECK(sj["model_id"] == "Cascade3-Swapped");
+        CHECK(sj["architecture"] == "nemotron_h_moe");
+        CHECK(srv->scheduler->registered_lora_ids().empty());
+
+        bool saw_clear_warn = false;
+        for (const auto& line : cap.lines()) {
+            if (line.find("[valinor-server] WARN [lora]") != std::string::npos &&
+                line.find("muse_style") != std::string::npos) {
+                saw_clear_warn = true;
+            }
+        }
+        CHECK(saw_clear_warn);
+
+        // Post-swap inference without explicit 'lora' MUST succeed (stale default_lora_adapters was pruned)!
+        auto inf2 = cli.Post("/v1/completions", R"({"prompt":"after swap","max_tokens":32})", "application/json");
+        REQUIRE(inf2 != nullptr);
+        CHECK(inf2->status == 200);
+        CHECK(nlohmann::json::parse(inf2->body)["choices"][0]["text"] == "swapped_ok");
+    }
+
+    // (d) Explicit lora_adapters attaches matching Cascade-3 LoRA, and explicit lora: [] clears it!
+    {
+        auto r_attach = cli.Post(
+            "/api/models/load",
+            nlohmann::json{
+                {"model", c3_gguf.string()},
+                {"lora_adapters", nlohmann::json::array({nlohmann::json{{"id", "c3_style"}, {"path", c3_lora.string()}, {"scale", 0.5}}})},
+            }.dump(),
+            "application/json");
+        REQUIRE(r_attach != nullptr);
+        CHECK(r_attach->status == 200);
+        CHECK(srv->scheduler->registered_lora_ids() == std::vector<std::string>{"c3_style"});
+
+        auto r_clear = cli.Post(
+            "/api/models/load",
+            nlohmann::json{{"model", c3_gguf.string()}, {"lora", nlohmann::json::array()}}.dump(),
+            "application/json");
+        REQUIRE(r_clear != nullptr);
+        CHECK(r_clear->status == 200);
+        CHECK(srv->scheduler->registered_lora_ids().empty());
+    }
+
+    std::filesystem::remove_all(root_dir, ec);
+}
+
+TEST_CASE("CAT4-R5-M1 & CAT4-R5-L1/L2: /metrics Auth, Restricted /api & /metrics CORS, Monitor Security Headers & Safe UTF-8 Serialization") {
+    // 1. Open server: /api/*, /metrics, /dev/* MUST NOT emit ACAO: * to non-loopback Origin!
+    {
+        CpuServerStartOptions opts{};
+        opts.dev_reconfigure_enabled = true;
+        auto srv = start_cpu_server_opts("cat4_r5_m1_cors_open", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        const httplib::Headers evil_h{{"Origin", "https://evil.example"}};
+        const httplib::Headers loop_h{{"Origin", "http://127.0.0.1:18480"}};
+        const httplib::Headers same_h{
+            {"Origin", "http://127.0.0.1:" + std::to_string(srv->port)},
+            {"Host", "127.0.0.1:" + std::to_string(srv->port)},
+        };
+
+        for (const char* path : {"/api/snapshot", "/api/models/status", "/api/requests",
+                                 "/api/summary", "/api/stats", "/api/health", "/api/settings",
+                                 "/metrics", "/dev/reconfigure"}) {
+            auto r_evil = cli.Get(path, evil_h);
+            REQUIRE(r_evil != nullptr);
+            CHECK_MESSAGE(r_evil->status == 200, "path=" << path);
+            CHECK_MESSAGE(r_evil->get_header_value("Access-Control-Allow-Origin").empty(), "path=" << path);
+
+            auto r_loop = cli.Get(path, loop_h);
+            REQUIRE(r_loop != nullptr);
+            CHECK(r_loop->status == 200);
+            CHECK(r_loop->get_header_value("Access-Control-Allow-Origin") == "http://127.0.0.1:18480");
+            CHECK(r_loop->get_header_value("Vary") == "Origin");
+        }
+
+        // Same-host LAN origin reflected on read-only /api/snapshot & /metrics
+        const httplib::Headers lan_same{
+            {"Origin", "http://192.168.1.50:9931"},
+            {"Host", "192.168.1.50:9931"},
+        };
+        auto r_lan = cli.Get("/api/snapshot", lan_same);
+        REQUIRE(r_lan != nullptr);
+        CHECK(r_lan->status == 200);
+        CHECK(r_lan->get_header_value("Access-Control-Allow-Origin") == "http://192.168.1.50:9931");
+
+        // /health remains open with ACAO: *
+        auto r_health = cli.Get("/health", evil_h);
+        REQUIRE(r_health != nullptr);
+        CHECK(r_health->status == 200);
+        CHECK(r_health->get_header_value("Access-Control-Allow-Origin") == "*");
+
+        // Monitor static UI emits X-Content-Type-Options: nosniff + Content-Security-Policy (CAT4-R5-L2)
+        // and updated chat.js fixes double-escaped <br> & CODEBLOCK placeholder handling (CAT4-R5-L1)
+        for (const char* ui_path : {"/", "/chat", "/chat.js", "/style.css"}) {
+            auto r_ui = cli.Get(ui_path);
+            REQUIRE(r_ui != nullptr);
+            CHECK(r_ui->status == 200);
+            CHECK(r_ui->get_header_value("X-Content-Type-Options") == "nosniff");
+            const std::string csp = r_ui->get_header_value("Content-Security-Policy");
+            CHECK(csp.find("default-src 'self'") != std::string::npos);
+            CHECK(csp.find("object-src 'none'") != std::string::npos);
+        }
+        auto r_chatjs = cli.Get("/chat.js");
+        REQUIRE(r_chatjs != nullptr);
+        CHECK(r_chatjs->body.find("para.map(formatWithBlocks).join('<br>')") != std::string::npos);
+        CHECK(r_chatjs->body.find("formatInline(para.join('<br>'))") == std::string::npos);
+
+        // /api/bench/run and /api/autotune/run failure remediation hints cite /run (not /start)
+        {
+            core::ScopedDiagnosticCapture cap;
+            srv->runner_raw->set_fail_prefill(true, core::ErrorCode::OutOfMemory);
+            REQUIRE(cli.Post("/api/bench/run", R"({"scale":"toy"})", "application/json")->status == 202);
+            for (int i = 0; i < 100; ++i) {
+                auto st = nlohmann::json::parse(cli.Get("/api/bench/status")->body);
+                if (st["status"] == "failed" || st["status"] == "completed") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            REQUIRE(cli.Post("/api/autotune/run", R"({"quick":true})", "application/json")->status == 202);
+            for (int i = 0; i < 100; ++i) {
+                auto st = nlohmann::json::parse(cli.Get("/api/autotune/status")->body);
+                if (st["status"] == "failed" || st["status"] == "completed") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            bool saw_bench_run = false, saw_auto_run = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("POST /api/bench/run") != std::string::npos) saw_bench_run = true;
+                if (line.find("POST /api/autotune/run") != std::string::npos) saw_auto_run = true;
+                CHECK(line.find("/api/bench/start") == std::string::npos);
+                CHECK(line.find("/api/autotune/start") == std::string::npos);
+            }
+            CHECK(saw_bench_run);
+            CHECK(saw_auto_run);
+        }
+    }
+
+    // 2. Auth-enabled server: GET /metrics returns 401 without key and 200 with valid key
+    {
+        CpuServerStartOptions opts{};
+        opts.initial_key_file_content = "sk-metrics-key # ops\n";
+        auto srv = start_cpu_server_opts("cat4_r5_m1_metrics_auth", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        CHECK(cli.Get("/health")->status == 200);
+        CHECK(cli.Get("/metrics")->status == 401);
+        CHECK(cli.Get("/metrics", httplib::Headers{{"Authorization", "Bearer sk-wrong"}})->status == 401);
+        auto ok_m = cli.Get("/metrics", httplib::Headers{{"Authorization", "Bearer sk-metrics-key"}});
+        REQUIRE(ok_m != nullptr);
+        CHECK(ok_m->status == 200);
+        CHECK(ok_m->body.find("valinor:engine_info") != std::string::npos);
+    }
+
+    // 3. MonitorStore invalid UTF-8 bytes serialize safely to disk without throwing (CAT4-R5-L2)
+    {
+        const auto mdir = make_temp_dir("cat4_r5_l2_monitor_utf8");
+        MonitorStoreConfig mcfg{};
+        mcfg.data_dir = mdir;
+        MonitorStore store(std::move(mcfg));
+
+        CompletedRequestRecord rec{};
+        rec.t_start        = 100.0;
+        rec.t_end          = 101.0;
+        rec.model          = std::string("bad\xFF\xFEmodel");
+        rec.api_key_name   = std::string("key\x80name");
+        rec.client.ip      = "127.0.0.1";
+        rec.client.site    = std::string("site\xC0");
+        rec.client.country = std::string("U\xFE");
+        REQUIRE_NOTHROW(store.record_request(std::move(rec)));
+
+        nlohmann::json bad_settings{{"disk_path", std::string("/tmp/ok")}};
+        auto upd = store.update_settings(bad_settings, ServerMetricsSnapshot{});
+        CHECK(upd.ok());
+
+        std::error_code ec;
+        std::filesystem::remove_all(mdir, ec);
+    }
+}
+
+TEST_CASE("CAT2-R5-M1 & CAT5-R5-L1: Decode-Aware Interleave dec_ms>=0.5 EMA & prefilled_tokens>=16 Adaptation") {
+    struct StepFakeClock final : public core::IClock {
+        std::atomic<int64_t> steady{1'000'000'000LL};
+        std::atomic<int64_t> epoch{1'773'000'000'000'000'000LL};
+        int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+        int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+        void advance_ms(int64_t ms) {
+            steady.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+            epoch.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+        }
+    };
+
+    class TimedInterleaveRunner final : public engine::IModelRunner {
+    public:
+        TimedInterleaveRunner(std::unique_ptr<MockModelRunner> inner, StepFakeClock* clk)
+            : inner_(std::move(inner)), clk_(clk) {}
+
+        core::Status load(const engine::EngineLoadConfig& cfg) override { return inner_->load(cfg); }
+
+        core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+            clk_->advance_ms(5);
+            return inner_->prefill(req);
+        }
+        core::Result<engine::PrefillSliceOutput> prefill_slice(const engine::PrefillSliceRequest& req) override {
+            auto r = inner_->prefill_slice(req);
+            if (r.ok()) {
+                const uint32_t prefilled = r.value().prefilled_tokens;
+                // Simulate 46 ms for >=100 tok full prompt slices (overshoots 38 ms budget at 50 ms deadline),
+                // and 28 ms for <=80 tok adapted slices (fits inside budget).
+                clk_->advance_ms(prefilled >= 100u ? 46 : 28);
+                std::lock_guard<std::mutex> lk(mu_);
+                recorded_slices_.push_back({req.max_slice_tokens, prefilled});
+            }
+            return r;
+        }
+        core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+            clk_->advance_ms(9);
+            decode_calls_.fetch_add(1u, std::memory_order_relaxed);
+            return inner_->decode_step(req);
+        }
+        core::Result<engine::BatchDecodeOutput> decode_batch(const engine::BatchDecodeRequest& req) override {
+            clk_->advance_ms(9);
+            decode_calls_.fetch_add(1u, std::memory_order_relaxed);
+            return inner_->decode_batch(req);
+        }
+        core::Result<engine::StepOutput> verify_tree(
+            uint32_t seq_id, const engine::DraftTree& tree, const engine::SamplingConfig& s, bool capture_taps = false) override {
+            return inner_->verify_tree(seq_id, tree, s, capture_taps);
+        }
+        core::Result<std::vector<float>> get_last_logits_f32() const override {
+            return inner_->get_last_logits_f32();
+        }
+        void reset_graphs() noexcept override { inner_->reset_graphs(); }
+        void clear_kv() noexcept override { inner_->clear_kv(); }
+        void free_seq(uint32_t seq_id) noexcept override { inner_->free_seq(seq_id); }
+        void set_graphs_enabled(bool enabled) noexcept override { inner_->set_graphs_enabled(enabled); }
+        const engine::ModelSpec& spec() const noexcept override { return inner_->spec(); }
+        engine::RunnerTelemetry telemetry() const noexcept override { return inner_->telemetry(); }
+
+        std::vector<std::pair<uint32_t, uint32_t>> recorded_slices() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return recorded_slices_;
+        }
+        uint64_t decode_calls() const noexcept { return decode_calls_.load(std::memory_order_acquire); }
+
+    private:
+        std::unique_ptr<MockModelRunner>           inner_;
+        StepFakeClock*                             clk_ = nullptr;
+        mutable std::mutex                         mu_;
+        std::vector<std::pair<uint32_t, uint32_t>> recorded_slices_;
+        std::atomic<uint64_t>                      decode_calls_{0u};
+    };
+
+    StepFakeClock clk;
+    auto tok  = make_cpu_server_tokenizer();
+    auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl.ok());
+
+    auto mock_inner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 2048u, tok.eos_token_id());
+    // Long decode stream so slot 0 stays decoding across multiple interleaved arrivals
+    std::vector<int32_t> long_dec(48u, static_cast<int32_t>('a'));
+    long_dec.push_back(tok.eos_token_id());
+    mock_inner->set_scripted_tokens(long_dec);
+    mock_inner->set_step_delay_ms(2u);
+
+    auto timed = std::make_unique<TimedInterleaveRunner>(std::move(mock_inner), &clk);
+    auto* timed_raw = timed.get();
+
+    RuntimeConfigStore runtime_store;
+    {
+        RuntimeConfigSnapshot rc{};
+        rc.decode_deadline_ms  = 50u;
+        rc.enable_prompt_cache = false;
+        runtime_store.reset(rc);
+    }
+
+    SchedulerConfig scfg{};
+    scfg.model_id                 = "Timed-Interleave-CPU";
+    scfg.num_slots                = 4u;
+    scfg.interleave_prefill_chunk = 128u;
+    scfg.enable_grammar_cache     = false;
+    scfg.enable_prompt_cache      = false;
+    scfg.idle_park_delay_ms       = 0u;
+
+    ServerScheduler sched(
+        scfg,
+        std::move(timed),
+        nullptr,
+        std::move(tok),
+        std::move(tmpl.value()),
+        &runtime_store,
+        &clk);
+    sched.start();
+
+    // 1. Start slot 0 decoding first and wait until >= 3 decode steps execute (>=0.5 ms each -> initializes
+    //    AND updates ema_decode_step_ms_ via both `<= 0.0` and `0.7*ema + 0.3*dec_ms` branches!).
+    InferenceRequest dec_req{};
+    dec_req.protocol          = ApiProtocol::OpenAiCompletions;
+    dec_req.is_chat           = false;
+    dec_req.raw_prompt_tokens = std::vector<int32_t>(16u, static_cast<int32_t>('a'));
+    dec_req.max_tokens        = 40u;
+    dec_req.cache_prompt      = false;
+    auto h_dec = sched.submit(dec_req);
+
+    for (int i = 0; i < 200 && timed_raw->decode_calls() < 3u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(timed_raw->decode_calls() >= 3u);
+
+    // 2. Submit a 120-token prompt (< 128 cold-start chunk!) while slot 0 is actively decoding:
+    //    Cold-start with fast decode (9 ms <= 0.35*50) picks slice_tokens=128; 120 tok prefills in 46 ms
+    //    and MUST update ema_interleave_slice_ms_ (prefilled_tokens=120 >= 16)!
+    InferenceRequest p1{};
+    p1.protocol          = ApiProtocol::OpenAiCompletions;
+    p1.is_chat           = false;
+    p1.raw_prompt_tokens = std::vector<int32_t>(120u, static_cast<int32_t>('b'));
+    p1.max_tokens        = 4u;
+    p1.cache_prompt      = false;
+    auto h_p1 = sched.submit(p1);
+    REQUIRE(h_p1.wait_for_result().ok());
+
+    // 3. Submit a second 124-token prompt and a third 124-token prompt while slot 0 is still decoding:
+    //    Adapted slice MUST shrink strictly below 128 (<= 96, namely 80 tokens!) so it slices instead
+    //    of doing another 46 ms full-prompt overshoot!
+    InferenceRequest p2 = p1;
+    p2.raw_prompt_tokens = std::vector<int32_t>(124u, static_cast<int32_t>('c'));
+    auto h_p2 = sched.submit(p2);
+    REQUIRE(h_p2.wait_for_result().ok());
+
+    InferenceRequest p3 = p1;
+    p3.raw_prompt_tokens = std::vector<int32_t>(124u, static_cast<int32_t>('d'));
+    auto h_p3 = sched.submit(p3);
+    REQUIRE(h_p3.wait_for_result().ok());
+
+    REQUIRE(h_dec.wait_for_result().ok());
+    sched.stop();
+
+    const auto slices = timed_raw->recorded_slices();
+    bool saw_128_with_120_prefill = false;
+    bool saw_adapted_shrunk_slice = false;
+    for (const auto& [max_slice, prefilled] : slices) {
+        if (max_slice == 128u && prefilled == 120u) {
+            saw_128_with_120_prefill = true;
+        }
+        if (saw_128_with_120_prefill && max_slice > 0u && max_slice < 128u) {
+            saw_adapted_shrunk_slice = true;
+        }
+    }
+    CHECK(saw_128_with_120_prefill);
+    CHECK(saw_adapted_shrunk_slice);
 }

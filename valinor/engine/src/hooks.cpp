@@ -111,6 +111,11 @@ std::string_view projection_kind_name(ProjectionKind kind) noexcept {
         case ProjectionKind::FfnUp:    return "ffn_up";
         case ProjectionKind::FfnDown:  return "ffn_down";
         case ProjectionKind::LmHead:   return "lm_head";
+        case ProjectionKind::SsmIn:    return "ssm_in";
+        case ProjectionKind::SsmOut:   return "ssm_out";
+        case ProjectionKind::MoeUp:     return "ffn_up_shexp";
+        case ProjectionKind::MoeDown:   return "ffn_down_shexp";
+        case ProjectionKind::TokenEmbd: return "token_embd";
     }
     return "unknown";
 }
@@ -190,6 +195,54 @@ core::Status DraftTree::finalize_and_validate() {
         tree_masks[i] = 0u;
     }
     return core::Status::Ok();
+}
+
+void DraftTree::prune_excluded_tokens(std::span<const int32_t> excluded) noexcept {
+    if (excluded.empty() || n_nodes <= 1u) {
+        return;
+    }
+    const uint32_t orig_n = std::min<uint32_t>(n_nodes, kMaxNodes);
+    std::array<int32_t, kMaxNodes> remap{};
+    remap.fill(-1);
+    remap[0] = 0;
+
+    uint32_t out_n      = 1u;
+    bool     pruned_any = false;
+    for (uint32_t i = 1u; i < orig_n; ++i) {
+        const int32_t old_p = parents[i];
+        bool drop = (old_p < 0 || static_cast<uint32_t>(old_p) >= i ||
+                     remap[static_cast<uint32_t>(old_p)] < 0);
+        if (!drop) {
+            const int32_t tok = tokens[i];
+            for (int32_t ex : excluded) {
+                if (tok == ex) {
+                    drop = true;
+                    break;
+                }
+            }
+        }
+        if (drop) {
+            pruned_any = true;
+            continue;
+        }
+        const uint32_t dst = out_n++;
+        remap[i]         = static_cast<int32_t>(dst);
+        tokens[dst]      = tokens[i];
+        parents[dst]     = remap[static_cast<uint32_t>(old_p)];
+        draft_probs[dst] = draft_probs[i];
+    }
+    if (!pruned_any) {
+        return;
+    }
+    n_nodes = out_n;
+    for (uint32_t i = out_n; i < kMaxNodes; ++i) {
+        tokens[i]      = tokens[0];
+        parents[i]     = -1;
+        depths[i]      = 0u;
+        tree_masks[i]  = 0u;
+        draft_probs[i] = 0.0f;
+    }
+    (void)finalize_and_validate();
 }
 
 } // namespace valinor::engine

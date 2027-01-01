@@ -86,6 +86,28 @@ struct TraitQ2_0 {
         decode_u32_16_f16((half_idx == 0u) ? c.qs.x : c.qs.y, c.d, out);
     }
 
+    struct Raw16 {
+        uint32_t w{};
+    };
+
+    __device__ static __forceinline__ Raw16 prefetch_raw_16(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const auto* payload_u32 = reinterpret_cast<const uint32_t*>(tile_ptr + kHeaderBytes);
+        return Raw16{payload_u32[(sb * 32u + lane) * 2u + half_idx]};
+    }
+
+    __device__ static __forceinline__ void decode_raw_16_f16(
+        const Raw16& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        _Float16 out[16]) {
+        decode_u32_16_f16(raw.w, get_b64_scale(h, chunk16 >> 2u), out);
+    }
+
     __device__ static __forceinline__ void decode_16_f16(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -128,6 +150,9 @@ struct TraitQ2_0 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const float d  = get_b64_scale(h, sb >> 1u);
             const uint2 qs = payload[sb * 32u + lane];
             const uint32_t words[2] = {qs.x, qs.y};

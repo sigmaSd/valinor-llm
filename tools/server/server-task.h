@@ -241,6 +241,7 @@ struct server_task {
     std::string client_via;
     std::string client_site;
     std::string client_country;
+    std::string client_key_name;
 
     server_task() = default;
 
@@ -320,6 +321,7 @@ struct server_task {
         copy.client_via     = client_via;
         copy.client_site    = client_site;
         copy.client_country = client_country;
+        copy.client_key_name = client_key_name;
 
         // use different sampling seed for each child
         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723

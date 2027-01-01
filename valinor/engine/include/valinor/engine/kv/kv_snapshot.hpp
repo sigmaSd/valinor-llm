@@ -13,9 +13,12 @@
 
 namespace valinor::engine::kv {
 
-inline constexpr std::string_view kValkvMagic         = "VALKV001";
-inline constexpr uint32_t         kValkvFormatVersion = 1u;
-inline constexpr size_t           kValkvPreambleBytes = 72u;
+inline constexpr std::string_view kValkvMagic                  = "VALKV001";
+inline constexpr uint32_t         kValkvFormatVersion          = 1u;
+inline constexpr size_t           kValkvPreambleBytes          = 72u;
+inline constexpr uint32_t         kValkvFlagPinned             = 1u;
+inline constexpr uint32_t         kValkvFlagHasRecurrentState  = 2u;
+inline constexpr uint32_t         kValkvFlagHasLoraFingerprint = 4u;
 
 // ---------------------------------------------------------------------------
 // KvCacheFingerprint — Cryptographic Identity of a Model + KV + TP Layout
@@ -34,8 +37,10 @@ struct KvCacheFingerprint {
     uint32_t         world_size           = 1u;
     std::string      tp_shard_hash;
     uint32_t         cache_format_version = kValkvFormatVersion;
+    uint64_t         lora_fingerprint     = 0ull; // 0ull => base model (no active LoRA; 100% legacy .valkv parity)
 
     [[nodiscard]] bool operator==(const KvCacheFingerprint&) const noexcept = default;
+    [[nodiscard]] bool matches_base_layout(const KvCacheFingerprint& other) const noexcept;
     [[nodiscard]] bool is_valid() const noexcept;
     [[nodiscard]] std::string fingerprint_hash() const;
 };
@@ -52,6 +57,7 @@ struct KvPrefixSnapshot {
     uint32_t                          num_full_blocks       = 0u;
     uint32_t                          num_swa_blocks        = 0u;
     std::vector<std::vector<uint8_t>> rank_payloads;
+    std::vector<std::vector<uint8_t>> rank_recurrent_payloads; // Optional per-rank VALREC01 blobs (hybrid Mamba-2/SSM)
 
     [[nodiscard]] core::Status validate() const;
     [[nodiscard]] uint64_t     payload_bytes() const noexcept;
@@ -76,7 +82,9 @@ struct ValkvHeaderInfo {
     uint32_t              swa_start_logical_blk = 0u;
     uint32_t              num_full_blocks       = 0u;
     uint32_t              num_swa_blocks        = 0u;
+    bool                  has_recurrent_state   = false;
     std::vector<uint64_t> rank_payload_sizes;
+    std::vector<uint64_t> rank_recurrent_payload_sizes;
 };
 
 // Pure-C++20 Zone 1 .valkv binary serialization & cryptographic validation helpers.

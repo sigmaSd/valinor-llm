@@ -1,12 +1,14 @@
 #include "valinor/server/scheduler.hpp"
 
 #include "valinor/core/diagnostics.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <exception>
 #include <limits>
 #include <utility>
 
@@ -286,16 +288,88 @@ uint32_t compute_adaptive_draft_n_max(
 
 uint32_t compute_interleave_prefill_chunk(
     uint32_t configured_chunk,
-    uint32_t decode_deadline_ms) noexcept {
+    uint32_t decode_deadline_ms,
+    double last_slice_ms,
+    uint32_t last_slice_tokens,
+    double last_decode_ms) noexcept {
     const uint32_t base = (configured_chunk > 0u) ? configured_chunk : 128u;
     if (decode_deadline_ms == 0u) {
         return base;
     }
-    // Scale prefill slice to stay inside decode_deadline_ms (~64 tok @ 50 ms, <= 128 tok max),
-    // snapped to a KV block multiple (16 tokens) for clean BM=64/128 tile alignment.
-    const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
-    const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
-    return std::min<uint32_t>(base, snapped);
+    const double deadline_d = static_cast<double>(decode_deadline_ms);
+    const bool   has_decode = (last_decode_ms > 0.0) && std::isfinite(last_decode_ms);
+    // Remaining budget inside decode_deadline_ms after accounting for the interleaved decode step + 3 ms slack.
+    const double hi_budget       = std::max(1.0, deadline_d * 0.85);
+    const double lo_budget       = std::min(8.0, hi_budget);
+    const double slice_budget_ms = has_decode
+                                       ? std::clamp(deadline_d - last_decode_ms - 3.0, lo_budget, hi_budget)
+                                       : (deadline_d * 0.72);
+    // Conservative cold-start fallback when no bounded slice has been timed yet:
+    //   - Without decode telemetry: exact ~64 tok @ 50 ms
+    //   - With fast decode telemetry (e.g. <= 35% of deadline leaving >= 65% for prefill): start at 128 tok
+    if (!(last_slice_ms > 0.0) || !std::isfinite(last_slice_ms) || last_slice_tokens < 16u) {
+        if (has_decode && last_decode_ms <= deadline_d * 0.35) {
+            const uint64_t scaled = (static_cast<uint64_t>(decode_deadline_ms) * 128ULL) / 50ULL;
+            const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
+            return std::min<uint32_t>(base, snapped);
+        }
+        const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
+        const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
+        return std::min<uint32_t>(base, snapped);
+    }
+
+    // Closed-loop hysteresis control against actual bounded-slice duration vs slice_budget_ms:
+    //   - < 90% of slice_budget_ms: grow smoothly (+32 tok up to 128)
+    //   - > 105% of slice_budget_ms: shrink proportionally to fit inside slice_budget_ms
+    //   - [90%, 105%] deadband: hold steady (zero oscillation)
+    const uint32_t cur_snapped = std::clamp<uint32_t>(last_slice_tokens & ~15u, 16u, 128u);
+    if (last_slice_ms < slice_budget_ms * 0.90) {
+        const uint32_t grown = std::min<uint32_t>(128u, cur_snapped + 32u);
+        return std::min<uint32_t>(base, grown);
+    }
+    if (last_slice_ms > slice_budget_ms * 1.05) {
+        const double   scaled = std::clamp(static_cast<double>(cur_snapped) * (slice_budget_ms / last_slice_ms), 16.0, 128.0);
+        uint32_t       shrunk = static_cast<uint32_t>(static_cast<uint64_t>(scaled) & ~15ULL);
+        shrunk                = std::clamp<uint32_t>(shrunk, 16u, 128u);
+        if (shrunk >= cur_snapped && cur_snapped > 16u) {
+            shrunk = cur_snapped - 16u;
+        }
+        return std::min<uint32_t>(base, shrunk);
+    }
+    return std::min<uint32_t>(base, cur_snapped);
+}
+
+size_t select_next_prefill_slot_index(
+    std::span<const PrefillCandidateInfo> candidates,
+    uint32_t max_deferrals) noexcept {
+    if (candidates.empty()) {
+        return 0u;
+    }
+    size_t best_idx = 0u;
+    for (size_t i = 1u; i < candidates.size(); ++i) {
+        const auto& c    = candidates[i];
+        const auto& best = candidates[best_idx];
+        const bool  c_aged    = (max_deferrals > 0u) && (c.deferred_turns >= max_deferrals);
+        const bool  best_aged = (max_deferrals > 0u) && (best.deferred_turns >= max_deferrals);
+        if (c_aged != best_aged) {
+            if (c_aged) {
+                best_idx = i;
+            }
+            continue;
+        }
+        if (c_aged && best_aged) {
+            if (c.deferred_turns > best.deferred_turns ||
+                (c.deferred_turns == best.deferred_turns && c.t_start_ns < best.t_start_ns)) {
+                best_idx = i;
+            }
+            continue;
+        }
+        if (c.remaining_tokens < best.remaining_tokens ||
+            (c.remaining_tokens == best.remaining_tokens && c.t_start_ns < best.t_start_ns)) {
+            best_idx = i;
+        }
+    }
+    return best_idx;
 }
 
 size_t select_next_queued_job_index(
@@ -412,18 +486,18 @@ engine::DraftTree build_pre_ttft_header_tree(
     tree.draft_probs.fill(1.0f);
 
     uint32_t out_n = 0u;
-    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot, float node_prob) -> void {
+    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot) -> void {
         const uint32_t my_slot = out_n++;
         tree.tokens[my_slot]      = trie[trie_idx].tok;
         tree.parents[my_slot]     = parent_slot;
-        tree.draft_probs[my_slot] = node_prob;
-        const size_t n_children = trie[trie_idx].children.size();
-        const float child_prob  = (n_children > 1u) ? (1.0f / static_cast<float>(n_children)) : 1.0f;
+        // Pre-TTFT header trees are deterministic candidate sets (not stochastic samples from q);
+        // point-mass 1.0f activates exact lossless sequential tree verification on temp > 0.
+        tree.draft_probs[my_slot] = 1.0f;
         for (uint32_t child : trie[trie_idx].children) {
-            self(self, child, static_cast<int32_t>(my_slot), child_prob);
+            self(self, child, static_cast<int32_t>(my_slot));
         }
     };
-    emit_dfs(emit_dfs, 0u, -1, 1.0f);
+    emit_dfs(emit_dfs, 0u, -1);
 
     tree.n_nodes = out_n;
     tree.pad_to  = std::clamp<uint32_t>(pad_to, out_n, engine::DraftTree::kMaxNodes);
@@ -601,10 +675,12 @@ ServerScheduler::ServerScheduler(
     std::shared_ptr<void> initial_aux_owner,
     std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder,
     MonitorStore* monitor_store,
-    std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder)
+    std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder,
+    std::shared_ptr<engine::hooks::LoraHook> initial_lora_hook)
     : cfg_(std::move(cfg)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
+      lora_hook_(std::move(initial_lora_hook)),
       runner_(std::move(runner)),
       vision_encoder_(std::move(initial_vision_encoder)),
       modality_encoder_(vision_encoder_ ? std::static_pointer_cast<engine::IModalityEncoder>(vision_encoder_)
@@ -729,6 +805,7 @@ void ServerScheduler::install_active_model_locked_or_worker(
             tcfg.min_p     = rc.tree_min_p;
             tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            populate_tree_eog_exclusions(tcfg);
             runner_->set_tree_config(tcfg);
             last_applied_tree_n_ = tcfg.max_nodes;
             runner_->set_kernel_toggles(
@@ -793,6 +870,7 @@ void ServerScheduler::sync_cached_model_state() {
         cached_mmproj_path_       = cfg_.mmproj_path;
         cached_loop_adapter_path_ = cfg_.loop_adapter_path;
         cached_vision_ref_        = vision_encoder_;
+        cached_lora_ids_          = lora_hook_ ? lora_hook_->registry().list_ids() : std::vector<std::string>{};
         cached_architecture_      = sp.architecture.empty() ? std::string("unknown") : sp.architecture;
         cached_max_ctx_           = sp.max_ctx;
         cached_world_size_        = runner_->world_size();
@@ -809,6 +887,7 @@ void ServerScheduler::sync_cached_model_state() {
         cached_mmproj_path_.clear();
         cached_loop_adapter_path_.clear();
         cached_vision_ref_.reset();
+        cached_lora_ids_.clear();
         cached_architecture_      = "none";
         cached_max_ctx_           = 0u;
         cached_world_size_        = 0u;
@@ -824,16 +903,21 @@ void ServerScheduler::enqueue_pending_idle_park(
     std::vector<int32_t> tokens,
     uint32_t l_full,
     uint32_t l_prompt,
-    bool pinned) {
+    bool pinned,
+    uint64_t lora_fingerprint) {
     if (l_full < engine::kernels::kKvBlockSize || tokens.size() < l_full) {
         return;
     }
     tokens.resize(l_full);
 
-    // Replace any earlier pending snapshot that is superseded by this one so rapid multi-turn
-    // sessions (Turn 1 -> 2 -> 3 -> 4 -> 5) never queue duplicate exports. Never drop a queued
-    // pinned learned-prefix snapshot when enqueueing a newer unpinned turn!
+    // Replace any earlier pending snapshot in the SAME LoRA namespace that is superseded by this one
+    // so rapid multi-turn sessions (Turn 1 -> 2 -> 3 -> 4 -> 5) never queue duplicate exports.
+    // Never drop a queued pinned learned-prefix snapshot when enqueueing a newer unpinned turn!
     for (auto it = pending_idle_parks_.begin(); it != pending_idle_parks_.end();) {
+        if (it->lora_fingerprint != lora_fingerprint) {
+            ++it;
+            continue;
+        }
         if (pinned) {
             if (it->pinned && it->tokens == tokens) {
                 it = pending_idle_parks_.erase(it);
@@ -861,12 +945,13 @@ void ServerScheduler::enqueue_pending_idle_park(
     }
 
     PendingIdlePark p{};
-    p.tokens      = std::move(tokens);
-    p.l_full      = l_full;
-    p.l_prompt    = l_prompt;
-    p.ready_at_ns = now_steady_ns(clock_) +
-                    static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
-    p.pinned      = pinned;
+    p.tokens           = std::move(tokens);
+    p.l_full           = l_full;
+    p.l_prompt         = l_prompt;
+    p.ready_at_ns      = now_steady_ns(clock_) +
+                         static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
+    p.pinned           = pinned;
+    p.lora_fingerprint = lora_fingerprint;
     pending_idle_parks_.push_back(std::move(p));
 }
 
@@ -889,6 +974,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
     }
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+    const uint64_t saved_runner_lora_fp = runner_->active_lora_fingerprint();
 
     while (!pending_idle_parks_.empty()) {
         if (!force_all) {
@@ -910,9 +996,10 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
         PendingIdlePark item = std::move(pending_idle_parks_.front());
         pending_idle_parks_.erase(pending_idle_parks_.begin());
 
+        runner_->set_active_lora_fingerprint(item.lora_fingerprint);
         const std::span<const int32_t> full_span(item.tokens.data(), item.l_full);
         if (item.pinned) {
-            if (!cache_manager_->has_pinned_prefix(full_span)) {
+            if (!cache_manager_->has_pinned_prefix(full_span, item.lora_fingerprint)) {
                 if (auto snap = runner_->export_prefix_kv(0u, full_span); snap.ok()) {
                     cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
                 } else if (snap.error_code() == core::ErrorCode::NotFound) {
@@ -931,7 +1018,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
                         "Prefix remains tracked in metadata and will re-export on future promotion.");
                 }
             }
-        } else if (!cache_manager_->has_exact_prefix(full_span)) {
+        } else if (!cache_manager_->has_exact_prefix(full_span, item.lora_fingerprint)) {
             const uint32_t swa_floor =
                 (item.l_prompt >= kBs && item.l_prompt < item.l_full) ? item.l_prompt : 0u;
             if (auto snap = runner_->export_prefix_kv_with_swa_floor(0u, full_span, swa_floor);
@@ -940,6 +1027,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
             }
         }
     }
+    runner_->set_active_lora_fingerprint(saved_runner_lora_fp);
 }
 
 void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
@@ -950,6 +1038,9 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     }
     // Flush deferred learned-prefixes.json writes cleanly AFTER [DONE] (outside TTFT!)
     cache_manager_->flush_learned_prefixes();
+
+    const uint64_t saved_runner_lora_fp = runner_->active_lora_fingerprint();
+    runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
@@ -963,7 +1054,7 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
         slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(
             slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
-        if (!cache_manager_->has_pinned_prefix(pspan)) {
+        if (!cache_manager_->has_pinned_prefix(pspan, slot.lora_fingerprint)) {
             const bool immediate_pinned_export =
                 (cfg_.idle_park_delay_ms == 0u) ||
                 (runner_->telemetry().overflow_ffn_layer_count > 0u);
@@ -995,7 +1086,8 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
                         slot.prompt_tokens_vec,
                         slot.pending_learned_prefix_tokens,
                         slot.pending_learned_prefix_tokens,
-                        /*pinned=*/true);
+                        /*pinned=*/true,
+                        slot.lora_fingerprint);
                 }
             }
         }
@@ -1014,7 +1106,7 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     if (l_full >= kBs && l_full != promoted_tokens) {
         if (cfg_.idle_park_delay_ms == 0u) {
             const std::span<const int32_t> full_span(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(full_span)) {
+            if (!cache_manager_->has_exact_prefix(full_span, slot.lora_fingerprint)) {
                 const uint32_t swa_floor = (l_prompt >= kBs && l_prompt < l_full) ? l_prompt : 0u;
                 if (auto snap = runner_->export_prefix_kv_with_swa_floor(slot.seq_id, full_span, swa_floor);
                     snap.ok()) {
@@ -1022,9 +1114,10 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
                 }
             }
         } else {
-            enqueue_pending_idle_park(slot.full_history, l_full, l_prompt);
+            enqueue_pending_idle_park(slot.full_history, l_full, l_prompt, /*pinned=*/false, slot.lora_fingerprint);
         }
     }
+    runner_->set_active_lora_fingerprint(saved_runner_lora_fp);
 }
 
 ServerScheduler::~ServerScheduler() {
@@ -1365,9 +1458,9 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
         cached_loop_config_       = runner_->spec().loop_config;
         cached_loop_count_active_ = runner_->spec().loop_config.loop_count;
     }
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-        if (slot.matcher && muse->grammar_matcher() == slot.matcher.get()) {
-            muse->set_grammar_matcher(nullptr);
+    if (runner_ && runner_->is_gpu_runner()) {
+        if (slot.matcher && runner_->grammar_matcher() == slot.matcher.get()) {
+            runner_->set_grammar_matcher(nullptr);
         }
     }
     if (runner_) {
@@ -1402,8 +1495,9 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.raw_generated_tokens.clear();
     slot.slot_image_spans.clear();
     slot.slot_vision_embeds.clear();
-    slot.prompt_cursor        = 0u;
-    slot.effective_max_tokens = 0u;
+    slot.prompt_cursor          = 0u;
+    slot.prefill_deferred_turns = 0u;
+    slot.effective_max_tokens   = 0u;
     slot.seq_len_current      = 0u;
     slot.full_history.clear();
     slot.cur_tok              = -1;
@@ -1416,9 +1510,14 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.has_emitted_visible_sse = false;
     slot.restored_loop        = false;
     slot.allow_prompt_cache   = true;
+    slot.lora_fingerprint     = 0ull;
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish = false;
     slot.skip_pre_ttft_header  = false;
+    slot.forced_tokens_queue.clear();
+    slot.effective_reasoning_budget = -1;
+    slot.think_close_forced         = false;
+    slot.think_close_started_pop    = false;
     slot.stop_pending.clear();
     slot.parser.reset();
     slot.detok.reset();
@@ -1497,7 +1596,6 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
         cached_last_activity_ns_ = last_activity_ns_;
     }
     auto ch = slot.ch;
-    park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
@@ -1640,10 +1738,37 @@ bool ServerScheduler::handle_slot_token(
 
     const bool skip_special = (slot.effective_parser_fmt == ParserFormat::Plain);
     std::string piece       = slot.detok->push_token(tok_id, skip_special);
-    (void)slot.parser->note_token_generated();
 
+    // Emit the boundary token BEFORE latching reasoning_budget_exceeded_ when budget > 0 so the
+    // N-th reasoning token is never dropped from client reasoning_content (preserving 100% exact
+    // server-KV <-> client-history parity for multi-turn radix prefix caching). For budget == 0,
+    // reasoning_budget_exceeded_ is already latched true at parser construction.
     if (!piece.empty()) {
         feed_slot_stop_holdback(slot, piece, false);
+    }
+    const bool budget_hit = slot.parser->note_token_generated();
+
+    // Enforce positive GenericThink reasoning budgets actively by closing </think>\n into the model state
+    // so the model transitions out of internal thought into its visible final answer (budget == 0 stays passive).
+    if (budget_hit &&
+        slot.effective_reasoning_budget > 0 &&
+        slot.effective_parser_fmt == ParserFormat::GenericThink &&
+        slot.parser->in_reasoning() &&
+        !slot.think_close_forced) {
+        slot.think_close_forced = true;
+        engine::vocab::EncodeOptions close_opts{};
+        close_opts.add_bos       = false;
+        close_opts.add_eos       = false;
+        close_opts.parse_special = true;
+        auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+        if (!close_enc.ok() || close_enc.value().empty()) {
+            close_enc = tokenizer_.encode("</think>", close_opts);
+        }
+        if (close_enc.ok()) {
+            for (int32_t ctok : close_enc.value()) {
+                slot.forced_tokens_queue.push_back(ctok);
+            }
+        }
     }
 
     const double dec_ms = static_cast<double>(now_ns - slot.t_first_ns) / 1e6;
@@ -1785,7 +1910,8 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.has_prompt_timing = (result.prompt_ms > 0.0 || rec.prompt_n > 0u);
         rec.gen_n             = result.completion_tokens;
         rec.gen_ms            = result.predicted_ms;
-        rec.has_gen_timing    = (result.completion_tokens > 1u && result.predicted_ms > 0.0);
+        rec.has_gen_timing    = (result.completion_tokens > 1u && result.predicted_ms > 0.0) ||
+                                (!was_cancelled && result.completion_tokens == 0u);
         rec.draft_steps          = (tel.spec_steps >= slot.spec_steps_start)
                                        ? (tel.spec_steps - slot.spec_steps_start)
                                        : 0u;
@@ -1820,6 +1946,22 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
 
     if (monitor_store_ != nullptr && monitor_rec.has_value()) {
         monitor_store_->record_request(std::move(*monitor_rec));
+    }
+
+    // Promote block-aligned decoded checkpoints for hybrid recurrent runners AFTER flushing [DONE]
+    // (0 ms added to client completion; skipped on cancelled/failed slots) and BEFORE parking/free!
+    // Cap at `prompt_tokens + completion_tokens` so speculative overshoot past max_tokens / EOS
+    // never promotes unemitted tokens into the radix prefix tree.
+    if (!was_cancelled && runner_) {
+        const uint64_t saved_fp = runner_->active_lora_fingerprint();
+        if (saved_fp != slot.lora_fingerprint) {
+            runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
+        }
+        const uint32_t valid_tokens = prompt_toks + gen_toks;
+        runner_->promote_decoded_prefix(slot.seq_id, valid_tokens);
+        if (saved_fp != slot.lora_fingerprint) {
+            runner_->set_active_lora_fingerprint(saved_fp);
+        }
     }
 
     // Export newly promoted pinned prefixes (and enqueue deferred idle park) BEFORE freeing seq_id!
@@ -1902,13 +2044,74 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         return false;
     }
 
-    const auto& req = job.req;
+    auto& req = job.req;
+    if (!req.lora_explicit && !cfg_.default_lora_adapters.empty()) {
+        req.lora_adapters = cfg_.default_lora_adapters;
+    }
+    uint64_t slot_lora_fp = 0ull;
+    if (!req.lora_adapters.empty()) {
+        if (!lora_hook_) {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Rejected request specifying LoRA adapter(s) because none are registered",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " requested_count=" + std::to_string(req.lora_adapters.size()),
+                "Start valinor-server with --lora <[id=]path[:scale]> or omit 'lora' from the request.");
+            push_event(
+                job.ch,
+                StreamEvent{StreamEvent::Kind::Error, {}, {},
+                            core::Status::Error(
+                                core::ErrorCode::InvalidArgument,
+                                "unknown LoRA adapter id '" + req.lora_adapters.front().adapter_id +
+                                    "' (no --lora adapters are loaded on this server)")},
+                true);
+            return false;
+        }
+        if (auto vst = lora_hook_->validate_active_adapters(req.lora_adapters); !vst.ok()) {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Rejected request with invalid or unknown LoRA adapter",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + vst.to_string(),
+                "Verify every requested LoRA adapter id was registered via --lora <[id=]path[:scale]>.");
+            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, vst}, true);
+            return false;
+        }
+        for (auto& ref : req.lora_adapters) {
+            if (ref.use_default_scale) {
+                const auto* adp = lora_hook_->registry().find(ref.adapter_id);
+                ref.scale             = adp->spec.default_scale;
+                ref.use_default_scale = false;
+            }
+        }
+        slot_lora_fp = lora_hook_->registry().compute_lora_fingerprint(req.lora_adapters);
+    }
     std::vector<int32_t> prompt_tokens;
     std::string          rendered_chat_prompt;
     if (req.is_chat) {
         ChatTemplateInput tmpl_in = req.chat_input;
         if (req.reasoning_budget_tokens == 0) {
             tmpl_in.reasoning_mode = "off";
+        }
+        if (req.tool_choice == "none") {
+            tmpl_in.tools = nlohmann::ordered_json();
+        } else if (req.tool_choice == "function" && !req.tool_choice_name.empty() &&
+                   tmpl_in.tools.is_array() && !tmpl_in.tools.empty()) {
+            nlohmann::ordered_json filtered = nlohmann::ordered_json::array();
+            for (const auto& t : tmpl_in.tools) {
+                if (!t.is_object()) continue;
+                const nlohmann::ordered_json* fn =
+                    (t.contains("function") && t["function"].is_object()) ? &t["function"] : &t;
+                if (fn->contains("name") && (*fn)["name"].is_string() &&
+                    (*fn)["name"].get_ref<const std::string&>() == req.tool_choice_name) {
+                    filtered.push_back(t);
+                }
+            }
+            if (!filtered.empty()) {
+                tmpl_in.tools = std::move(filtered);
+            }
         }
         auto rendered = chat_template_.render(tmpl_in);
         if (!rendered.ok()) {
@@ -1931,27 +2134,72 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         const bool allow_turn_retain =
             rc.enable_prompt_cache && req.cache_prompt && req.images.empty() && !recent_turn_tokens_.empty();
         const RecentTurnTokens* best_turn = nullptr;
+        size_t                  best_text_len = 0u;
+        size_t                  best_tok_cnt  = 0u;
         if (allow_turn_retain) {
+            auto has_control_boundary = [&](size_t pos) -> bool {
+                const size_t rem = rendered_chat_prompt.size() - pos;
+                return rem == 0u ||
+                       (rem >= 2u && rendered_chat_prompt.compare(pos, 2u, "<|") == 0) ||
+                       (rem >= 8u && rendered_chat_prompt.compare(pos, 8u, "</think>") == 0);
+            };
             for (const auto& rec : recent_turn_tokens_) {
                 if (rec.exact_text.size() <= rendered_chat_prompt.size() &&
-                    (best_turn == nullptr || rec.exact_text.size() > best_turn->exact_text.size()) &&
-                    rendered_chat_prompt.compare(0u, rec.exact_text.size(), rec.exact_text) == 0) {
-                    const size_t rem = rendered_chat_prompt.size() - rec.exact_text.size();
-                    if (rem == 0u || (rem >= 2u && rendered_chat_prompt.compare(rec.exact_text.size(), 2u, "<|") == 0)) {
-                        best_turn = &rec;
+                    rec.exact_text.size() > best_text_len &&
+                    rendered_chat_prompt.compare(0u, rec.exact_text.size(), rec.exact_text) == 0 &&
+                    has_control_boundary(rec.exact_text.size())) {
+                    best_turn     = &rec;
+                    best_text_len = rec.exact_text.size();
+                    best_tok_cnt  = rec.exact_tokens.size();
+                    continue;
+                }
+                // Templates like Cascade-3 apply `| trim` to the end of an assistant message, which
+                // can strip 1-2 trailing whitespace tokens right before `<|im_end|>`. Trim trailing
+                // pure-whitespace tokens so multi-turn KV token IDs remain lossless across turns!
+                size_t tlen = rec.exact_text.size();
+                size_t tcnt = rec.exact_tokens.size();
+                uint32_t popped = 0u;
+                while (tcnt > 0u && tlen > 0u && popped < 4u) {
+                    const std::string piece = tokenizer_.decode_token_bytes(rec.exact_tokens[tcnt - 1u], false);
+                    if (piece.empty() || piece.size() > tlen ||
+                        rec.exact_text.compare(tlen - piece.size(), piece.size(), piece) != 0) {
+                        break;
+                    }
+                    bool all_ws = true;
+                    for (unsigned char ch : piece) {
+                        if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                            all_ws = false;
+                            break;
+                        }
+                    }
+                    if (!all_ws) {
+                        break;
+                    }
+                    tlen -= piece.size();
+                    --tcnt;
+                    ++popped;
+                    if (tlen > best_text_len && tlen <= rendered_chat_prompt.size() &&
+                        rendered_chat_prompt.compare(0u, tlen, rec.exact_text, 0u, tlen) == 0 &&
+                        has_control_boundary(tlen)) {
+                        best_turn     = &rec;
+                        best_text_len = tlen;
+                        best_tok_cnt  = tcnt;
+                        break;
                     }
                 }
             }
         }
         if (best_turn != nullptr) {
-            prompt_tokens = best_turn->exact_tokens;
-            if (best_turn->exact_text.size() < rendered_chat_prompt.size()) {
+            prompt_tokens.assign(
+                best_turn->exact_tokens.begin(),
+                best_turn->exact_tokens.begin() + static_cast<std::ptrdiff_t>(best_tok_cnt));
+            if (best_text_len < rendered_chat_prompt.size()) {
                 engine::vocab::EncodeOptions suf_opts{};
                 suf_opts.add_bos       = false;
                 suf_opts.add_eos       = false;
                 suf_opts.parse_special = true;
                 auto suf_res = tokenizer_.encode(
-                    std::string_view(rendered_chat_prompt).substr(best_turn->exact_text.size()),
+                    std::string_view(rendered_chat_prompt).substr(best_text_len),
                     suf_opts);
                 if (!suf_res.ok()) {
                     (void)core::log_diag_error(
@@ -2027,11 +2275,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         }
         engine::runtime::VramArena*        arena0  = nullptr;
         const engine::runtime::HipStream*  stream0 = nullptr;
-        auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
-        if (vision_encoder_->config().offload_to_gpu && muse != nullptr &&
-            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-            arena0  = &muse->rank_arena(0u);
-            stream0 = &muse->rank_stream(0u);
+        if (vision_encoder_->config().offload_to_gpu && runner_ && runner_->is_gpu_runner() &&
+            runner_->world_size() >= 1u && runner_->rank_arena_ptr(0u) != nullptr &&
+            runner_->rank_arena_ptr(0u)->device_id() >= 0) {
+            arena0  = runner_->rank_arena_ptr(0u);
+            stream0 = runner_->rank_stream_ptr(0u);
         }
         bool any_vision_cache_miss = false;
         for (const auto& img_bytes : req.images) {
@@ -2246,13 +2494,51 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     const bool server_cache_on =
         (runtime_config_ != nullptr) ? rc.enable_prompt_cache : cfg_.enable_prompt_cache;
     slot.allow_prompt_cache =
-        server_cache_on && slot.req.cache_prompt && !slot.restored_loop && slot.slot_image_spans.empty();
+        server_cache_on && slot.req.cache_prompt && !slot.restored_loop &&
+        slot.slot_image_spans.empty();
+    slot.lora_fingerprint              = slot_lora_fp;
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish         = false;
+    slot.forced_tokens_queue.clear();
+    slot.think_close_forced            = false;
+    slot.think_close_started_pop       = false;
     slot.stop_pending.clear();
     slot.effective_parser_fmt = (slot.req.is_chat && !slot.req.grammar_spec.has_value())
                                     ? parser_format_
                                     : ParserFormat::Plain;
+
+    // For GenericThink models whose GGUF Jinja template ignores `reasoning_effort` (e.g. Cascade-3,
+    // which only supports boolean `enable_thinking`), leave thinking uncapped
+    // (`effective_reasoning_budget == -1`) by default unless the client explicitly passes
+    // `reasoning_effort` or `reasoning_budget` (or server `--reasoning-budget` is configured).
+    int32_t effective_reasoning_budget = slot.req.reasoning_budget_tokens;
+    if (effective_reasoning_budget < 0 &&
+        slot.req.is_chat &&
+        slot.req.has_explicit_reasoning_effort &&
+        slot.effective_parser_fmt == ParserFormat::GenericThink &&
+        !chat_template_.supports_reasoning_effort() &&
+        !slot.req.chat_input.reasoning_effort.empty()) {
+        const std::string& eff = slot.req.chat_input.reasoning_effort;
+        const uint32_t max_tok = slot.effective_max_tokens;
+        auto bounded_cap = [max_tok](uint32_t cap, uint32_t pct) -> int32_t {
+            if (max_tok == 0u) {
+                return static_cast<int32_t>(cap);
+            }
+            const uint32_t share = std::max<uint32_t>(1u, (max_tok * pct) / 100u);
+            return static_cast<int32_t>(std::min<uint32_t>(cap, share));
+        };
+        if (eff == "none") {
+            effective_reasoning_budget = 0;
+        } else if (eff == "minimal") {
+            effective_reasoning_budget = bounded_cap(128u, 25u);
+        } else if (eff == "low") {
+            effective_reasoning_budget = bounded_cap(384u, 45u);
+        } else if (eff == "medium") {
+            effective_reasoning_budget = bounded_cap(1024u, 55u);
+        } else if (eff == "high" && max_tok > 0u) {
+            effective_reasoning_budget = bounded_cap(2048u, 75u);
+        }
+    }
 
     const bool prefilled_user_body =
         slot.req.is_chat &&
@@ -2260,14 +2546,38 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         chat_template_.is_muse_atem() &&
         (slot.req.chat_input.reasoning_mode == "off" ||
          slot.req.chat_input.reasoning_effort == "none" ||
-         slot.req.reasoning_budget_tokens == 0);
-    slot.skip_pre_ttft_header = prefilled_user_body;
+         effective_reasoning_budget == 0);
+    const bool prefilled_think_tag =
+        slot.req.is_chat &&
+        (slot.effective_parser_fmt == ParserFormat::GenericThink) &&
+        ((slot.rendered_prompt_text.size() >= 7u &&
+          slot.rendered_prompt_text.compare(slot.rendered_prompt_text.size() - 7u, 7u, "<think>") == 0) ||
+         (slot.rendered_prompt_text.size() >= 8u &&
+          slot.rendered_prompt_text.compare(slot.rendered_prompt_text.size() - 8u, 8u, "<think>\n") == 0));
+    slot.skip_pre_ttft_header = prefilled_user_body || prefilled_think_tag;
+
+    slot.effective_reasoning_budget = effective_reasoning_budget;
 
     OutputParserConfig pcfg{};
-    pcfg.format                  = slot.effective_parser_fmt;
-    pcfg.reasoning_budget_tokens = slot.req.reasoning_budget_tokens;
-    pcfg.start_in_user_body      = prefilled_user_body;
-    slot.parser                  = std::make_unique<StreamingOutputParser>(pcfg);
+    pcfg.format                       = slot.effective_parser_fmt;
+    pcfg.reasoning_budget_tokens      = effective_reasoning_budget;
+    pcfg.start_in_user_body           = prefilled_user_body;
+    pcfg.start_in_think               = prefilled_think_tag;
+    // Keep reasoning deltas lossless when active </think>\n injection enforces a positive
+    // GenericThink budget so trailing speculative tokens from the budget-crossing verify tree
+    // are never silently dropped (preserving 100% KV <-> client prefix continuity across turns).
+    pcfg.suppress_reasoning_on_budget =
+        !(effective_reasoning_budget > 0 && slot.effective_parser_fmt == ParserFormat::GenericThink);
+    const bool has_tools =
+        slot.req.chat_input.tools.is_array() && !slot.req.chat_input.tools.empty();
+    const bool suppress_tools         = (slot.req.tool_choice == "none");
+    pcfg.suppress_tool_calls          = suppress_tools;
+    pcfg.allow_bare_xml_tool_calls    =
+        (slot.effective_parser_fmt == ParserFormat::GenericThink) && has_tools && !suppress_tools;
+    if (has_tools && !suppress_tools) {
+        pcfg.tool_param_schemas = extract_tool_param_schemas(slot.req.chat_input.tools);
+    }
+    slot.parser                  = std::make_unique<StreamingOutputParser>(std::move(pcfg));
     slot.detok                   = std::make_unique<engine::vocab::StreamingDetokenizer>(&tokenizer_);
     slot.matcher                 = std::move(matcher);
     slot.mask_buf.clear();
@@ -2416,10 +2726,64 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
             break;
         }
 
-        if (try_start_slot(*idle_slot, picked, eff_rc)) {
-            if (idle_slot->restored_loop) {
-                active_has_loop_override = true;
+        try {
+            if (try_start_slot(*idle_slot, picked, eff_rc)) {
+                if (idle_slot->restored_loop) {
+                    active_has_loop_override = true;
+                }
             }
+        } catch (...) {
+            if (picked.ch) {
+                push_event(
+                    picked.ch,
+                    StreamEvent{StreamEvent::Kind::Error, {}, {},
+                                core::Status::Error(
+                                    core::ErrorCode::InternalError,
+                                    "scheduler worker exception during request admission")},
+                    true);
+            }
+            throw;
+        }
+    }
+}
+
+void ServerScheduler::populate_tree_eog_exclusions(engine::TreeConfig& tcfg) const {
+    const auto eogs = tokenizer_.eog_token_ids(/*include_eom=*/false);
+    tcfg.exclude_draft_token_count = 0u;
+    for (int32_t id : eogs) {
+        if (tcfg.exclude_draft_token_count >= engine::TreeConfig::kMaxExcludedDraftTokens) {
+            break;
+        }
+        tcfg.exclude_draft_tokens[tcfg.exclude_draft_token_count++] = id;
+    }
+}
+
+void ServerScheduler::try_recover_premature_think_eog(SlotContext& slot, int32_t& tok) {
+    if (!tokenizer_.is_eog(tok, false) ||
+        !slot.req.is_chat ||
+        slot.effective_parser_fmt != ParserFormat::GenericThink ||
+        slot.effective_reasoning_budget == 0 ||
+        slot.think_close_forced ||
+        !slot.parser || !slot.parser->in_reasoning() ||
+        !slot.final_res.content.empty() ||
+        !slot.final_res.tool_calls.empty() ||
+        slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
+        return;
+    }
+    engine::vocab::EncodeOptions close_opts{};
+    close_opts.add_bos       = false;
+    close_opts.add_eos       = false;
+    close_opts.parse_special = true;
+    auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+    if (!close_enc.ok() || close_enc.value().empty()) {
+        close_enc = tokenizer_.encode("</think>", close_opts);
+    }
+    if (close_enc.ok() && !close_enc.value().empty()) {
+        slot.think_close_forced      = true;
+        slot.think_close_started_pop = true;
+        tok = close_enc.value()[0];
+        for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
+            slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
         }
     }
 }
@@ -2454,12 +2818,19 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     const bool attach_drafter =
         solo_slot && !use_bounded_slice && (drafter_ != nullptr) && draft_enabled_now &&
         !slot.use_cpu_fallback && (slot.effective_max_tokens > 1u);
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+    const bool is_gpu_runner = (runner_ != nullptr) && runner_->is_gpu_runner();
 
     bool     completed   = false;
     int32_t  first_tok   = -1;
     uint32_t matched_tok = 0u;
     uint32_t seq_after   = 0u;
+
+    // Bind active LoRA + runner LoRA cache namespace BEFORE probing VRAM/RAM/Disk prefix caches
+    // so prefix lookups, imports, and prefill all execute in the exact active LoRA namespace!
+    if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
+        fail_slot(slot, lst);
+        return;
+    }
 
     // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
     // Skip KV prefix restoration when prompt caching is disabled (--no-cache-prompt / cache_prompt: false),
@@ -2474,7 +2845,8 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         if (should_import_external_prefix(vram_matched, max_usable)) {
             const uint32_t min_usable_floor =
                 vram_matched + kDefaultMinExternalPrefixImportGain - 1u;
-            if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, min_usable_floor);
+            if (auto restored = cache_manager_->lookup_best_prefix(
+                    slot.prompt_tokens_vec, min_usable_floor, slot.lora_fingerprint);
                 restored.has_value() &&
                 should_import_external_prefix(vram_matched, restored->usable_tokens)) {
                 (void)runner_->import_prefix_kv(restored->snapshot, restored->pinned);
@@ -2499,7 +2871,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     release_lazy_vision_for_drafter_if_needed();
 
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
-        if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
+        if (drafter_ != nullptr && !is_gpu_runner && attach_drafter) {
             drafter_->reset_state();
             (void)drafter_->observe_prompt(slot.prompt_tokens_vec);
         }
@@ -2555,10 +2927,24 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         sreq.image_embeddings          = slot.slot_image_spans;
         sreq.speculative_header_tokens = fused_hdr_span;
 
+        const int64_t t_slice_start_ns = now_steady_ns(clock_);
         auto sres = runner_->prefill_slice(sreq);
         if (!sres.ok()) {
             fail_slot(slot, sres.status());
             return;
+        }
+        const uint32_t prefilled_toks = sres.value().prefilled_tokens;
+        if (use_bounded_slice && prefilled_toks >= 16u) {
+            const double slice_ms = static_cast<double>(now_steady_ns(clock_) - t_slice_start_ns) / 1e6;
+            if (slice_ms >= 0.5) {
+                const uint32_t measured_toks = std::clamp<uint32_t>(prefilled_toks & ~15u, 16u, 128u);
+                if (last_interleave_slice_tokens_ == measured_toks && ema_interleave_slice_ms_ > 0.0) {
+                    ema_interleave_slice_ms_ = 0.5 * ema_interleave_slice_ms_ + 0.5 * slice_ms;
+                } else {
+                    ema_interleave_slice_ms_ = slice_ms;
+                }
+                last_interleave_slice_tokens_ = measured_toks;
+            }
         }
         completed             = sres.value().completed;
         first_tok             = sres.value().next_token;
@@ -2608,7 +2994,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     int32_t chosen_tok = first_tok;
     if (slot.use_cpu_fallback) {
         core::Result<std::vector<float>> lg =
-            (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+            is_gpu_runner ? runner_->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
         if (lg.ok() && !lg.value().empty()) {
             auto ext             = slot.req.sampling;
             ext.base.rng_counter = slot.req.sampling.base.rng_counter;
@@ -2642,7 +3028,11 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     bool     keep_going = true;
     uint32_t emitted    = 0u;
     for (uint32_t ai = 0u; ai < accepted_count; ++ai) {
-        const int32_t tok = accepted_tokens[ai];
+        int32_t tok = accepted_tokens[ai];
+        if (ai + 1u == accepted_count) {
+            try_recover_premature_think_eog(slot, tok);
+            accepted_tokens[ai] = tok;
+        }
         slot.cur_tok      = tok;
         slot.full_history.push_back(tok);
         ++emitted;
@@ -2692,12 +3082,16 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
 
     // 1. Pure-CPU shared system-prompt learning & VRAM Radix pin metadata (ZERO GPU D2H inside TTFT!)
     const auto learn = cache_manager_->observe_prompt(
-        slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint);
-    for (const auto& [old_key, old_toks] : learn.unpinned_evictions) {
+        slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint, slot.lora_fingerprint);
+    for (size_t ei = 0u; ei < learn.unpinned_evictions.size(); ++ei) {
+        const auto& [old_key, old_toks] = learn.unpinned_evictions[ei];
+        const uint64_t ev_lora_fp       = learn.unpinned_eviction_lora_fingerprints[ei];
+        runner_->set_active_lora_fingerprint(ev_lora_fp);
         (void)runner_->unpin_vram_prefix(old_toks);
+        runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
         cache_manager_->unpin_prefix_key(old_key);
         for (auto pit = pending_idle_parks_.begin(); pit != pending_idle_parks_.end();) {
-            if (pit->pinned && pit->tokens == old_toks) {
+            if (pit->pinned && pit->lora_fingerprint == ev_lora_fp && pit->tokens == old_toks) {
                 pit = pending_idle_parks_.erase(pit);
             } else {
                 ++pit;
@@ -2709,7 +3103,7 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
         learn.promote_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
         if (learn.should_promote_pin ||
-            (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan))) {
+            (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan, slot.lora_fingerprint))) {
             const uint32_t swa_window = std::max(
                 runner_->spec().swa_window, runner_->kv_cache_fingerprint().swa_window);
             bool swa_tail_resident = true;
@@ -2739,7 +3133,7 @@ void ServerScheduler::step_decode_slots(
         return;
     }
 
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+    const bool is_gpu_runner = (runner_ != nullptr) && runner_->is_gpu_runner();
     const uint32_t max_ctx_limit = runner_->spec().max_ctx;
 
     // Solo decode fast path: preserves 100% of single-slot DFlash2 / Suffix speculative speed!
@@ -2753,14 +3147,26 @@ void ServerScheduler::step_decode_slots(
         }
 
         const bool has_grammar = (slot.matcher && slot.matcher->valid());
+        if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
+            fail_slot(slot, lst);
+            return;
+        }
         ++slot.decode_step_counter;
         engine::SamplingConfig step_samp = slot.req.sampling.base;
         step_samp.rng_counter            = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
 
+        if (!slot.forced_tokens_queue.empty() && !slot.think_close_started_pop &&
+            slot.parser && !slot.parser->in_reasoning()) {
+            slot.forced_tokens_queue.clear();
+        }
+        const bool has_forced_tok = !slot.forced_tokens_queue.empty();
+
         const bool can_spec =
+            !has_forced_tok &&
             (drafter_ != nullptr) &&
             !slot.use_cpu_fallback &&
             (effective_draft_n_max > 0u) &&
+            (slot.generated_tokens + 1u < slot.effective_max_tokens) &&
             (drafter_owner_seq_id_ == slot.seq_id) &&
             (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
 
@@ -2806,22 +3212,24 @@ void ServerScheduler::step_decode_slots(
                 }
             }
 
+            const uint32_t remaining_toks = slot.effective_max_tokens - slot.generated_tokens;
             const uint32_t target_nodes = std::clamp<uint32_t>(
-                effective_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+                std::min(effective_draft_n_max, remaining_toks), 1u, engine::DraftTree::kMaxNodes);
             if (target_nodes != last_applied_tree_n_) {
                 engine::TreeConfig tcfg{};
                 tcfg.alpha     = rc.tree_alpha;
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = target_nodes;
-                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                tcfg.pad_to    = (effective_draft_n_max <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+                populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = target_nodes;
             }
 
-            if (muse != nullptr) {
-                muse->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
-                auto sp_res = muse->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
-                muse->set_grammar_matcher(nullptr);
+            if (is_gpu_runner) {
+                runner_->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
+                auto sp_res = runner_->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
+                runner_->set_grammar_matcher(nullptr);
                 if (!sp_res.ok()) {
                     fail_slot(slot, sp_res.status());
                     return;
@@ -2830,7 +3238,10 @@ void ServerScheduler::step_decode_slots(
                 slot.seq_len_current = out.seq_len_after;
                 bool keep_going = true;
                 for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
-                    const int32_t tok = out.accepted_tokens[ai];
+                    int32_t tok = out.accepted_tokens[ai];
+                    if (ai + 1u == out.accepted_count) {
+                        try_recover_premature_think_eog(slot, tok);
+                    }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
                     keep_going = handle_slot_token(slot, tok, nullptr);
@@ -2854,10 +3265,15 @@ void ServerScheduler::step_decode_slots(
             tcfg.min_p     = rc.tree_min_p;
             tcfg.max_nodes = target_nodes;
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            populate_tree_eog_exclusions(tcfg);
             const engine::runtime::HipStream dummy_stream{};
             engine::DraftTree tree{};
-            if (drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok() &&
-                tree.n_nodes > 1u) {
+            const bool proposed = drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok();
+            if (proposed && tcfg.exclude_draft_token_count > 0u) {
+                tree.prune_excluded_tokens(
+                    std::span<const int32_t>(tcfg.exclude_draft_tokens.data(), tcfg.exclude_draft_token_count));
+            }
+            if (proposed && tree.n_nodes > 1u) {
                 std::span<const uint32_t> tree_mask;
                 if (has_grammar && !slot.matcher->is_terminated()) {
                     slot.mask_buf.assign(static_cast<size_t>(tree.pad_to) * slot.matcher->bitmask_words(), 0xFFFFFFFFu);
@@ -2876,7 +3292,10 @@ void ServerScheduler::step_decode_slots(
                 uint32_t committed = 0u;
                 bool keep_going    = true;
                 for (uint32_t ai = 0u; ai < vout.accepted_count; ++ai) {
-                    const int32_t tok = vout.accepted_tokens[ai];
+                    int32_t tok = vout.accepted_tokens[ai];
+                    if (ai + 1u == vout.accepted_count) {
+                        try_recover_premature_think_eog(slot, tok);
+                    }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
                     ++committed;
@@ -2919,11 +3338,21 @@ void ServerScheduler::step_decode_slots(
             }
             step_mask = slot.mask_buf;
         }
+        const bool keep_drafter_synced =
+            has_forced_tok && is_gpu_runner && drafter_ != nullptr && !slot.use_cpu_fallback &&
+            drafter_owner_seq_id_ == slot.seq_id;
+        if (keep_drafter_synced) {
+            if (auto fst = runner_->flush_deferred_drafter_work(slot.seq_id); !fst.ok()) {
+                fail_slot(slot, fst);
+                return;
+            }
+        }
         engine::ForwardRequest dec{};
         dec.seq_id           = slot.seq_id;
         const int32_t in_tok = slot.cur_tok;
         dec.tokens           = std::span<const int32_t>(&in_tok, 1u);
         dec.sampling         = step_samp;
+        dec.capture_taps     = keep_drafter_synced;
         dec.use_prefix_cache = slot.allow_prompt_cache;
         dec.grammar_bitmask  = step_mask;
         dec.history_tokens   = slot.full_history;
@@ -2933,12 +3362,25 @@ void ServerScheduler::step_decode_slots(
             return;
         }
         slot.seq_len_current = dr.value().seq_len_after;
+        if (keep_drafter_synced) {
+            const auto* strm = runner_->rank_stream_ptr(0u);
+            const auto tptrs = runner_->tap_buffers_dev(0u);
+            if (strm != nullptr && !tptrs.empty()) {
+                const int32_t s0 = 0;
+                (void)drafter_->ingest_taps(
+                    *strm, tptrs.data(), static_cast<uint32_t>(tptrs.size()), 1u, &s0);
+            }
+        }
 
         std::optional<engine::spec::CpuSampleResult> detail;
         int32_t chosen_tok = dr.value().next_token;
-        if (slot.use_cpu_fallback) {
+        if (has_forced_tok) {
+            chosen_tok = slot.forced_tokens_queue.front();
+            slot.forced_tokens_queue.pop_front();
+            slot.think_close_started_pop = true;
+        } else if (slot.use_cpu_fallback) {
             core::Result<std::vector<float>> lg =
-                (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+                is_gpu_runner ? runner_->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
             if (lg.ok() && !lg.value().empty()) {
                 auto ext             = slot.req.sampling;
                 ext.base.rng_counter = step_samp.rng_counter;
@@ -2948,6 +3390,10 @@ void ServerScheduler::step_decode_slots(
                     chosen_tok = detail->token_id;
                 }
             }
+        }
+
+        if (!has_forced_tok) {
+            try_recover_premature_think_eog(slot, chosen_tok);
         }
 
         slot.cur_tok = chosen_tok;
@@ -3000,74 +3446,112 @@ void ServerScheduler::step_decode_slots(
     }
 
     if (!gpu_batch_indices.empty()) {
-        std::vector<engine::BatchDecodeItem> items;
-        std::vector<uint32_t>                valid_indices;
-        items.reserve(gpu_batch_indices.size());
-        valid_indices.reserve(gpu_batch_indices.size());
-
+        // Partition GPU-batchable decode slots by identical active LoRA adapter list so each
+        // decode_batch executes with exact per-request LoRA composition (single batch when empty/identical).
+        std::vector<std::vector<uint32_t>> lora_groups;
         for (uint32_t sidx : gpu_batch_indices) {
-            auto& slot = slots_[sidx];
-            const bool has_grammar = (slot.matcher && slot.matcher->valid());
-            std::span<const uint32_t> slot_mask;
-            if (has_grammar && !slot.matcher->is_terminated()) {
-                slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
-                auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
-                if (!fm.ok()) {
-                    fail_slot(slot, fm.status());
-                    continue;
+            const auto& slot_lora = slots_[sidx].req.lora_adapters;
+            bool placed = false;
+            for (auto& grp : lora_groups) {
+                if (slots_[grp.front()].req.lora_adapters == slot_lora) {
+                    grp.push_back(sidx);
+                    placed = true;
+                    break;
                 }
-                slot_mask = slot.mask_buf;
             }
-            ++slot.decode_step_counter;
-            engine::BatchDecodeItem item{};
-            item.seq_id               = slot.seq_id;
-            item.token_id             = slot.cur_tok;
-            item.sampling             = slot.req.sampling.base;
-            item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
-            item.grammar_bitmask      = slot_mask;
-            item.history_tokens       = slot.full_history;
-            item.use_prefix_cache     = slot.allow_prompt_cache;
-            items.push_back(item);
-            valid_indices.push_back(sidx);
+            if (!placed) {
+                lora_groups.push_back({sidx});
+            }
         }
 
-        if (!items.empty()) {
-            engine::BatchDecodeRequest breq{};
-            breq.items = items;
-            auto bres = runner_->decode_batch(breq);
-            if (!bres.ok()) {
-                for (uint32_t sidx : valid_indices) {
-                    fail_slot(slots_[sidx], bres.status());
+        for (const auto& grp : lora_groups) {
+            if (auto lst = bind_active_lora(slots_[grp.front()].req.lora_adapters); !lst.ok()) {
+                for (uint32_t sidx : grp) {
+                    fail_slot(slots_[sidx], lst);
                 }
-            } else {
-                const auto& bout = bres.value();
-                for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
-                    auto& slot = slots_[valid_indices[bi]];
-                    if (bi >= bout.next_tokens.size()) {
-                        fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
+                continue;
+            }
+            std::vector<engine::BatchDecodeItem> items;
+            std::vector<uint32_t>                valid_indices;
+            items.reserve(grp.size());
+            valid_indices.reserve(grp.size());
+
+            for (uint32_t sidx : grp) {
+                auto& slot = slots_[sidx];
+                const bool has_grammar = (slot.matcher && slot.matcher->valid());
+                std::span<const uint32_t> slot_mask;
+                if (has_grammar && !slot.matcher->is_terminated()) {
+                    slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+                    auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
+                    if (!fm.ok()) {
+                        fail_slot(slot, fm.status());
                         continue;
                     }
-                    const int32_t tok = bout.next_tokens[bi];
-                    if (bi < bout.seq_lens_after.size()) {
-                        slot.seq_len_current = bout.seq_lens_after[bi];
+                    slot_mask = slot.mask_buf;
+                }
+                ++slot.decode_step_counter;
+                engine::BatchDecodeItem item{};
+                item.seq_id               = slot.seq_id;
+                item.token_id             = slot.cur_tok;
+                item.sampling             = slot.req.sampling.base;
+                item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
+                item.grammar_bitmask      = slot_mask;
+                item.history_tokens       = slot.full_history;
+                item.use_prefix_cache     = slot.allow_prompt_cache;
+                items.push_back(item);
+                valid_indices.push_back(sidx);
+            }
+
+            if (!items.empty()) {
+                engine::BatchDecodeRequest breq{};
+                breq.items = items;
+                auto bres = runner_->decode_batch(breq);
+                if (!bres.ok()) {
+                    for (uint32_t sidx : valid_indices) {
+                        fail_slot(slots_[sidx], bres.status());
                     }
-                    slot.cur_tok = tok;
-                    slot.full_history.push_back(tok);
-                    bool keep_going = handle_slot_token(slot, tok, nullptr);
-                    const bool has_grammar = (slot.matcher && slot.matcher->valid());
-                    if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
-                        auto acc = slot.matcher->accept_token(tok);
-                        if (!acc.ok()) {
-                            fail_slot(slot, acc.status());
+                } else {
+                    const auto& bout = bres.value();
+                    for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
+                        auto& slot = slots_[valid_indices[bi]];
+                        if (bi >= bout.next_tokens.size()) {
+                            fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
                             continue;
                         }
-                        if (slot.matcher->is_terminated()) {
-                            slot.stopped_on_grammar = true;
-                            keep_going              = false;
+                        if (!slot.forced_tokens_queue.empty() && !slot.think_close_started_pop &&
+                            slot.parser && !slot.parser->in_reasoning()) {
+                            slot.forced_tokens_queue.clear();
                         }
-                    }
-                    if (!keep_going) {
-                        finish_slot_ok(slot);
+                        const bool has_forced_tok = !slot.forced_tokens_queue.empty();
+                        int32_t tok = bout.next_tokens[bi];
+                        if (has_forced_tok) {
+                            tok = slot.forced_tokens_queue.front();
+                            slot.forced_tokens_queue.pop_front();
+                            slot.think_close_started_pop = true;
+                        } else {
+                            try_recover_premature_think_eog(slot, tok);
+                        }
+                        if (bi < bout.seq_lens_after.size()) {
+                            slot.seq_len_current = bout.seq_lens_after[bi];
+                        }
+                        slot.cur_tok = tok;
+                        slot.full_history.push_back(tok);
+                        bool keep_going = handle_slot_token(slot, tok, nullptr);
+                        const bool has_grammar = (slot.matcher && slot.matcher->valid());
+                        if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
+                            auto acc = slot.matcher->accept_token(tok);
+                            if (!acc.ok()) {
+                                fail_slot(slot, acc.status());
+                                continue;
+                            }
+                            if (slot.matcher->is_terminated()) {
+                                slot.stopped_on_grammar = true;
+                                keep_going              = false;
+                            }
+                        }
+                        if (!keep_going) {
+                            finish_slot_ok(slot);
+                        }
                     }
                 }
             }
@@ -3097,8 +3581,11 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     }
 
     // Strict reverse-dependency destruction: 100% GPU VRAM released (0 MiB leaked)
-    drafter_owner_seq_id_ = 0u;
-    last_applied_tree_n_  = 0u;
+    drafter_owner_seq_id_         = 0u;
+    last_applied_tree_n_          = 0u;
+    ema_interleave_slice_ms_      = 0.0;
+    last_interleave_slice_tokens_ = 0u;
+    ema_decode_step_ms_           = 0.0;
     if (runner_) {
         runner_->set_drafter(nullptr);
     }
@@ -3112,9 +3599,13 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         cached_vision_ref_.reset();
+        cached_lora_ids_.clear();
     }
     vision_encoder_.reset();
     runner_.reset();
+    last_bound_lora_.clear();
+    last_bound_lora_fp_ = 0ull;
+    lora_hook_.reset();
     if (health_guard_) {
         health_guard_->set_baseline_vram_bytes(0u);
     }
@@ -3152,6 +3643,25 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
             "model hot-swap loader is not configured on this server (prior_model_state=" + prior_state + ")");
+    }
+
+    // CAT4-R5-H1: Preflight path/format/arch/LoRA checks BEFORE unloading the active model
+    // so invalid or incompatible POST /api/models/load requests preserve the running model with 0 downtime!
+    if (cfg_.model_preflight) {
+        if (auto pst = cfg_.model_preflight(spec); !pst.ok()) {
+            const std::string prior_state =
+                had_prior_model ? ("retained (" + prior_model_id + ")") : std::string("unloaded");
+            (void)core::log_diag_error(
+                "server",
+                "hot-swap",
+                "Model hot-swap preflight rejected target model; active model retained",
+                "target_model=" + spec.model_path + " error=" + pst.to_string() +
+                    " prior_model_state=" + prior_state,
+                "Verify the GGUF/LoRA path, format, and architecture compatibility, then retry POST /api/models/load.");
+            return core::Status::Error(
+                pst.code,
+                pst.message + " (prior_model_state=" + prior_state + ")");
+        }
     }
 
     // Unload active model FIRST: guaranteed 0 peak overlap VRAM!
@@ -3196,7 +3706,27 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
-    runner_            = std::move(bundle.runner);
+    lora_hook_                    = std::move(bundle.lora_hook);
+    if (bundle.default_lora_adapters.has_value()) {
+        cfg_.default_lora_adapters = std::move(*bundle.default_lora_adapters);
+    } else if (!lora_hook_) {
+        cfg_.default_lora_adapters.clear();
+    } else if (!cfg_.default_lora_adapters.empty()) {
+        std::vector<engine::hooks::ActiveLoraRef> kept;
+        kept.reserve(cfg_.default_lora_adapters.size());
+        for (const auto& ref : cfg_.default_lora_adapters) {
+            if (lora_hook_->registry().has_adapter(ref.adapter_id)) {
+                kept.push_back(ref);
+            }
+        }
+        cfg_.default_lora_adapters = std::move(kept);
+    }
+    ema_interleave_slice_ms_      = 0.0;
+    last_interleave_slice_tokens_ = 0u;
+    ema_decode_step_ms_           = 0.0;
+    last_bound_lora_.clear();
+    last_bound_lora_fp_ = 0ull;
+    runner_             = std::move(bundle.runner);
     vision_encoder_    = std::move(bundle.vision_encoder);
     modality_encoder_  = vision_encoder_;
     modality_lazy_gpu_ = vision_encoder_ ? vision_encoder_->config().lazy_gpu : true;
@@ -3267,12 +3797,13 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
         return;
     }
     release_lazy_vision_for_drafter_if_needed();
+    (void)bind_active_lora({});
 
     const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
     core::Result<engine::bench::BenchReport> res =
         core::Status::Error(core::ErrorCode::InternalError, "bench uninitialized");
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-        res = engine::bench::run_benchmark(*muse, tok_ptr, cfg);
+    if (runner_->is_gpu_runner()) {
+        res = engine::bench::run_benchmark(*runner_, tok_ptr, cfg);
     } else {
         res = run_generic_runner_benchmark(*runner_, tok_ptr, cfg, clock_);
     }
@@ -3293,7 +3824,7 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
             "bench",
             "Built-in benchmark failed",
             "error=" + res.status().to_string(),
-            "Verify model state and VRAM headroom, then retry POST /api/bench/start.");
+            "Verify model state and VRAM headroom, then retry POST /api/bench/run.");
         bench_status_.state = AsyncTaskState::Failed;
         bench_status_.error = res.status().to_string();
     } else {
@@ -3312,6 +3843,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
         return;
     }
     release_lazy_vision_for_drafter_if_needed();
+    (void)bind_active_lora({});
 
     engine::bench::AutoTuneConfig cfg = in_cfg;
     if (cfg.model_name.empty()) {
@@ -3333,13 +3865,13 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
     core::Result<engine::bench::AutoTuneReport> res =
         core::Status::Error(core::ErrorCode::InternalError, "auto-tune uninitialized");
 
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+    if (runner_->is_gpu_runner()) {
         auto eval = engine::bench::make_live_runner_evaluator(
-            *muse, tok_ptr, suffix_drafter, comp_drafter, cfg);
+            *runner_, tok_ptr, suffix_drafter, comp_drafter, cfg);
         res = engine::bench::run_auto_tune(cfg, eval);
         if (res.ok()) {
             engine::bench::apply_candidate_live(
-                *muse, suffix_drafter, comp_drafter, res.value().winner.candidate);
+                *runner_, suffix_drafter, comp_drafter, res.value().winner.candidate);
         }
     } else {
         if (cfg.grid_gemm_split_k.empty()) {
@@ -3413,7 +3945,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
             "autotune",
             "Built-in auto-tune failed",
             "error=" + res.status().to_string(),
-            "Verify model state and VRAM headroom, then retry POST /api/autotune/start.");
+            "Verify model state and VRAM headroom, then retry POST /api/autotune/run.");
         autotune_status_.state = AsyncTaskState::Failed;
         autotune_status_.error = res.status().to_string();
     } else {
@@ -3476,6 +4008,7 @@ void ServerScheduler::execute_control(ControlOp& op) {
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
                 tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = tcfg.max_nodes;
                 std::lock_guard<std::mutex> lk(state_mu_);
@@ -3540,241 +4073,351 @@ void ServerScheduler::worker_loop() {
     ULONG stack_guarantee = 65536u;
     (void)SetThreadStackGuarantee(&stack_guarantee);
 #endif
+    auto handle_worker_exception = [&](
+        const std::string& ex_what,
+        const std::vector<uint32_t>& target_slots,
+        const std::shared_ptr<ControlOp>& active_ctrl) {
+        if (runner_) {
+            runner_->set_grammar_matcher(nullptr);
+        }
+        (void)core::log_diag_error(
+            "server",
+            "scheduler",
+            "Unhandled exception in scheduler worker loop",
+            "active_slots=" + std::to_string(count_active_slots()) + " error=" + ex_what,
+            "Affected request(s) were failed cleanly and the scheduler remains running; inspect model/template/parser state.");
+        const auto err = core::Status::Error(
+            core::ErrorCode::InternalError,
+            "scheduler worker exception: " + ex_what);
+        if (active_ctrl) {
+            std::lock_guard<std::mutex> dlk(active_ctrl->done_mu);
+            active_ctrl->status = err;
+            active_ctrl->done   = true;
+            active_ctrl->done_cv.notify_all();
+        }
+        if (!target_slots.empty()) {
+            for (uint32_t sidx : target_slots) {
+                if (slots_[sidx].phase != SlotPhase::Idle) {
+                    fail_slot(slots_[sidx], err);
+                }
+            }
+        } else {
+            for (auto& s : slots_) {
+                if (s.phase != SlotPhase::Idle) {
+                    fail_slot(s, err);
+                }
+            }
+        }
+    };
+
     while (true) {
         std::shared_ptr<ControlOp> ctrl;
-        bool block_new_admissions = false;
-        const bool has_active = (count_active_slots() > 0u);
-        const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        std::vector<uint32_t>      executing_slots;
+        try {
+            bool block_new_admissions = false;
+            const bool has_active = (count_active_slots() > 0u);
+            const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
-        // Evaluate deferred idle conversation KV parking (runs ONLY after idle_park_delay_ms
-        // with zero active slots and zero queued requests — eliminating active-turn D2H stalls!)
-        if (!has_active && !pending_idle_parks_.empty()) {
-            flush_pending_idle_parks(/*force_all=*/false);
-        }
+            // Evaluate deferred idle conversation KV parking (runs ONLY after idle_park_delay_ms
+            // with zero active slots and zero queued requests — eliminating active-turn D2H stalls!)
+            if (!has_active && !pending_idle_parks_.empty()) {
+                flush_pending_idle_parks(/*force_all=*/false);
+            }
 
-        // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
-        if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
-            vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
-            (void)vision_encoder_->tick_ttl(clock_);
-        }
+            // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
+            if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+                vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
+                (void)vision_encoder_->tick_ttl(clock_);
+            }
 
-        // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
-        if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
-            const int64_t now_ns  = now_steady_ns(clock_);
-            const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
-            const int64_t idle_ns = (now_ns > last_activity_ns_) ? (now_ns - last_activity_ns_) : 0LL;
-            if (idle_ns >= ttl_ns) {
-                bool has_pending_work = false;
-                {
-                    std::lock_guard<std::mutex> lk(queue_mu_);
-                    has_pending_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                }
-                if (!has_pending_work) {
-                    unload_model_on_worker(/*force=*/false, /*is_idle_unload=*/true);
-                    continue;
+            // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
+            if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
+                const int64_t now_ns  = now_steady_ns(clock_);
+                const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                const int64_t idle_ns = (now_ns > last_activity_ns_) ? (now_ns - last_activity_ns_) : 0LL;
+                if (idle_ns >= ttl_ns) {
+                    bool has_pending_work = false;
+                    {
+                        std::lock_guard<std::mutex> lk(queue_mu_);
+                        has_pending_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                    }
+                    if (!has_pending_work) {
+                        unload_model_on_worker(/*force=*/false, /*is_idle_unload=*/true);
+                        continue;
+                    }
                 }
             }
-        }
 
-        {
-            std::unique_lock<std::mutex> lk(queue_mu_);
-            if (!has_active) {
-                const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
-                const bool vision_ttl_armed =
-                    (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
-                     vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
-                const bool idle_park_armed  = !pending_idle_parks_.empty();
-                if (idle_timer_armed || vision_ttl_armed || idle_park_armed) {
-                    int64_t wait_ms = 100LL;
-                    if (idle_timer_armed) {
-                        const int64_t now_ns  = now_steady_ns(clock_);
-                        const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
-                        const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
-                        wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+            {
+                std::unique_lock<std::mutex> lk(queue_mu_);
+                if (!has_active) {
+                    const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
+                    const bool vision_ttl_armed =
+                        (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+                         vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
+                    const bool idle_park_armed  = !pending_idle_parks_.empty();
+                    if (idle_timer_armed || vision_ttl_armed || idle_park_armed) {
+                        int64_t wait_ms = 100LL;
+                        if (idle_timer_armed) {
+                            const int64_t now_ns  = now_steady_ns(clock_);
+                            const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                            const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
+                            wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+                        }
+                        if (vision_ttl_armed) {
+                            wait_ms = std::min<int64_t>(wait_ms, 100LL);
+                        }
+                        if (idle_park_armed) {
+                            const int64_t now_ns = now_steady_ns(clock_);
+                            const int64_t rem_ns = std::max<int64_t>(0LL, next_idle_park_due_ns() - now_ns);
+                            wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
+                        }
+                        queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                            return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                        });
+                    } else {
+                        queue_cv_.wait(lk, [&]() {
+                            return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                        });
                     }
-                    if (vision_ttl_armed) {
-                        wait_ms = std::min<int64_t>(wait_ms, 100LL);
-                    }
-                    if (idle_park_armed) {
-                        const int64_t now_ns = now_steady_ns(clock_);
-                        const int64_t rem_ns = std::max<int64_t>(0LL, next_idle_park_due_ns() - now_ns);
-                        wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
-                    }
-                    queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
-                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                    });
-                } else {
-                    queue_cv_.wait(lk, [&]() {
-                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                    });
+                    idle_check_requested_ = false;
                 }
-                idle_check_requested_ = false;
+                if (!control_queue_.empty()) {
+                    const auto& front = control_queue_.front();
+                    const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
+                                              (front->kind == ControlOp::Kind::UnloadModel);
+                    const bool is_exclusive = (front->kind == ControlOp::Kind::RunBench) ||
+                                              (front->kind == ControlOp::Kind::RunAutoTune);
+                    const bool destructive  = is_lifecycle ||
+                                              is_exclusive ||
+                                              front->actions.clear_kv ||
+                                              front->actions.loop_count_changed;
+                    if (destructive) {
+                        block_new_admissions = true;
+                    }
+                    if (!has_active || !destructive || (is_lifecycle && front->force)) {
+                        ctrl = std::move(control_queue_.front());
+                        control_queue_.pop_front();
+                    }
+                }
+                if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
+                    lk.unlock();
+                    flush_pending_idle_parks(/*force_all=*/true);
+                    break;
+                }
             }
-            if (!control_queue_.empty()) {
-                const auto& front = control_queue_.front();
-                const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
-                                          (front->kind == ControlOp::Kind::UnloadModel);
-                const bool is_exclusive = (front->kind == ControlOp::Kind::RunBench) ||
-                                          (front->kind == ControlOp::Kind::RunAutoTune);
-                const bool destructive  = is_lifecycle ||
-                                          is_exclusive ||
-                                          front->actions.clear_kv ||
-                                          front->actions.loop_count_changed;
-                if (destructive) {
-                    block_new_admissions = true;
-                }
-                if (!has_active || !destructive || (is_lifecycle && front->force)) {
-                    ctrl = std::move(control_queue_.front());
-                    control_queue_.pop_front();
-                }
+
+            if (ctrl) {
+                execute_control(*ctrl);
+                continue;
             }
-            if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
-                lk.unlock();
+
+            if (stop_requested_) {
+                for (auto& s : slots_) {
+                    if (s.phase != SlotPhase::Idle) {
+                        fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
+                    }
+                }
                 flush_pending_idle_parks(/*force_all=*/true);
                 break;
             }
-        }
 
-        if (ctrl) {
-            execute_control(*ctrl);
-            continue;
-        }
+            const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
-        if (stop_requested_) {
-            for (auto& s : slots_) {
-                if (s.phase != SlotPhase::Idle) {
-                    fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
-                }
-            }
-            flush_pending_idle_parks(/*force_all=*/true);
-            break;
-        }
-
-        const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
-
-        // 1. Evaluate Thermal & VRAM SystemHealthGuard
-        core::HealthDecision health_dec{};
-        health_dec.max_active_slots = cfg_.num_slots;
-        health_dec.draft_n_max_cap  = rc.draft_n_max;
-        if (health_guard_) {
-            health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
-            std::lock_guard<std::mutex> lk(state_mu_);
-            cached_health_ = health_dec;
-        }
-
-        // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)
-        if (!block_new_admissions) {
-            admit_queued_jobs(rc, health_dec.max_active_slots);
-        }
-
-        // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
-        std::vector<uint32_t> prefill_indices;
-        std::vector<uint32_t> decode_indices;
-        prefill_indices.reserve(slots_.size());
-        decode_indices.reserve(slots_.size());
-
-        for (auto& s : slots_) {
-            if (s.phase == SlotPhase::Idle) {
-                continue;
-            }
-            if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
-                record_cancelled_slot(s);
-                reset_slot_idle(s);
-                continue;
-            }
-            if (s.phase == SlotPhase::Prefill) {
-                prefill_indices.push_back(s.slot_id);
-            } else {
-                decode_indices.push_back(s.slot_id);
-            }
-        }
-
-        if (prefill_indices.empty() && decode_indices.empty()) {
-            continue;
-        }
-
-        // 4. Chunked Prefill + Decode Interleaving (--decode-deadline-ms)
-        if (!prefill_indices.empty()) {
-            const bool has_decoding      = !decode_indices.empty();
-            const uint32_t deadline_ms   = rc.decode_deadline_ms;
-            const int64_t  deadline_ns   = static_cast<int64_t>(deadline_ms) * 1'000'000LL;
-            const int64_t  now_ns        = now_steady_ns(clock_);
-            const bool     deadline_past = has_decoding && (deadline_ms > 0u) &&
-                                           (last_decode_tick_ns_ > 0) &&
-                                           ((now_ns - last_decode_tick_ns_) >= deadline_ns);
-
-            if (!deadline_past) {
-                const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
-                ++prefill_rr_cursor_;
-                const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
-                const uint32_t eff_slice = use_bounded_slice
-                                               ? compute_interleave_prefill_chunk(
-                                                     cfg_.interleave_prefill_chunk, deadline_ms)
-                                               : cfg_.interleave_prefill_chunk;
-                if (use_bounded_slice) {
+            // 1. Evaluate Thermal & VRAM SystemHealthGuard
+            core::HealthDecision health_dec{};
+            health_dec.max_active_slots = cfg_.num_slots;
+            health_dec.draft_n_max_cap  = rc.draft_n_max;
+            if (health_guard_) {
+                health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
+                {
                     std::lock_guard<std::mutex> lk(state_mu_);
-                    ++prefill_interleaves_total_;
+                    cached_health_ = health_dec;
                 }
-                step_prefill_slot(slots_[p_slot_id], use_bounded_slice, eff_slice);
-                last_activity_ns_ = now_steady_ns(clock_);
+                if (health_dec.level != last_logged_throttle_level_) {
+                    const std::string_view prev_name = core::throttle_level_name(last_logged_throttle_level_);
+                    const std::string_view next_name = core::throttle_level_name(health_dec.level);
+                    char ctx_buf[256];
+                    std::snprintf(
+                        ctx_buf,
+                        sizeof(ctx_buf),
+                        "transition=%.*s -> %.*s max_temp_c=%.1f vram_pressure_ratio=%.3f max_active_slots=%u draft_n_max_cap=%u",
+                        static_cast<int>(prev_name.size()),
+                        prev_name.data(),
+                        static_cast<int>(next_name.size()),
+                        next_name.data(),
+                        health_dec.last_reading.max_temp_c,
+                        health_dec.last_reading.vram_pressure_ratio,
+                        static_cast<unsigned>(health_dec.max_active_slots),
+                        static_cast<unsigned>(health_dec.draft_n_max_cap));
+                    if (health_dec.level == core::ThrottleLevel::Normal) {
+                        (void)core::log_diag_info(
+                            "server",
+                            "health-guard",
+                            "SystemHealthGuard recovered to normal",
+                            ctx_buf);
+                    } else {
+                        (void)core::log_diag_warn(
+                            "server",
+                            "health-guard",
+                            "SystemHealthGuard throttle level changed",
+                            ctx_buf,
+                            "Check GPU cooling/fan curve or VRAM budget, or override with --thermal-soft-c / --thermal-hard-c / --no-health-guard.");
+                    }
+                    last_logged_throttle_level_ = health_dec.level;
+                }
             }
-        }
 
-        // 5. Re-collect decode slots (includes any slot that just finished prefill OR wait: if a slot
-        //    just finished prefill and emitted its first token, existing decode slots still need their tick!)
-        if (!decode_indices.empty()) {
-            std::vector<uint32_t> active_decode;
-            active_decode.reserve(decode_indices.size());
-            for (uint32_t sidx : decode_indices) {
-                if (slots_[sidx].phase == SlotPhase::Decode) {
-                    active_decode.push_back(sidx);
-                }
+            // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)
+            if (!block_new_admissions) {
+                admit_queued_jobs(rc, health_dec.max_active_slots);
             }
-            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
-                rc.draft_n_max,
-                static_cast<uint32_t>(active_decode.size()),
-                health_dec.draft_n_max_cap,
-                cfg_.adaptive_draft_curve);
-            {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                active_draft_n_max_ = eff_n_max;
-            }
-            if (!active_decode.empty()) {
-                step_decode_slots(active_decode, rc, eff_n_max);
-                last_decode_tick_ns_ = now_steady_ns(clock_);
-                last_activity_ns_    = last_decode_tick_ns_;
-                refresh_cached_telemetry();
-            }
-        } else {
-            // Update active_draft_n_max telemetry cleanly even while only prefilling
-            const uint32_t n_dec_after = [&]() {
-                uint32_t c = 0u;
-                for (const auto& s : slots_) {
-                    if (s.phase == SlotPhase::Decode) ++c;
-                }
-                return c;
-            }();
-            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
-                rc.draft_n_max,
-                std::max<uint32_t>(1u, n_dec_after),
-                health_dec.draft_n_max_cap,
-                cfg_.adaptive_draft_curve);
-            {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                active_draft_n_max_ = eff_n_max;
-            }
-            if (n_dec_after > 0u) {
-                last_decode_tick_ns_ = now_steady_ns(clock_);
-            }
-        }
 
-        // 6. Optional thermal/VRAM critical cool-down pacing (interruptible on stop)
-        if (health_dec.cooldown_ms > 0u) {
-            std::unique_lock<std::mutex> lk(queue_mu_);
-            queue_cv_.wait_for(
-                lk,
-                std::chrono::milliseconds(health_dec.cooldown_ms),
-                [&]() { return stop_requested_; });
+            // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
+            std::vector<uint32_t> prefill_indices;
+            std::vector<uint32_t> decode_indices;
+            prefill_indices.reserve(slots_.size());
+            decode_indices.reserve(slots_.size());
+
+            for (auto& s : slots_) {
+                if (s.phase == SlotPhase::Idle) {
+                    continue;
+                }
+                if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
+                    record_cancelled_slot(s);
+                    reset_slot_idle(s);
+                    continue;
+                }
+                if (s.phase == SlotPhase::Prefill) {
+                    prefill_indices.push_back(s.slot_id);
+                } else {
+                    decode_indices.push_back(s.slot_id);
+                }
+            }
+
+            if (prefill_indices.empty() && decode_indices.empty()) {
+                continue;
+            }
+
+            // 4. Chunked Prefill + Decode Interleaving (--decode-deadline-ms)
+            if (!prefill_indices.empty()) {
+                const bool has_decoding      = !decode_indices.empty();
+                const uint32_t deadline_ms   = rc.decode_deadline_ms;
+                const int64_t  deadline_ns   = static_cast<int64_t>(deadline_ms) * 1'000'000LL;
+                const int64_t  now_ns        = now_steady_ns(clock_);
+                const bool     deadline_past = has_decoding && (deadline_ms > 0u) &&
+                                               (last_decode_tick_ns_ > 0) &&
+                                               ((now_ns - last_decode_tick_ns_) >= deadline_ns);
+
+                if (!deadline_past) {
+                    std::vector<PrefillCandidateInfo> p_cands;
+                    p_cands.reserve(prefill_indices.size());
+                    for (uint32_t sidx : prefill_indices) {
+                        const auto& s = slots_[sidx];
+                        const uint32_t total_len = static_cast<uint32_t>(s.prompt_tokens_vec.size());
+                        const uint32_t rem = (total_len > s.prompt_cursor) ? (total_len - s.prompt_cursor) : 0u;
+                        p_cands.push_back(PrefillCandidateInfo{rem, s.prefill_deferred_turns, s.t_start_ns});
+                    }
+                    const size_t chosen_pos = select_next_prefill_slot_index(p_cands);
+                    const uint32_t p_slot_id = prefill_indices[chosen_pos];
+                    for (size_t i = 0u; i < prefill_indices.size(); ++i) {
+                        auto& s = slots_[prefill_indices[i]];
+                        if (i == chosen_pos) {
+                            s.prefill_deferred_turns = 0u;
+                        } else {
+                            ++s.prefill_deferred_turns;
+                        }
+                    }
+                    ++prefill_rr_cursor_;
+                    const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
+                    const uint32_t eff_slice = use_bounded_slice
+                                                   ? compute_interleave_prefill_chunk(
+                                                         cfg_.interleave_prefill_chunk,
+                                                         deadline_ms,
+                                                         ema_interleave_slice_ms_,
+                                                         last_interleave_slice_tokens_,
+                                                         ema_decode_step_ms_)
+                                                   : cfg_.interleave_prefill_chunk;
+                    if (use_bounded_slice) {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        ++prefill_interleaves_total_;
+                    }
+                    executing_slots.assign(1u, p_slot_id);
+                    step_prefill_slot(slots_[p_slot_id], use_bounded_slice, eff_slice);
+                    executing_slots.clear();
+                    last_activity_ns_ = now_steady_ns(clock_);
+                }
+            }
+
+            // 5. Re-collect decode slots (includes any slot that just finished prefill OR wait: if a slot
+            //    just finished prefill and emitted its first token, existing decode slots still need their tick!)
+            if (!decode_indices.empty()) {
+                std::vector<uint32_t> active_decode;
+                active_decode.reserve(decode_indices.size());
+                for (uint32_t sidx : decode_indices) {
+                    if (slots_[sidx].phase == SlotPhase::Decode) {
+                        active_decode.push_back(sidx);
+                    }
+                }
+                const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                    rc.draft_n_max,
+                    static_cast<uint32_t>(active_decode.size()),
+                    health_dec.draft_n_max_cap,
+                    cfg_.adaptive_draft_curve);
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    active_draft_n_max_ = eff_n_max;
+                }
+                if (!active_decode.empty()) {
+                    const int64_t t_dec_start_ns = now_steady_ns(clock_);
+                    executing_slots = active_decode;
+                    step_decode_slots(active_decode, rc, eff_n_max);
+                    executing_slots.clear();
+                    last_decode_tick_ns_ = now_steady_ns(clock_);
+                    last_activity_ns_    = last_decode_tick_ns_;
+                    const double dec_ms  = static_cast<double>(last_decode_tick_ns_ - t_dec_start_ns) / 1e6;
+                    if (dec_ms >= 0.5) {
+                        ema_decode_step_ms_ = (ema_decode_step_ms_ <= 0.0)
+                                                  ? dec_ms
+                                                  : (0.7 * ema_decode_step_ms_ + 0.3 * dec_ms);
+                    }
+                    refresh_cached_telemetry();
+                }
+            } else {
+                // Update active_draft_n_max telemetry cleanly even while only prefilling
+                const uint32_t n_dec_after = [&]() {
+                    uint32_t c = 0u;
+                    for (const auto& s : slots_) {
+                        if (s.phase == SlotPhase::Decode) ++c;
+                    }
+                    return c;
+                }();
+                const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                    rc.draft_n_max,
+                    std::max<uint32_t>(1u, n_dec_after),
+                    health_dec.draft_n_max_cap,
+                    cfg_.adaptive_draft_curve);
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    active_draft_n_max_ = eff_n_max;
+                }
+                if (n_dec_after > 0u) {
+                    last_decode_tick_ns_ = now_steady_ns(clock_);
+                }
+            }
+
+            // 6. Optional thermal/VRAM critical cool-down pacing (interruptible on stop)
+            if (health_dec.cooldown_ms > 0u) {
+                std::unique_lock<std::mutex> lk(queue_mu_);
+                queue_cv_.wait_for(
+                    lk,
+                    std::chrono::milliseconds(health_dec.cooldown_ms),
+                    [&]() { return stop_requested_; });
+            }
+        } catch (const std::exception& ex) {
+            handle_worker_exception(ex.what(), executing_slots, ctrl);
+        } catch (...) {
+            handle_worker_exception("unknown non-std exception", executing_slots, ctrl);
         }
     }
 }
@@ -3896,11 +4539,15 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.batched_decode_steps_total = (tel.batched_decode_steps_total >= batched_decode_offset_)
                                            ? (tel.batched_decode_steps_total - batched_decode_offset_)
                                            : tel.batched_decode_steps_total;
-        m.kv_blocks_used         = tel.kv_blocks_used;
-        m.kv_blocks_total        = tel.kv_blocks_total;
-        m.prompt_cache_hits      = tel.prompt_cache_hits;
-        m.prompt_cache_entries   = tel.prompt_cache_entries;
-        m.prompt_cache_evictions = tel.prompt_cache_evictions;
+        m.kv_blocks_used                 = tel.kv_blocks_used;
+        m.kv_blocks_total                = tel.kv_blocks_total;
+        m.prompt_cache_hits              = tel.prompt_cache_hits;
+        m.prompt_cache_entries           = tel.prompt_cache_entries;
+        m.prompt_cache_evictions         = tel.prompt_cache_evictions;
+        m.elastic_kv_blocks_downquantized = tel.elastic_kv_blocks_downquantized;
+        m.elastic_kv_bytes_saved          = tel.elastic_kv_bytes_saved;
+        m.elastic_kv_active_far_blocks    = tel.elastic_kv_active_far_blocks;
+        m.elastic_kv_pressure_events      = tel.elastic_kv_pressure_events;
         if (m.model_loaded) {
             for (const auto& rv : tel.rank_vram) {
                 m.vram_used_bytes  += rv.total_vram_used_bytes;
@@ -3962,6 +4609,48 @@ uint32_t ServerScheduler::max_ctx() const noexcept {
 uint32_t ServerScheduler::world_size() const noexcept {
     std::lock_guard<std::mutex> lk(state_mu_);
     return cached_world_size_;
+}
+
+std::vector<std::string> ServerScheduler::registered_lora_ids() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_lora_ids_;
+}
+
+core::Status ServerScheduler::bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters) {
+    if (!lora_hook_) {
+        if (adapters.empty()) {
+            last_bound_lora_fp_ = 0ull;
+            if (runner_) {
+                runner_->set_active_lora_fingerprint(0ull);
+            }
+            return core::Status::Ok();
+        }
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "unknown LoRA adapter id '" + adapters.front().adapter_id +
+                "' (no --lora adapters are loaded on this server)");
+    }
+    const uint64_t next_fp = lora_hook_->registry().compute_lora_fingerprint(adapters);
+    const bool unchanged =
+        (adapters.size() == last_bound_lora_.size()) &&
+        std::equal(adapters.begin(), adapters.end(), last_bound_lora_.begin()) &&
+        (last_bound_lora_fp_ == next_fp);
+    if (unchanged) {
+        if (runner_) {
+            runner_->set_active_lora_fingerprint(next_fp);
+        }
+        return core::Status::Ok();
+    }
+    if (auto st = lora_hook_->set_active_adapters(adapters); !st.ok()) {
+        return st;
+    }
+    last_bound_lora_.assign(adapters.begin(), adapters.end());
+    last_bound_lora_fp_ = next_fp;
+    if (runner_) {
+        runner_->set_active_lora_fingerprint(next_fp);
+        runner_->reset_graphs();
+    }
+    return core::Status::Ok();
 }
 
 void ServerScheduler::release_lazy_vision_for_drafter_if_needed() noexcept {

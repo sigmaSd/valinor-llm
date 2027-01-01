@@ -452,7 +452,11 @@ TEST_CASE("WP1.8 Layer 4 E2E: Multi-protocol ValinorHttpServer + Toy-Muse + Toy-
     // 6. /metrics (Prometheus) & /api/snapshot
     // -----------------------------------------------------------------------
     {
-        auto met = cli.Get("/metrics");
+        auto met_unauth = cli.Get("/metrics");
+        REQUIRE(met_unauth != nullptr);
+        CHECK(met_unauth->status == 401);
+
+        auto met = cli.Get("/metrics", alice_auth);
         REQUIRE(met != nullptr);
         CHECK(met->status == 200);
         CHECK(met->body.find("valinor:engine_info{engine=\"valinor-native\"") != std::string::npos);
@@ -775,7 +779,11 @@ TEST_CASE("WP1B.3 Layer 4 GPU E2E: Live --parallel 8 Multi-Slot HTTP/SSE Server 
     CHECK(sj["active_slots"].is_array());
     CHECK(sj["active_slot_count"].is_number_unsigned());
 
-    auto met = cli.Get("/metrics");
+    auto met_unauth = cli.Get("/metrics");
+    REQUIRE(met_unauth != nullptr);
+    CHECK(met_unauth->status == 401);
+
+    auto met = cli.Get("/metrics", auth);
     REQUIRE(met != nullptr);
     CHECK(met->status == 200);
     CHECK(met->body.find("valinor_active_slots ") != std::string::npos);

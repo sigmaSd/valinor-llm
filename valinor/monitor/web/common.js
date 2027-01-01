@@ -378,12 +378,9 @@ window.addEventListener('storage', e => {
 
 /* ---- Brand SVG helper ---- */
 const VALINOR_MARK_HTML =
-  '<svg viewBox="0 0 64 64" aria-hidden="true">' +
-  '<defs><linearGradient id="vmGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" style="stop-color:var(--mark-ring-1)"/><stop offset="50%" style="stop-color:var(--mark-ring-2)"/><stop offset="100%" style="stop-color:var(--mark-ring-3)"/></linearGradient>' +
-  '<linearGradient id="vmEm" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" style="stop-color:var(--mark-star-1)"/><stop offset="55%" style="stop-color:var(--mark-star-2)"/><stop offset="100%" style="stop-color:var(--mark-star-3)"/></linearGradient></defs>' +
-  '<circle cx="32" cy="32" r="29.5" style="fill:var(--mark-bg)" stroke="url(#vmGold)" stroke-width="2.6"/>' +
-  '<path d="M32 10 L35.8 25.5 L48 16 L38.5 28.2 L54 32 L38.5 35.8 L48 48 L35.8 38.5 L32 54 L28.2 38.5 L16 48 L25.5 35.8 L10 32 L25.5 28.2 L16 16 L28.2 25.5 Z" fill="url(#vmEm)"/>' +
-  '<circle cx="32" cy="32" r="4.2" style="fill:var(--mark-bg);stroke:var(--mark-core-stroke)" stroke-width="1.8"/><circle cx="32" cy="32" r="1.7" style="fill:var(--mark-core-dot)"/></svg>';
+  '<svg viewBox="0 0 1000 1000" aria-hidden="true">' +
+  '<path d="M0 1000 186 638 472 352V528ZM1000 0H828V60L686 202H198L314 318H682Z" fill="#1fc795"/>' +
+  '<path d="M0 1000 362 814 648 528H472ZM1000 0V172H940L798 314V802L682 686V318Z" fill="#00845a"/></svg>';
 
 function renderBrand(slotId) {
   const el = $(slotId || 'brand');

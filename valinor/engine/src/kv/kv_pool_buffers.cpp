@@ -28,14 +28,18 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     for (uint32_t l = 0u; l < config.n_layers; ++l) {
         const bool          is_swa  = config.is_layer_swa(l);
         const KvBackingMode backing = config.backing_for_layer(l);
-        const uint64_t      k_bytes = config.layer_k_pool_bytes(l);
-        const uint64_t      v_bytes = config.layer_v_pool_bytes(l);
+        const uint64_t      k_bytes     = config.layer_k_pool_bytes(l);
+        const uint64_t      v_bytes     = config.layer_v_pool_bytes(l);
+        const uint64_t      far_k_bytes = config.layer_far_k_pool_bytes(l);
+        const uint64_t      far_v_bytes = config.layer_far_v_pool_bytes(l);
 
-        auto& lp   = out.layers_[l];
-        lp.is_swa  = is_swa;
-        lp.backing = backing;
-        lp.k_bytes = k_bytes;
-        lp.v_bytes = v_bytes;
+        auto& lp       = out.layers_[l];
+        lp.is_swa      = is_swa;
+        lp.backing     = backing;
+        lp.k_bytes     = k_bytes;
+        lp.v_bytes     = v_bytes;
+        lp.far_k_bytes = far_k_bytes;
+        lp.far_v_bytes = far_v_bytes;
 
         if (backing == KvBackingMode::HostMappedSparse) {
             auto ks = arena.alloc_host_sparse_kv(k_bytes);
@@ -44,6 +48,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
             if (!vs.ok()) return vs.status();
             lp.k_pool_dev = ks.value().device_ptr;
             lp.v_pool_dev = vs.value().device_ptr;
+            if (far_k_bytes > 0u) {
+                auto fks = arena.alloc_host_sparse_kv(far_k_bytes);
+                if (!fks.ok()) return fks.status();
+                lp.far_k_pool_dev = fks.value().device_ptr;
+            }
+            if (far_v_bytes > 0u) {
+                auto fvs = arena.alloc_host_sparse_kv(far_v_bytes);
+                if (!fvs.ok()) return fvs.status();
+                lp.far_v_pool_dev = fvs.value().device_ptr;
+            }
         } else {
             auto ks = arena.alloc_state_kv(k_bytes);
             if (!ks.ok()) return ks.status();
@@ -51,6 +65,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
             if (!vs.ok()) return vs.status();
             lp.k_pool_dev = ks.value().ptr;
             lp.v_pool_dev = vs.value().ptr;
+            if (far_k_bytes > 0u) {
+                auto fks = arena.alloc_state_kv(far_k_bytes);
+                if (!fks.ok()) return fks.status();
+                lp.far_k_pool_dev = fks.value().ptr;
+            }
+            if (far_v_bytes > 0u) {
+                auto fvs = arena.alloc_state_kv(far_v_bytes);
+                if (!fvs.ok()) return fvs.status();
+                lp.far_v_pool_dev = fvs.value().ptr;
+            }
         }
     }
 
@@ -71,6 +95,19 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     out.swa_bt_dev_      = sbt.value().as<int32_t>();
     out.write_slots_dev_ = ws.value().as<int32_t>();
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (arena.device_id() >= 0) {
+        auto dg = runtime::HipDeviceGuard::make(arena.device_id());
+        if (!dg.ok()) return dg.status();
+        hipError_t zerr = hipMemset(out.full_bt_dev_, 0, static_cast<size_t>(full_bt_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero full_bt_dev_", arena.device_id());
+        zerr = hipMemset(out.swa_bt_dev_, 0, static_cast<size_t>(swa_bt_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero swa_bt_dev_", arena.device_id());
+        zerr = hipMemset(out.write_slots_dev_, 0, static_cast<size_t>(wslots_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero write_slots_dev_", arena.device_id());
+    }
+#endif
+
     if (out.max_parallel_slots_ > 1u) {
         const uint64_t bfull_bytes = full_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
         const uint64_t bswa_bytes  = swa_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
@@ -80,6 +117,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
         if (!bsbt.ok()) return bsbt.status();
         out.batch_full_bt_dev_ = bfbt.value().as<int32_t>();
         out.batch_swa_bt_dev_  = bsbt.value().as<int32_t>();
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        if (arena.device_id() >= 0) {
+            auto dg = runtime::HipDeviceGuard::make(arena.device_id());
+            if (!dg.ok()) return dg.status();
+            hipError_t zerr = hipMemset(out.batch_full_bt_dev_, 0, static_cast<size_t>(bfull_bytes));
+            if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero batch_full_bt_dev_", arena.device_id());
+            zerr = hipMemset(out.batch_swa_bt_dev_, 0, static_cast<size_t>(bswa_bytes));
+            if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero batch_swa_bt_dev_", arena.device_id());
+        }
+#endif
     } else {
         out.batch_full_bt_dev_ = out.full_bt_dev_;
         out.batch_swa_bt_dev_  = out.swa_bt_dev_;

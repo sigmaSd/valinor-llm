@@ -20,7 +20,7 @@ enum class ThrottleLevel : uint8_t {
 
 // Normalize AMD RDNA hwmon temperature readings to edge-equivalent Celsius margin:
 //   edge:               0 C  (soft 92 C, hard 98 C)
-//   junction / hotspot: -20 C (soft 112 C, hard 118 C)
+//   junction / hotspot: -24 C (soft 116 C, hard 122 C, recover < 111 C)
 //   mem (GDDR6):        -20 C (soft 112 C, hard 118 C)
 [[nodiscard]] double normalize_amd_hwmon_temp_c(double raw_temp_c, std::string_view label) noexcept;
 
@@ -116,7 +116,8 @@ private:
     HealthGuardConfig              cfg_{};
     std::shared_ptr<IHealthSensor> sensor_;
     std::shared_ptr<const IClock>  clock_;
-    ThrottleLevel                  level_         = ThrottleLevel::Normal;
+    ThrottleLevel                  level_            = ThrottleLevel::Normal;
+    bool                           vram_warm_active_ = false;
     HealthReading                  last_reading_{};
     HealthDecision                 last_decision_{};
     uint64_t                       sensor_errors_ = 0u;

@@ -727,15 +727,9 @@ void check_allclose_f32(
 void check_gemm_f32_dual(
     const std::vector<float>& got,
     const CpuGemmRef& ref,
-    uint32_t T,
+    uint32_t /*T*/,
     double scale,
     const char* label) {
-    if (T == 1u) {
-        std::vector<double> scaled(ref.exact_f64.size());
-        for (size_t i = 0; i < scaled.size(); ++i) scaled[i] = ref.exact_f64[i] * scale;
-        check_allclose_f32(got, scaled, 2e-4, 2e-4 * scale, label);
-        return;
-    }
     // 1) Strict 2e-4 check against exact FP16-input WMMA FP64 reference (catches any 1-bit kernel bug!)
     REQUIRE(got.size() == ref.wmma_f64.size());
     for (size_t i = 0; i < got.size(); ++i) {
@@ -765,25 +759,22 @@ void check_gemm_f32_dual(
 void check_gemm_f16_dual(
     const std::vector<uint16_t>& got_bits,
     const CpuGemmRef& ref,
-    uint32_t T,
+    uint32_t /*T*/,
     const char* label) {
     std::vector<float> got(got_bits.size());
     for (size_t i = 0; i < got_bits.size(); ++i) {
         got[i] = f16_to_f32(got_bits[i]);
     }
-    const auto& target = (T == 1u) ? ref.exact_f64 : ref.wmma_f64;
     // Exact binary16 output quantization tolerance (~2 ULP of FP16 = 2e-3 relative + 2e-3 abs)
-    check_allclose_f32(got, target, 2e-3, 2e-3, label);
-    if (T > 1u) {
-        for (size_t i = 0; i < got.size(); ++i) {
-            const double g   = static_cast<double>(got[i]);
-            const double re  = ref.exact_f64[i];
-            const double tol = ref.wmma_bound[i] + 2e-3 * std::abs(re) + 2e-3;
-            if (!(std::abs(g - re) <= tol)) {
-                FAIL_CHECK(std::string(label) << " [FP64-f16-bound] mismatch at idx=" << i
-                                 << " got=" << g << " exact_ref=" << re << " tol=" << tol);
-                return;
-            }
+    check_allclose_f32(got, ref.wmma_f64, 2e-3, 2e-3, label);
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double g   = static_cast<double>(got[i]);
+        const double re  = ref.exact_f64[i];
+        const double tol = ref.wmma_bound[i] + 2e-3 * std::abs(re) + 2e-3;
+        if (!(std::abs(g - re) <= tol)) {
+            FAIL_CHECK(std::string(label) << " [FP64-f16-bound] mismatch at idx=" << i
+                             << " got=" << g << " exact_ref=" << re << " tol=" << tol);
+            return;
         }
     }
 }
@@ -1040,8 +1031,8 @@ TEST_CASE("GPU: Fused SwiGLU homogeneous (all 33 quants) and mixed-quant single-
 
             const auto rg = cpu_gemm_ref(Wg, hx, T);
             const auto ru = cpu_gemm_ref(Wu, hx, T);
-            const auto& g_src = (T == 1u) ? rg.exact_f64 : rg.wmma_f64;
-            const auto& u_src = (T == 1u) ? ru.exact_f64 : ru.wmma_f64;
+            const auto& g_src = rg.wmma_f64;
+            const auto& u_src = ru.wmma_f64;
             std::vector<double> ref_wmma(g_src.size());
             std::vector<float>  got_f32(hy.size());
             for (size_t i = 0; i < g_src.size(); ++i) {
@@ -3390,7 +3381,7 @@ TEST_CASE("GPU: NVFP4 UE4M3 subnormal/NaN & MXFP4 E8M0 low-exponent edge-scale e
             const auto ref = cpu_gemm_ref(*Wm, hx, T);
             for (size_t i = 0u; i < got.size(); ++i) {
                 REQUIRE(std::isfinite(got[i]));
-                const double tol = (T == 1u) ? (ref.fp32_acc_tol[i] + 1e-4) : (ref.wmma_bound[i] + 2e-3);
+                const double tol = ref.wmma_bound[i] + 2e-3;
                 CHECK(std::abs(static_cast<double>(got[i]) - ref.wmma_f64[i]) <= tol);
             }
         }

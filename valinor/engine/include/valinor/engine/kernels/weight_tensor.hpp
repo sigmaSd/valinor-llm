@@ -92,8 +92,9 @@ inline constexpr std::array<QuantId, kNumActiveTierAQuants> kAllTierAQuantIds = 
 };
 
 enum class WeightLayout : uint8_t {
-    RawGguf        = 0,
-    RdnaTile32x256 = 1,
+    RawGguf                   = 0,
+    RdnaTile32x256            = 1,
+    RdnaTile32x256CompactTail = 2,
 };
 
 struct RepackedTileGeometry {
@@ -129,25 +130,39 @@ struct RepackedTileGeometry {
 [[nodiscard]] RepackedTileGeometry repacked_tile_geometry(QuantId quant) noexcept;
 [[nodiscard]] uint32_t             repacked_tile_bytes(QuantId quant) noexcept;
 [[nodiscard]] uint64_t             repacked_matrix_bytes(QuantId quant, uint32_t rows, uint32_t cols) noexcept;
+// Trait-driven compact tail geometry (purely driven by QK <= 64 & subblock-linear payload layout):
+// Full 256-col tiles stay unchanged; final partial tile trims unused tail subblocks (128B-aligned).
+// Identical to repacked_matrix_bytes whenever cols % 256 == 0 or QK == 256.
+[[nodiscard]] bool                 quant_supports_compact_tail(QuantId quant) noexcept;
+[[nodiscard]] uint32_t             repacked_tail_tile_bytes(QuantId quant, uint32_t cols) noexcept;
+[[nodiscard]] uint64_t             repacked_row_tile_bytes(QuantId quant, uint32_t cols) noexcept;
+[[nodiscard]] uint64_t             repacked_compact_matrix_bytes(QuantId quant, uint32_t rows, uint32_t cols) noexcept;
 [[nodiscard]] uint32_t             gguf_quant_block_size(QuantId quant) noexcept;
 [[nodiscard]] uint32_t             gguf_quant_block_bytes(QuantId quant) noexcept;
 [[nodiscard]] uint64_t             raw_gguf_row_bytes(QuantId quant, uint32_t cols) noexcept;
 
 // WeightTensor descriptor carrying per-matrix QuantId and tile envelope geometry (ADR-0004, ADR-0008).
 struct WeightTensor {
-    const void*  data             = nullptr;
-    uint32_t     rows             = 0; // Logical output rows N
-    uint32_t     cols             = 0; // Logical input columns K
-    uint32_t     padded_rows      = 0; // align_up_32(rows)
-    uint32_t     padded_cols      = 0; // align_up_256(cols)
-    QuantId      quant            = QuantId::Unknown;
-    WeightLayout layout           = WeightLayout::RdnaTile32x256;
-    uint32_t     tile_byte_stride = 0; // Bytes per 32x256 tile
-    uint32_t     header_bytes     = 0; // 128B-aligned header slab per tile
-    uint32_t     payload_bytes    = 0; // 128B-aligned payload slab per tile
-    float        fp8_w_scale      = 1.0f; // Exact power-of-2 pre-scale mapping weights cleanly into FP8 E4M3FN [-240, 240]
+    const void*  data                 = nullptr;
+    uint32_t     rows                 = 0; // Logical output rows N
+    uint32_t     cols                 = 0; // Logical input columns K
+    uint32_t     padded_rows          = 0; // align_up_32(rows)
+    uint32_t     padded_cols          = 0; // align_up_256(cols)
+    QuantId      quant                = QuantId::Unknown;
+    WeightLayout layout               = WeightLayout::RdnaTile32x256;
+    uint32_t     tile_byte_stride     = 0; // Bytes per full 32x256 tile
+    uint32_t     row_tile_byte_stride = 0; // Bytes per 32-row tile strip (n_col_tiles*tile_stride or compact tail)
+    uint32_t     header_bytes         = 0; // 128B-aligned header slab per tile
+    uint32_t     payload_bytes        = 0; // 128B-aligned payload slab per tile
+    float        fp8_w_scale          = 1.0f; // Exact power-of-2 pre-scale mapping weights cleanly into FP8 E4M3FN [-240, 240]
 
     [[nodiscard]] static WeightTensor make_repacked(
+        const void* device_ptr,
+        uint32_t rows,
+        uint32_t cols,
+        QuantId quant) noexcept;
+
+    [[nodiscard]] static WeightTensor make_repacked_compact(
         const void* device_ptr,
         uint32_t rows,
         uint32_t cols,
@@ -161,10 +176,15 @@ struct WeightTensor {
         return padded_cols / kTileCols;
     }
 
+    [[nodiscard]] uint32_t effective_row_tile_stride() const noexcept {
+        return (row_tile_byte_stride > 0u)
+                   ? row_tile_byte_stride
+                   : (tile_cols_count() * tile_byte_stride);
+    }
+
     [[nodiscard]] uint64_t total_bytes() const noexcept {
         return static_cast<uint64_t>(tile_rows_count()) *
-               static_cast<uint64_t>(tile_cols_count()) *
-               static_cast<uint64_t>(tile_byte_stride);
+               static_cast<uint64_t>(effective_row_tile_stride());
     }
 
     [[nodiscard]] bool valid() const noexcept;

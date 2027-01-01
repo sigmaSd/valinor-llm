@@ -31,6 +31,10 @@ struct ValinorRequestRecord {
     double      draft_mean_len = 0.0;
     bool        has_vision     = false;
     int         vision_images  = 0;
+    std::string client_ip;          // who sent it, from the server's monitor ("" when only the log is available)
+    std::string client_name;        // name set in the monitor, or reverse DNS
+    std::string api_key_name;       // name of the API key used ("" when none was required)
+    bool        earlier_run    = false; // from before the latest server start; task ids restart with the server
 };
 
 struct ValinorActiveRequest {
@@ -48,6 +52,9 @@ struct ValinorActiveRequest {
     double      elapsed_ms      = 0.0;
     bool        has_vision      = false;
     int         vision_images   = 0;
+    std::string client_ip;          // who sent it, from the server's monitor ("" when only the log is available)
+    std::string client_name;        // name set in the monitor, or reverse DNS
+    std::string api_key_name;       // name of the API key used ("" when none was required)
     std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
 };
 

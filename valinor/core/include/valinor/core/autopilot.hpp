@@ -201,6 +201,7 @@ struct AutopilotInput {
     std::optional<TunedProfile>      tuned_profile;
     UserOverrides                    overrides;
     std::filesystem::path            config_dir; // Optional auto-load of tuned-profiles/<sig>.json
+    uint64_t                         lora_weights_bytes = 0; // Per-rank GPU LoRA weights + scratch bytes
 };
 
 struct AutopilotPlan {
@@ -236,15 +237,18 @@ struct AutopilotPlan {
     bool                             host_drafter_fc             = false; // Place DFlash2 fc.weight in mapped pinned host RAM + tail prefetch
     bool                             prefill_slab_decode_staging = false; // Reuse idle prefill_slab as decode Staging Slot 0 (WP 1C.4)
     uint32_t                         host_stream_ffn_layers      = 0;     // Overflow FFN layers for DenseHostStream
+    uint64_t                         moe_vram_expert_budget_mib  = 0;     // Per-rank VRAM budget for resident MoE experts
     uint64_t                         dynamic_pool_bytes          = 0;     // Planned DynamicPool size (drafter + staging)
     uint64_t                         planned_static_weights_mib  = 0;     // Planned Rank-0 StaticWeights zone MiB
     uint64_t                         planned_state_kv_mib        = 0;     // Planned Rank-0 StateAndKv zone MiB
     uint64_t                         planned_scratch_mib         = 0;     // Planned Rank-0 ActivationScratch zone MiB
     uint64_t                         planned_dynamic_pool_mib    = 0;     // Planned Rank-0 DynamicPool zone MiB
     uint64_t                         planned_vision_extra_mib    = 0;     // Planned Rank-0 extra vision DynamicPool MiB
-    uint64_t                         planned_total_vram_mib      = 0;     // Sum of planned Rank-0 VRAM zones + vision extra
+    uint64_t                         planned_lora_mib            = 0;     // Planned per-rank LoRA adapters + scratch MiB
+    uint64_t                         planned_total_vram_mib      = 0;     // Sum of planned Rank-0 VRAM zones + vision extra + LoRA
     uint64_t                         planned_vram_budget_mib     = 0;     // Rank-0 usable local VRAM cap MiB
     uint64_t                         planned_vram_total_mib      = 0;     // Rank-0 physical VRAM total MiB
+    bool                             all_ranks_within_budget     = true;  // True iff every active rank fits its local VRAM budget
     int64_t                          arena_margin_mib       = 4096;
     int64_t                          vram_reserve_mib     = 768;
     int64_t                          oom_spare_mib        = 512;

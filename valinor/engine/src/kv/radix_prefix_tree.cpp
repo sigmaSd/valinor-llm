@@ -31,8 +31,8 @@ uint64_t hash_token_block_16(std::span<const int32_t> tokens) noexcept {
 
 RadixPrefixTree::RadixPrefixTree(PagedKvManager* kv_manager, BlockHashFn hash_fn)
     : kv_manager_(kv_manager),
-      hash_fn_(std::move(hash_fn)),
-      root_(std::make_unique<Node>()) {
+      hash_fn_(std::move(hash_fn)) {
+    roots_.emplace(0ull, std::make_unique<Node>());
     if (!hash_fn_) {
         hash_fn_ = [](std::span<const int32_t> blk) { return hash_token_block_16(blk); };
     }
@@ -41,6 +41,102 @@ RadixPrefixTree::RadixPrefixTree(PagedKvManager* kv_manager, BlockHashFn hash_fn
             on_block_evicted(blk_id);
         });
     }
+}
+
+RadixPrefixTree::Node* RadixPrefixTree::find_root(uint64_t ns) const noexcept {
+    const auto it = roots_.find(ns);
+    return (it == roots_.end()) ? nullptr : it->second.get();
+}
+
+RadixPrefixTree::Node* RadixPrefixTree::get_or_create_root(uint64_t ns) {
+    auto it = roots_.find(ns);
+    if (it != roots_.end()) {
+        return it->second.get();
+    }
+    while (ns != 0ull && roots_.size() >= kMaxNamespaces) {
+        if (!evict_oldest_idle_namespace()) {
+            break;
+        }
+    }
+    auto root          = std::make_unique<Node>();
+    root->namespace_id = ns;
+    auto [ins, _]      = roots_.emplace(ns, std::move(root));
+    return ins->second.get();
+}
+
+void RadixPrefixTree::prune_empty_namespace(uint64_t ns) noexcept {
+    if (ns == 0ull) {
+        return;
+    }
+    auto it = roots_.find(ns);
+    if (it != roots_.end() && it->second && it->second->children.empty()) {
+        roots_.erase(it);
+    }
+}
+
+bool RadixPrefixTree::evict_oldest_idle_namespace() {
+    uint64_t victim_ns = 0ull;
+    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+    bool     found     = false;
+
+    std::vector<const Node*> stack;
+    for (const auto& [ns, root_ptr] : roots_) {
+        if (ns == 0ull || !root_ptr) {
+            continue;
+        }
+        if (root_ptr->children.empty()) {
+            roots_.erase(ns);
+            return true;
+        }
+        stack.clear();
+        stack.push_back(root_ptr.get());
+        bool     idle     = true;
+        uint64_t max_tick = 0u;
+        while (!stack.empty() && idle) {
+            const Node* cur = stack.back();
+            stack.pop_back();
+            for (const auto& [h, bucket] : cur->children) {
+                (void)h;
+                for (const auto& child_ptr : bucket) {
+                    const Node* ch = child_ptr.get();
+                    if (ch->pinned_leaf || (ch->full_pin_refs | ch->swa_pin_refs) != 0u) {
+                        idle = false;
+                        break;
+                    }
+                    if (kv_manager_ != nullptr && ch->full_block_id >= 0 &&
+                        kv_manager_->block_ref_count(ch->full_block_id) > 0u) {
+                        idle = false;
+                        break;
+                    }
+                    if (ch->lru_tick > max_tick) {
+                        max_tick = ch->lru_tick;
+                    }
+                    stack.push_back(ch);
+                }
+                if (!idle) {
+                    break;
+                }
+            }
+        }
+        if (idle && (!found || max_tick < best_tick)) {
+            found     = true;
+            best_tick = max_tick;
+            victim_ns = ns;
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+    auto vit = roots_.find(victim_ns);
+    if (vit == roots_.end()) {
+        return false;
+    }
+    const size_t before = node_count_;
+    detach_and_unmark_subtree(vit->second.get());
+    stats_.evictions += static_cast<uint64_t>(before - node_count_);
+    roots_.erase(vit);
+    return true;
 }
 
 RadixPrefixTree::~RadixPrefixTree() {
@@ -132,7 +228,10 @@ bool RadixPrefixTree::find_exact_path(
     }
     out_path.clear();
     out_path.reserve(n_blocks);
-    Node* cur = root_.get();
+    Node* cur = find_root(active_namespace_);
+    if (cur == nullptr) {
+        return false;
+    }
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
         Node* found = find_exact_child(cur, blk_span);
@@ -160,7 +259,10 @@ PrefixMatchResult RadixPrefixTree::match_prefix(
     std::vector<const Node*> matched_nodes;
     matched_nodes.reserve(n_blocks);
 
-    Node* cur = root_.get();
+    Node* cur = find_root(active_namespace_);
+    if (cur == nullptr) {
+        return res;
+    }
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
         Node* found = find_exact_child(cur, blk_span, &stats_.hash_collisions_seen);
@@ -248,7 +350,10 @@ uint32_t RadixPrefixTree::peek_prefix_match_tokens(std::span<const int32_t> toke
     std::vector<const Node*> matched_nodes;
     matched_nodes.reserve(n_blocks);
 
-    Node* cur = root_.get();
+    Node* cur = find_root(active_namespace_);
+    if (cur == nullptr) {
+        return 0u;
+    }
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
         Node* found = find_exact_child(cur, blk_span);
@@ -400,7 +505,7 @@ void RadixPrefixTree::find_oldest_unreferenced_pinned_path(
                 Node* child = child_ptr.get();
                 if (child->pinned_leaf) {
                     cur_path.clear();
-                    for (Node* p = child; p != root_.get(); p = p->parent) {
+                    for (Node* p = child; !is_root_node(p); p = p->parent) {
                         cur_path.push_back(p);
                     }
                     std::reverse(cur_path.begin(), cur_path.end());
@@ -445,7 +550,10 @@ bool RadixPrefixTree::unpin_oldest_unreferenced_prefix() {
     std::vector<Node*> cur_path;
     std::vector<Node*> best_path;
     uint64_t best_tick = std::numeric_limits<uint64_t>::max();
-    find_oldest_unreferenced_pinned_path(root_.get(), cur_path, best_path, best_tick);
+    for (const auto& [ns, root_ptr] : roots_) {
+        (void)ns;
+        find_oldest_unreferenced_pinned_path(root_ptr.get(), cur_path, best_path, best_tick);
+    }
     if (best_path.empty()) {
         return false;
     }
@@ -483,17 +591,18 @@ core::Status RadixPrefixTree::insert_prefix(
     const uint32_t alloc_blocks = static_cast<uint32_t>((tokens.size() + kBs - 1u) / kBs);
     const uint32_t swa_live_start = (has_swa && alloc_blocks > ring) ? (alloc_blocks - ring) : 0u;
 
-    Node* cur = root_.get();
+    Node* cur = get_or_create_root(active_namespace_);
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         const auto     blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
         const uint64_t h        = hash_fn_(blk_span);
-        auto&          bucket   = cur->children[h];
 
         Node* found = nullptr;
-        for (const auto& cand_ptr : bucket) {
-            if (std::memcmp(cand_ptr->tokens.data(), blk_span.data(), kBs * sizeof(int32_t)) == 0) {
-                found = cand_ptr.get();
-                break;
+        if (auto bit = cur->children.find(h); bit != cur->children.end()) {
+            for (const auto& cand_ptr : bit->second) {
+                if (std::memcmp(cand_ptr->tokens.data(), blk_span.data(), kBs * sizeof(int32_t)) == 0) {
+                    found = cand_ptr.get();
+                    break;
+                }
             }
         }
 
@@ -517,8 +626,12 @@ core::Status RadixPrefixTree::insert_prefix(
         }
 
         const int32_t fblk = full_block_ids[b];
+        if (is_encoded_far_block(fblk)) {
+            break;
+        }
         if (kv_manager_ != nullptr && fblk >= 0) {
             if (auto st = kv_manager_->mark_block_cached(fblk); !st.ok()) {
+                prune_empty_namespace(active_namespace_);
                 return st;
             }
         }
@@ -543,7 +656,7 @@ core::Status RadixPrefixTree::insert_prefix(
         }
 
         Node* raw_ptr = node.get();
-        bucket.push_back(std::move(node));
+        cur->children[h].push_back(std::move(node));
         if (fblk >= 0) {
             block_to_node_[fblk] = raw_ptr;
         }
@@ -551,6 +664,7 @@ core::Status RadixPrefixTree::insert_prefix(
         cur = raw_ptr;
     }
 
+    prune_empty_namespace(active_namespace_);
     return core::Status::Ok();
 }
 
@@ -576,7 +690,7 @@ void RadixPrefixTree::detach_and_unmark_subtree(
     }
 
     auto unmark_node = [this, skip_unmark_id, already_evicted_id](Node* n) {
-        if (n == root_.get()) {
+        if (is_root_node(n)) {
             return;
         }
         if (n->pinned_leaf && pinned_prefix_count_ > 0u) {
@@ -623,7 +737,7 @@ void RadixPrefixTree::collect_evictable_leaves(Node* start, std::vector<Node*>& 
                 stack.push_back(child.get());
             }
         }
-        if (!has_children && node != root_.get() && (node->full_pin_refs | node->swa_pin_refs) == 0u) {
+        if (!has_children && !is_root_node(node) && (node->full_pin_refs | node->swa_pin_refs) == 0u) {
             const bool unreferenced = (kv_manager_ == nullptr) ||
                                       (node->full_block_id < 0) ||
                                       (kv_manager_->block_ref_count(node->full_block_id) == 0u);
@@ -647,6 +761,9 @@ void RadixPrefixTree::remove_node_from_parent(Node* node) {
     if (bucket.empty()) {
         parent->children.erase(it);
     }
+    if (is_root_node(parent) && parent->children.empty() && parent->namespace_id != 0ull) {
+        roots_.erase(parent->namespace_id);
+    }
 }
 
 uint32_t RadixPrefixTree::evict_lru_blocks(uint32_t count) {
@@ -654,7 +771,10 @@ uint32_t RadixPrefixTree::evict_lru_blocks(uint32_t count) {
     std::vector<Node*> leaves;
     while (evicted < count) {
         leaves.clear();
-        collect_evictable_leaves(root_.get(), leaves);
+        for (const auto& [ns, root_ptr] : roots_) {
+            (void)ns;
+            collect_evictable_leaves(root_ptr.get(), leaves);
+        }
         if (leaves.empty()) {
             break;
         }
@@ -683,7 +803,12 @@ void RadixPrefixTree::on_block_evicted(int32_t full_block_id) {
 }
 
 void RadixPrefixTree::clear() {
-    detach_and_unmark_subtree(root_.get());
+    for (auto& [ns, root_ptr] : roots_) {
+        (void)ns;
+        detach_and_unmark_subtree(root_ptr.get());
+    }
+    roots_.clear();
+    roots_.emplace(0ull, std::make_unique<Node>());
     block_to_node_.clear();
     node_count_          = 0u;
     pinned_prefix_count_ = 0u;

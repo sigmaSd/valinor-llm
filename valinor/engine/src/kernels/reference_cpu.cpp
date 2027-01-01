@@ -825,10 +825,18 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
         }
 
         // Speculative DFS tree rejection across direct children of `cur`
+        float init_rem_mass = 1.0f;
+        if (use_exact_lse) {
+            init_rem_mass = 0.0f;
+            for (uint32_t i = 0u; i < kept; ++i) {
+                init_rem_mass += probs[i];
+            }
+        }
         p_res.assign(probs.begin(), probs.begin() + kept);
         bool accepted_child = false;
         if (!tree_parent.empty() && !draft_tokens.empty()) {
             uint32_t child_ord = 0u;
+            float    rem_mass  = init_rem_mass;
             for (uint32_t c = cur + 1u; c < n_nodes; ++c) {
                 if (c >= tree_parent.size() || c >= draft_tokens.size() ||
                     tree_parent[c] != static_cast<int32_t>(cur)) {
@@ -842,14 +850,16 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
                         break;
                     }
                 }
-                const float p_tok = (match_idx >= 0) ? p_res[static_cast<size_t>(match_idx)] : 0.0f;
-                const float q_tok = (!draft_probs.empty() && c < draft_probs.size() && draft_probs[c] > 0.0f)
-                                        ? draft_probs[c]
-                                        : 1.0f;
-                const float u     = philox_uniform_f32_cpu(cfg.rng_seed, cfg.rng_counter, cur * 32u + child_ord);
+                const float p_tok        = (match_idx >= 0) ? p_res[static_cast<size_t>(match_idx)] : 0.0f;
+                const bool  has_q        = (!draft_probs.empty() && c < draft_probs.size() && draft_probs[c] > 0.0f);
+                const bool  det_proposal = (!has_q) || (draft_probs[c] == 1.0f);
+                const float q_tok        = det_proposal ? 1.0f : draft_probs[c];
+                const float u            = philox_uniform_f32_cpu(cfg.rng_seed, cfg.rng_counter, cur * 32u + child_ord);
                 ++child_ord;
 
-                const float alpha = std::min(1.0f, p_tok / q_tok);
+                const float alpha = det_proposal
+                                        ? ((rem_mass > 0.0f) ? std::min(1.0f, p_tok / rem_mass) : 0.0f)
+                                        : std::min(1.0f, p_tok / q_tok);
                 if (u < alpha) {
                     mb.accepted_tokens[accepted_count] = dtok;
                     mb.accepted_slots[accepted_count]  = static_cast<int32_t>(cur);
@@ -860,7 +870,12 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
                     break;
                 }
                 if (match_idx >= 0) {
-                    p_res[static_cast<size_t>(match_idx)] = std::max(0.0f, p_tok - q_tok);
+                    if (det_proposal) {
+                        p_res[static_cast<size_t>(match_idx)] = 0.0f;
+                        rem_mass = std::max(0.0f, rem_mass - p_tok);
+                    } else {
+                        p_res[static_cast<size_t>(match_idx)] = std::max(0.0f, p_tok - q_tok);
+                    }
                 }
             }
         }
@@ -901,6 +916,48 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
     mb.next_anchor_id = next_anchor_id;
     mb.completed_seq  = cfg.step_seq;
     return mb;
+}
+
+void cpu_reference_round_fp16_inplace(std::span<double> vec) noexcept {
+    for (double& v : vec) {
+        v = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(v))));
+    }
+}
+
+void cpu_reference_matvec_f64(
+    std::span<const float> weights_row_major,
+    std::span<const double> x_in,
+    std::span<double> y_out,
+    uint32_t N,
+    uint32_t K,
+    bool fp16_wmma_input_rounding) noexcept {
+    if (N == 0u || K == 0u ||
+        weights_row_major.size() < static_cast<size_t>(N) * K ||
+        x_in.size() < K ||
+        y_out.size() < N) {
+        return;
+    }
+    if (!fp16_wmma_input_rounding) {
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* row = weights_row_major.data() + static_cast<size_t>(n) * K;
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += static_cast<double>(row[k]) * x_in[k];
+            }
+            y_out[n] = acc;
+        }
+        return;
+    }
+    for (uint32_t n = 0u; n < N; ++n) {
+        const float* row = weights_row_major.data() + static_cast<size_t>(n) * K;
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const double wk = static_cast<double>(f16_to_f32(f32_to_f16(row[k])));
+            const double xk = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(x_in[k]))));
+            acc += wk * xk;
+        }
+        y_out[n] = acc;
+    }
 }
 
 } // namespace valinor::engine::kernels

@@ -24,7 +24,7 @@ struct SuffixDrafterConfig {
     uint32_t max_window_tokens = 65536u; // Bounded token history window
     uint32_t max_chain_steps   = 32u;    // Bounded hash-chain walk per lookup -> O(1) amortized
     uint32_t hash_table_bits   = 16u;    // 2^16 = 65536 buckets (pre-allocated once)
-    float    draft_prob_base   = 0.92f;  // Confidence probability assigned to exact suffix matches
+    float    draft_prob_base   = 1.0f;   // Point-mass 1.0f for deterministic exact suffix matches (lossless temp > 0)
 
     [[nodiscard]] core::Status validate() const;
 };

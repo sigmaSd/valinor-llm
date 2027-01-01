@@ -998,21 +998,21 @@ __global__ void k_gpu_dfs_reject_sample(
     const int32_t* __restrict__ draft_tokens_override,
     const int32_t* __restrict__ tree_parent_override,
     const float* __restrict__ draft_probs,
-    const int32_t* __restrict__ history_tokens,
+    const int32_t* __restrict__ history_tokens_override,
     const runtime::StepParams* __restrict__ step_params_dev,
     runtime::CoherentMailbox* __restrict__ mailbox_override,
     uint64_t step_seq_fallback,
     uint32_t T,
     uint32_t n_nodes_fallback,
-    uint32_t history_len,
+    uint32_t history_len_fallback,
     float temp_fallback,
     int32_t top_k_fallback,
     float top_p_fallback,
     float min_p_fallback,
     float typical_p_fallback,
-    float repeat_penalty,
-    float presence_penalty,
-    float frequency_penalty,
+    float repeat_penalty_fallback,
+    float presence_penalty_fallback,
+    float frequency_penalty_fallback,
     uint64_t rng_seed_fallback,
     uint64_t rng_counter_fallback) {
     __shared__ float    s_logits[256];
@@ -1041,6 +1041,16 @@ __global__ void k_gpu_dfs_reject_sample(
     const float    top_p       = (step_params_dev != nullptr) ? step_params_dev->top_p : top_p_fallback;
     const float    min_p       = (step_params_dev != nullptr) ? step_params_dev->min_p : min_p_fallback;
     const float    typical_p   = (step_params_dev != nullptr) ? step_params_dev->typical_p : typical_p_fallback;
+    const float    raw_rep_pen = (step_params_dev != nullptr && step_params_dev->repeat_penalty > 0.0f)
+                                     ? step_params_dev->repeat_penalty
+                                     : repeat_penalty_fallback;
+    const float    repeat_penalty    = (raw_rep_pen > 0.0f) ? raw_rep_pen : 1.0f;
+    const float    presence_penalty  = (step_params_dev != nullptr)
+                                           ? step_params_dev->presence_penalty
+                                           : presence_penalty_fallback;
+    const float    frequency_penalty = (step_params_dev != nullptr)
+                                           ? step_params_dev->frequency_penalty
+                                           : frequency_penalty_fallback;
     const uint64_t rng_seed    = (step_params_dev != nullptr) ? step_params_dev->rng_seed : rng_seed_fallback;
     const uint64_t rng_counter = (step_params_dev != nullptr) ? step_params_dev->rng_counter : rng_counter_fallback;
 
@@ -1055,6 +1065,12 @@ __global__ void k_gpu_dfs_reject_sample(
     const int32_t* tree_parent  = (tree_parent_override != nullptr)
                                       ? tree_parent_override
                                       : ((step_params_dev != nullptr) ? step_params_dev->tree_parent_dev : nullptr);
+    const int32_t* history_tokens = (step_params_dev != nullptr)
+                                        ? step_params_dev->history_tokens_dev
+                                        : history_tokens_override;
+    const uint32_t history_len    = (step_params_dev != nullptr)
+                                        ? step_params_dev->history_len
+                                        : history_len_fallback;
     runtime::CoherentMailbox* mailbox = (mailbox_override != nullptr)
                                             ? mailbox_override
                                             : ((step_params_dev != nullptr) ? step_params_dev->mailbox_dev : nullptr);
@@ -1242,12 +1258,19 @@ __global__ void k_gpu_dfs_reject_sample(
             const float inv_kept = (sum_kept > 0.0f) ? (1.0f / sum_kept) : 0.0f;
             s_probs[tid]         = pk * inv_kept;
         }
+        const float init_rem_mass = use_exact_lse
+                                        ? block256_sum_det((tid < kept) ? s_probs[tid] : 0.0f, s_wave_f)
+                                        : 1.0f;
         s_pres[tid] = (tid < kept) ? s_probs[tid] : 0.0f;
         __syncthreads();
 
-        // Speculative DFS rejection walk over direct children of `cur`
+        // Speculative DFS rejection walk over direct children of `cur`.
+        // Deterministic tree proposals (draft_probs == nullptr or q == 1.0f) use exact
+        // sequential conditional sampling (alpha_j = p_j / rem_mass) so arbitrary branching
+        // deterministic trees (DFlash2, SuffixDrafter) match the target distribution with 0 bias.
         if (tid == 0u && tree_parent != nullptr && draft_tokens != nullptr) {
             uint32_t child_ord = 0u;
+            float    rem_mass  = init_rem_mass;
             for (uint32_t c = cur + 1u; c < n_nodes; ++c) {
                 if (tree_parent[c] != static_cast<int32_t>(cur)) {
                     continue;
@@ -1260,12 +1283,15 @@ __global__ void k_gpu_dfs_reject_sample(
                         break;
                     }
                 }
-                const float p_tok = (match_idx >= 0) ? s_pres[match_idx] : 0.0f;
-                const float q_tok = (draft_probs != nullptr && draft_probs[c] > 0.0f) ? draft_probs[c] : 1.0f;
-                const float u     = philox_uniform_f32_dev(rng_seed, rng_counter, cur * 32u + child_ord);
+                const float p_tok        = (match_idx >= 0) ? s_pres[match_idx] : 0.0f;
+                const bool  det_proposal = (draft_probs == nullptr) || (draft_probs[c] <= 0.0f) || (draft_probs[c] == 1.0f);
+                const float q_tok        = det_proposal ? 1.0f : draft_probs[c];
+                const float u            = philox_uniform_f32_dev(rng_seed, rng_counter, cur * 32u + child_ord);
                 ++child_ord;
 
-                const float alpha = fminf(1.0f, p_tok / q_tok);
+                const float alpha = det_proposal
+                                        ? ((rem_mass > 0.0f) ? fminf(1.0f, p_tok / rem_mass) : 0.0f)
+                                        : fminf(1.0f, p_tok / q_tok);
                 if (u < alpha) {
                     const uint32_t ac = s_acc_count;
                     s_acc_toks[ac]    = dtok;
@@ -1277,7 +1303,12 @@ __global__ void k_gpu_dfs_reject_sample(
                     break;
                 }
                 if (match_idx >= 0) {
-                    s_pres[match_idx] = fmaxf(0.0f, p_tok - q_tok);
+                    if (det_proposal) {
+                        s_pres[match_idx] = 0.0f;
+                        rem_mass          = fmaxf(0.0f, rem_mass - p_tok);
+                    } else {
+                        s_pres[match_idx] = fmaxf(0.0f, p_tok - q_tok);
+                    }
                 }
             }
         }

@@ -61,6 +61,7 @@ add_library(${TARGET}
     arg.h
     valinor-autopilot.cpp
     valinor-autopilot.h
+    valinor-kv-estimate.h
     base64.hpp
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp

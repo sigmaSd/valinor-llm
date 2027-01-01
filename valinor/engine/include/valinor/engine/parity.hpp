@@ -78,4 +78,7 @@ struct ParityComparisonResult {
 // Parse comma-separated positive double list (e.g. "0.6,0.4") for --shard-weights.
 [[nodiscard]] core::Result<std::vector<double>> parse_double_csv(std::string_view csv);
 
+// Parse comma-separated file path list (e.g. "ref_2k.json,ref_8k.json") for --refs.
+[[nodiscard]] core::Result<std::vector<std::filesystem::path>> parse_path_csv(std::string_view csv);
+
 } // namespace valinor::engine

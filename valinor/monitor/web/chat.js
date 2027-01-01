@@ -99,6 +99,10 @@
   function renderMarkdown(src) {
     const text = String(src || '');
     const blocks = [];
+    // Choose a unique per-render sentinel not present in `text` so literal text can never
+    // forge a codeblock placeholder or trigger out-of-range block lookups ("undefined").
+    let marker = '\x00VALCB_';
+    while (text.includes(marker)) marker += 'X';
     // Extract fenced code blocks first so inline formatting doesn't touch code
     const replaced = text.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
       const idx = blocks.length;
@@ -108,14 +112,40 @@
         '<button type="button" class="copy-code" data-code="' + esc(cleanCode) + '">Copy</button></div>' +
         '<code>' + esc(cleanCode) + '</code></pre>'
       );
-      return '\x00CODEBLOCK' + idx + '\x00';
+      return marker + idx + '\x00';
     });
+
+    // Split around codeblock sentinels BEFORE running formatInline so placeholders are NEVER
+    // substituted inside HTML attributes (e.g. `<a href="...">`).
+    const formatWithBlocks = (raw) => {
+      if (!blocks.length || !raw.includes(marker)) return formatInline(raw);
+      let out = '', pos = 0;
+      while (pos < raw.length) {
+        const start = raw.indexOf(marker, pos);
+        if (start < 0) {
+          out += formatInline(raw.slice(pos));
+          break;
+        }
+        if (start > pos) out += formatInline(raw.slice(pos, start));
+        const end = raw.indexOf('\x00', start + marker.length);
+        if (end < 0) {
+          out += formatInline(raw.slice(start));
+          break;
+        }
+        const idx = Number(raw.slice(start + marker.length, end));
+        out += (Number.isInteger(idx) && idx >= 0 && idx < blocks.length)
+          ? blocks[idx]
+          : formatInline(raw.slice(start, end + 1));
+        pos = end + 1;
+      }
+      return out;
+    };
 
     const lines = replaced.split('\n');
     let html = '', inUl = false, inOl = false, para = [];
     const flushPara = () => {
       if (!para.length) return;
-      html += '<p>' + formatInline(para.join('<br>')) + '</p>';
+      html += '<p>' + para.map(formatWithBlocks).join('<br>') + '</p>';
       para = [];
     };
     const closeLists = () => {
@@ -124,11 +154,16 @@
     };
 
     for (const rawLine of lines) {
-      const cb = rawLine.match(/^\x00CODEBLOCK(\d+)\x00$/);
-      if (cb) {
-        flushPara(); closeLists();
-        html += blocks[+cb[1]];
-        continue;
+      if (blocks.length && rawLine.startsWith(marker) && rawLine.endsWith('\x00')) {
+        const inner = rawLine.slice(marker.length, -1);
+        if (/^\d+$/.test(inner)) {
+          const idx = Number(inner);
+          if (idx >= 0 && idx < blocks.length) {
+            flushPara(); closeLists();
+            html += blocks[idx];
+            continue;
+          }
+        }
       }
       if (!rawLine.trim()) {
         flushPara(); closeLists();
@@ -138,13 +173,13 @@
       if (hmMatch) {
         flushPara(); closeLists();
         const lvl = hmMatch[1].length;
-        html += '<h' + lvl + '>' + formatInline(hmMatch[2]) + '</h' + lvl + '>';
+        html += '<h' + lvl + '>' + formatWithBlocks(hmMatch[2]) + '</h' + lvl + '>';
         continue;
       }
       const bq = rawLine.match(/^>\s?(.*)$/);
       if (bq) {
         flushPara(); closeLists();
-        html += '<blockquote>' + formatInline(bq[1]) + '</blockquote>';
+        html += '<blockquote>' + formatWithBlocks(bq[1]) + '</blockquote>';
         continue;
       }
       const ul = rawLine.match(/^\s*[-*]\s+(.+)$/);
@@ -152,7 +187,7 @@
         flushPara();
         if (inOl) { html += '</ol>'; inOl = false; }
         if (!inUl) { html += '<ul>'; inUl = true; }
-        html += '<li>' + formatInline(ul[1]) + '</li>';
+        html += '<li>' + formatWithBlocks(ul[1]) + '</li>';
         continue;
       }
       const ol = rawLine.match(/^\s*\d+\.\s+(.+)$/);
@@ -160,7 +195,7 @@
         flushPara();
         if (inUl) { html += '</ul>'; inUl = false; }
         if (!inOl) { html += '<ol>'; inOl = true; }
-        html += '<li>' + formatInline(ol[1]) + '</li>';
+        html += '<li>' + formatWithBlocks(ol[1]) + '</li>';
         continue;
       }
       closeLists();
@@ -168,8 +203,6 @@
     }
     flushPara();
     closeLists();
-    // Replace any inline codeblock markers that appeared mid-paragraph
-    html = html.replace(/\x00CODEBLOCK(\d+)\x00/g, (_, i) => blocks[+i]);
     return html || '<p></p>';
   }
 
@@ -178,7 +211,7 @@
     s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\x00]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     return s;
   }
 

@@ -98,11 +98,53 @@ static std::wstring quote_win_arg(const std::wstring & s) {
     return out;
 }
 
+static bool escape_ps_single_quoted_w(const std::wstring & in, std::wstring & out) {
+    out.clear();
+    out.reserve(in.size() + 8);
+    for (wchar_t c : in) {
+        if (c == L'\0' || c == L'\r' || c == L'\n') {
+            out.clear();
+            return false;
+        }
+        if (c == L'\'') {
+            out += L"''";
+        } else {
+            out.push_back(c);
+        }
+    }
+    return true;
+}
+
+static std::wstring encode_ps_utf16le_base64(const std::wstring & script) {
+    static constexpr wchar_t kB64[] =
+        L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::vector<unsigned char> bytes;
+    bytes.reserve(script.size() * 2);
+    for (wchar_t wc : script) {
+        const unsigned short u = static_cast<unsigned short>(wc);
+        bytes.push_back(static_cast<unsigned char>(u & 0xFFu));
+        bytes.push_back(static_cast<unsigned char>((u >> 8) & 0xFFu));
+    }
+    std::wstring out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const unsigned int b0 = bytes[i];
+        const unsigned int b1 = (i + 1 < bytes.size()) ? bytes[i + 1] : 0u;
+        const unsigned int b2 = (i + 2 < bytes.size()) ? bytes[i + 2] : 0u;
+        const unsigned int n  = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kB64[(n >> 18) & 0x3Fu]);
+        out.push_back(kB64[(n >> 12) & 0x3Fu]);
+        out.push_back((i + 1 < bytes.size()) ? kB64[(n >> 6) & 0x3Fu] : L'=');
+        out.push_back((i + 2 < bytes.size()) ? kB64[n & 0x3Fu] : L'=');
+    }
+    return out;
+}
+
 static void launch_detached(const fs::path & exe_path, const std::vector<std::wstring> & relaunch_args) {
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
-    std::wstring cmd = L"\"" + exe_path.wstring() + L"\"";
+    std::wstring cmd = quote_win_arg(exe_path.wstring());
     for (const auto & ra : relaunch_args) {
         cmd += L" " + quote_win_arg(ra);
     }
@@ -201,13 +243,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         fs::create_directories(new_dir, ec);
 
         // Windows 10/11 built-in tar.exe extracts both .zip and .tar.gz natively
-        std::wstring cmd = L"tar.exe -xf \"" + archive_path.wstring() + L"\" -C \"" + new_dir.wstring() + L"\"";
+        std::wstring cmd = L"tar.exe -xf " + quote_win_arg(archive_path.wstring()) + L" -C " + quote_win_arg(new_dir.wstring());
         int rc = run_hidden(cmd);
         if (rc != 0) {
-            // Fallback to PowerShell Expand-Archive
-            std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -Force -Path '"
-                + archive_path.wstring() + L"' -DestinationPath '" + new_dir.wstring() + L"'\"";
-            rc = run_hidden(ps);
+            // Fallback to PowerShell Expand-Archive with strict single-quote escaping + UTF-16LE -EncodedCommand
+            std::wstring esc_arch, esc_dest;
+            if (escape_ps_single_quoted_w(archive_path.wstring(), esc_arch) &&
+                escape_ps_single_quoted_w(new_dir.wstring(), esc_dest)) {
+                const std::wstring ps_script =
+                    L"Expand-Archive -Force -LiteralPath '" + esc_arch + L"' -DestinationPath '" + esc_dest + L"'";
+                const std::wstring ps =
+                    L"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encode_ps_utf16le_base64(ps_script);
+                rc = run_hidden(ps);
+            } else {
+                log_line(log_file, "ERROR: archive or staging path contains invalid control characters");
+                rc = -1;
+            }
         }
         if (rc != 0) {
             log_line(log_file, "ERROR: archive extraction failed");

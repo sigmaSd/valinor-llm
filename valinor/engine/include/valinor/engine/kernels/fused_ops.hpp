@@ -270,6 +270,14 @@ struct LoopIterConditionParams {
     const runtime::HipStream& stream,
     const LoopIterConditionParams& params);
 
+// Elementwise in-place SwiGLU activation on FP16 buffers:
+//   gate_inout_f16[i] = fp16(silu(fp32(gate_inout_f16[i])) * fp32(up_f16[i]))
+[[nodiscard]] core::Status launch_swiglu_mul_f16(
+    const runtime::HipStream& stream,
+    void* gate_inout_f16,
+    const void* up_f16,
+    uint64_t count);
+
 // Pre-loads the fused_ops HIP code object onto stream.device_id() during model load.
 [[nodiscard]] core::Status preload_fused_ops_module(const runtime::HipStream& stream);
 

@@ -193,7 +193,7 @@ TEST_CASE("WP1B.3 Zone 1: SystemHealthGuard thermal & VRAM hysteresis, caching, 
     auto d_warm = guard.evaluate(8u, 15u);
     CHECK(d_warm.level == ThrottleLevel::Warm);
     CHECK(d_warm.max_active_slots == 4u);
-    CHECK(d_warm.draft_n_max_cap == 7u);
+    CHECK(d_warm.draft_n_max_cap == 15u); // Thermal-only Warm preserves draft_n_max_cap
     CHECK(d_warm.cooldown_ms == 0u);
 
     // Warm with base_draft_n_max == 0 stays 0
@@ -213,19 +213,28 @@ TEST_CASE("WP1B.3 Zone 1: SystemHealthGuard thermal & VRAM hysteresis, caching, 
     (void)guard.apply_reading(HealthReading{70.0, true, 0.40, true, 6000u, 16000u}, 8u, 15u);
     CHECK(guard.level() == ThrottleLevel::Normal);
 
-    // 4. VRAM pressure hysteresis (temp unavailable)
+    // 4. VRAM pressure hysteresis (temp unavailable) — VRAM Warm STILL halves draft_n_max_cap!
     auto dv_warm = guard.apply_reading(HealthReading{0.0, false, 0.93, true, 15000u, 16000u}, 8u, 15u);
     CHECK(dv_warm.level == ThrottleLevel::Warm);
+    CHECK(dv_warm.max_active_slots == 4u);
+    CHECK(dv_warm.draft_n_max_cap == 7u);
+    CHECK(guard.apply_reading(HealthReading{0.0, false, 0.93, true, 15000u, 16000u}, 8u, 0u).draft_n_max_cap == 0u);
     auto dv_crit = guard.apply_reading(HealthReading{0.0, false, 0.98, true, 15800u, 16000u}, 8u, 15u);
     CHECK(dv_crit.level == ThrottleLevel::Critical);
     // VRAM 0.94 still >= vram_soft (0.92) -> remains Critical
     CHECK(guard.apply_reading(HealthReading{0.0, false, 0.94, true, 15040u, 16000u}, 8u, 15u).level == ThrottleLevel::Critical);
-    // VRAM 0.90 < vram_soft (0.92) -> steps down to Warm
-    CHECK(guard.apply_reading(HealthReading{0.0, false, 0.90, true, 14400u, 16000u}, 8u, 15u).level == ThrottleLevel::Warm);
-    // VRAM 0.87 >= vram_recover (0.85) -> remains Warm
-    CHECK(guard.apply_reading(HealthReading{0.0, false, 0.87, true, 13920u, 16000u}, 8u, 15u).level == ThrottleLevel::Warm);
-    // VRAM 0.80 < vram_recover (0.85) -> recovers to Normal
-    CHECK(guard.apply_reading(HealthReading{0.0, false, 0.80, true, 12800u, 16000u}, 8u, 15u).level == ThrottleLevel::Normal);
+    // VRAM 0.90 < vram_soft (0.92) -> steps down to Warm (VRAM Warm still halves draft_n_max_cap!)
+    auto dv_step = guard.apply_reading(HealthReading{0.0, false, 0.90, true, 14400u, 16000u}, 8u, 15u);
+    CHECK(dv_step.level == ThrottleLevel::Warm);
+    CHECK(dv_step.draft_n_max_cap == 7u);
+    // VRAM 0.87 >= vram_recover (0.85) -> remains Warm (still halved)
+    auto dv_hyst = guard.apply_reading(HealthReading{0.0, false, 0.87, true, 13920u, 16000u}, 8u, 15u);
+    CHECK(dv_hyst.level == ThrottleLevel::Warm);
+    CHECK(dv_hyst.draft_n_max_cap == 7u);
+    // VRAM 0.80 < vram_recover (0.85) -> recovers to Normal (restores full draft_n_max_cap)
+    auto dv_norm = guard.apply_reading(HealthReading{0.0, false, 0.80, true, 12800u, 16000u}, 8u, 15u);
+    CHECK(dv_norm.level == ThrottleLevel::Normal);
+    CHECK(dv_norm.draft_n_max_cap == 15u);
 
     // 5. NaN / Inf / out-of-range sanitization
     const double qnan = std::numeric_limits<double>::quiet_NaN();
@@ -269,16 +278,17 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
     // -----------------------------------------------------------------------
-    // 1. BUG-1B: AMD RDNA3/4 hwmon sensor offset calibration (edge=0, junction/hotspot=-20, mem=-20)
+    // 1. BUG-1B / M2 E4: AMD RDNA3/4 hwmon sensor offset calibration (edge=0, junction/hotspot=-24, mem=-20)
     //    Default thresholds: thermal_soft_c=92 C, thermal_hard_c=98 C (hysteresis=5 C)
-    //    -> edge: soft 92 C / hard 98 C; junction/hotspot/mem: soft 112 C / hard 118 C.
+    //    -> edge: soft 92 C / hard 98 C; junction/hotspot: soft 116 C / hard 122 C; mem: soft 112 C / hard 118 C.
     // -----------------------------------------------------------------------
     CHECK(normalize_amd_hwmon_temp_c(91.0, "edge") == doctest::Approx(91.0));
     CHECK(normalize_amd_hwmon_temp_c(92.0, "edge") == doctest::Approx(92.0));
     CHECK(normalize_amd_hwmon_temp_c(98.0, "edge") == doctest::Approx(98.0));
-    CHECK(normalize_amd_hwmon_temp_c(109.0, "junction") == doctest::Approx(89.0));
-    CHECK(normalize_amd_hwmon_temp_c(112.0, "junction") == doctest::Approx(92.0));
-    CHECK(normalize_amd_hwmon_temp_c(118.0, "hotspot") == doctest::Approx(98.0));
+    CHECK(normalize_amd_hwmon_temp_c(109.0, "junction") == doctest::Approx(85.0));
+    CHECK(normalize_amd_hwmon_temp_c(112.0, "junction") == doctest::Approx(88.0));
+    CHECK(normalize_amd_hwmon_temp_c(116.0, "junction") == doctest::Approx(92.0));
+    CHECK(normalize_amd_hwmon_temp_c(122.0, "hotspot") == doctest::Approx(98.0));
     CHECK(normalize_amd_hwmon_temp_c(108.0, "mem") == doctest::Approx(88.0));
     CHECK(normalize_amd_hwmon_temp_c(112.0, "mem") == doctest::Approx(92.0));
     CHECK(normalize_amd_hwmon_temp_c(118.0, "mem") == doctest::Approx(98.0));
@@ -295,10 +305,10 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         cfg.poll_interval_ms = 0u;
         SystemHealthGuard guard(cfg, sensor, clock);
 
-        // Healthy sustained RDNA3/4 boost: 109 C junction (89 C norm) & 108 C mem (88 C norm) stay Normal, full n_max=15!
+        // Healthy sustained RDNA3/4 boost: 113 C junction (89 C norm) & 108 C mem (88 C norm) stay Normal, full n_max=15!
         HealthReading r_ok{};
         r_ok.temp_available = true;
-        r_ok.max_temp_c     = normalize_amd_hwmon_temp_c(109.0, "junction");
+        r_ok.max_temp_c     = normalize_amd_hwmon_temp_c(113.0, "junction");
         auto d_junc_ok = guard.apply_reading(r_ok, 4u, 15u);
         CHECK(d_junc_ok.level == ThrottleLevel::Normal);
         CHECK(d_junc_ok.draft_n_max_cap == 15u);
@@ -311,13 +321,14 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         r_ok.max_temp_c = normalize_amd_hwmon_temp_c(91.0, "edge");
         CHECK(guard.apply_reading(r_ok, 4u, 15u).level == ThrottleLevel::Normal);
 
-        // Genuine >= 112 C GDDR6 mem -> 92 C norm -> Warm, halved draft_n_max=7!
+        // Genuine >= 112 C GDDR6 mem -> 92 C norm -> thermal-only Warm (halves slots, preserves draft_n_max=15!)
         HealthReading r_mem_warm{};
         r_mem_warm.temp_available = true;
         r_mem_warm.max_temp_c     = normalize_amd_hwmon_temp_c(112.0, "mem");
         auto d2 = guard.apply_reading(r_mem_warm, 4u, 15u);
         CHECK(d2.level == ThrottleLevel::Warm);
-        CHECK(d2.draft_n_max_cap == 7u);
+        CHECK(d2.max_active_slots == 2u);
+        CHECK(d2.draft_n_max_cap == 15u);
 
         // Genuine >= 118 C GDDR6 mem -> 98 C norm -> Critical, draft_n_max=0!
         HealthReading r_mem_crit{};
@@ -338,16 +349,21 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         r_mem_crit.max_temp_c = normalize_amd_hwmon_temp_c(106.0, "mem");
         CHECK(guard.apply_reading(r_mem_crit, 4u, 15u).level == ThrottleLevel::Normal);
 
-        // Junction/hotspot & edge thresholds with hysteresis
+        // Junction/hotspot (-24 C offset) & edge thresholds with hysteresis
         HealthReading r_junc{};
         r_junc.temp_available = true;
-        r_junc.max_temp_c     = normalize_amd_hwmon_temp_c(111.0, "junction");
+        r_junc.max_temp_c     = normalize_amd_hwmon_temp_c(115.0, "junction");
         CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
-        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(112.0, "junction");
-        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Warm);
-        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(118.0, "hotspot");
-        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Critical);
-        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(106.0, "junction");
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(116.0, "junction");
+        auto dj_warm = guard.apply_reading(r_junc, 4u, 15u);
+        CHECK(dj_warm.level == ThrottleLevel::Warm);
+        CHECK(dj_warm.max_active_slots == 2u);
+        CHECK(dj_warm.draft_n_max_cap == 15u);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(122.0, "hotspot");
+        auto dj_crit = guard.apply_reading(r_junc, 4u, 15u);
+        CHECK(dj_crit.level == ThrottleLevel::Critical);
+        CHECK(dj_crit.draft_n_max_cap == 0u);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(110.0, "junction");
         CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
 
         // Edge >= 92 C -> Warm, >= 98 C -> Critical, < 87 C -> Normal
@@ -407,9 +423,11 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         CHECK(d1035.draft_n_max_cap == 0u);
         CHECK(d1035.cooldown_ms == 25u);
 
-        // Hysteresis: 101.5% stays Critical, 100.5% steps down to Warm, <= 100.0% recovers to Normal!
+        // Hysteresis: 101.5% stays Critical, 100.5% steps down to Warm (still halved!), <= 100.0% recovers to Normal!
         CHECK(guard.apply_reading(make_wddm(1.015), 4u, 15u).level == ThrottleLevel::Critical);
-        CHECK(guard.apply_reading(make_wddm(1.005), 4u, 15u).level == ThrottleLevel::Warm);
+        auto d1005 = guard.apply_reading(make_wddm(1.005), 4u, 15u);
+        CHECK(d1005.level == ThrottleLevel::Warm);
+        CHECK(d1005.draft_n_max_cap == 7u);
         auto d_rec = guard.apply_reading(make_wddm(1.00), 4u, 15u);
         CHECK(d_rec.level == ThrottleLevel::Normal);
         CHECK(d_rec.draft_n_max_cap == 15u);
@@ -467,8 +485,10 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         sensor->reading.vram_used_mib   = 18800u; // ~91.8%
         sensor->reading.vram_budget_mib = 20480u;
         CHECK(guard.capture_baseline_vram_bytes(0u) == 18800ULL * kMiB);
-        sensor->reading.vram_used_mib   = 19200u; // +400 MiB > 128 MiB slack, 93.75% >= 92% -> Warm!
-        CHECK(guard.evaluate(4u, 15u, true).level == ThrottleLevel::Warm);
+        sensor->reading.vram_used_mib   = 19200u; // +400 MiB > 128 MiB slack, 93.75% >= 92% -> VRAM Warm!
+        auto d_vram_warm = guard.evaluate(4u, 15u, true);
+        CHECK(d_vram_warm.level == ThrottleLevel::Warm);
+        CHECK(d_vram_warm.draft_n_max_cap == 7u);
 
         // Sensor error during capture preserves min_baseline_bytes cleanly
         sensor->fail_next = true;
@@ -530,6 +550,90 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
         CHECK_FALSE(parse_openai_completions_request(
             {{"prompt", "hi"}, {"cache_prompt", "nope"}}, defs, "m").ok());
     }
+}
+
+TEST_CASE("M2 Audit E4: Dual-slot RX 7900 XT junction -24 C offset, thermal-only Warm preserves draft_n_max & VRAM Warm isolation") {
+    auto sensor = std::make_shared<FakeHealthSensor>();
+    auto clock  = std::make_shared<TestClock>();
+    HealthGuardConfig cfg{};
+    cfg.poll_interval_ms = 0u;
+    SystemHealthGuard guard(cfg, sensor, clock);
+
+    auto make_junc_reading = [](double raw_junc_c, double vram_ratio) {
+        HealthReading r{};
+        r.temp_available      = true;
+        r.max_temp_c          = normalize_amd_hwmon_temp_c(raw_junc_c, "junction");
+        r.vram_available      = true;
+        r.vram_pressure_ratio = vram_ratio;
+        return r;
+    };
+
+    // 1. CT 121 dual-slot RX 7900 XT sustained boost (112-113 C raw junction -> 88-89 C norm):
+    //    must stay strictly Normal with full draft_n_max_cap == 15!
+    auto d112 = guard.apply_reading(make_junc_reading(112.0, 0.50), 4u, 15u);
+    CHECK(d112.level == ThrottleLevel::Normal);
+    CHECK(d112.max_active_slots == 4u);
+    CHECK(d112.draft_n_max_cap == 15u);
+    CHECK(d112.cooldown_ms == 0u);
+
+    auto d113 = guard.apply_reading(make_junc_reading(113.0, 0.50), 4u, 15u);
+    CHECK(d113.level == ThrottleLevel::Normal);
+    CHECK(d113.max_active_slots == 4u);
+    CHECK(d113.draft_n_max_cap == 15u);
+
+    // 2. 116 C raw junction (92 C norm) -> thermal-only Warm: halves slots (4 -> 2), preserves draft_n_max_cap == 15!
+    auto d116 = guard.apply_reading(make_junc_reading(116.0, 0.50), 4u, 15u);
+    CHECK(d116.level == ThrottleLevel::Warm);
+    CHECK(d116.max_active_slots == 2u);
+    CHECK(d116.draft_n_max_cap == 15u);
+    CHECK(d116.cooldown_ms == 0u);
+
+    // Thermal-only Warm with non-cool VRAM below soft (0.87) still does NOT halve draft_n_max_cap!
+    auto d116_mid_vram = guard.apply_reading(make_junc_reading(116.0, 0.87), 4u, 15u);
+    CHECK(d116_mid_vram.level == ThrottleLevel::Warm);
+    CHECK(d116_mid_vram.max_active_slots == 2u);
+    CHECK(d116_mid_vram.draft_n_max_cap == 15u);
+
+    // 3. 122 C raw junction (98 C norm) -> Critical: 1 slot, draft_n_max_cap == 0, cooldown_ms == 25!
+    auto d122 = guard.apply_reading(make_junc_reading(122.0, 0.50), 4u, 15u);
+    CHECK(d122.level == ThrottleLevel::Critical);
+    CHECK(d122.max_active_slots == 1u);
+    CHECK(d122.draft_n_max_cap == 0u);
+    CHECK(d122.cooldown_ms == 25u);
+
+    // 4. Step down from Critical to 116 C (92 C < 93 C) -> thermal-only Warm restores draft_n_max_cap == 15!
+    auto d_step = guard.apply_reading(make_junc_reading(116.0, 0.50), 4u, 15u);
+    CHECK(d_step.level == ThrottleLevel::Warm);
+    CHECK(d_step.max_active_slots == 2u);
+    CHECK(d_step.draft_n_max_cap == 15u);
+
+    // 5. Cool below 111 C (110 C -> 86 C < 87 C) -> recovers to Normal!
+    auto d110 = guard.apply_reading(make_junc_reading(110.0, 0.50), 4u, 15u);
+    CHECK(d110.level == ThrottleLevel::Normal);
+    CHECK(d110.max_active_slots == 4u);
+    CHECK(d110.draft_n_max_cap == 15u);
+
+    // 6. Combined VRAM + thermal Warm -> halves draft_n_max_cap to 7;
+    //    when VRAM cools (< 0.85) while still thermal Warm (116 C), draft_n_max_cap restores to 15!
+    auto d_both = guard.apply_reading(make_junc_reading(116.0, 0.93), 4u, 15u);
+    CHECK(d_both.level == ThrottleLevel::Warm);
+    CHECK(d_both.max_active_slots == 2u);
+    CHECK(d_both.draft_n_max_cap == 7u);
+
+    auto d_vram_cooled = guard.apply_reading(make_junc_reading(116.0, 0.80), 4u, 15u);
+    CHECK(d_vram_cooled.level == ThrottleLevel::Warm);
+    CHECK(d_vram_cooled.max_active_slots == 2u);
+    CHECK(d_vram_cooled.draft_n_max_cap == 15u);
+
+    // 7. Disabling guard while vram_warm_active_ is true clears it cleanly so subsequent thermal-only Warm keeps 15
+    (void)guard.apply_reading(make_junc_reading(116.0, 0.93), 4u, 15u);
+    HealthGuardConfig dis = cfg;
+    dis.enabled = false;
+    guard.update_config(dis);
+    guard.update_config(cfg);
+    auto d_after_reenable = guard.apply_reading(make_junc_reading(116.0, 0.87), 4u, 15u);
+    CHECK(d_after_reenable.level == ThrottleLevel::Warm);
+    CHECK(d_after_reenable.draft_n_max_cap == 15u);
 }
 
 // ===========================================================================

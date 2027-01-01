@@ -186,7 +186,7 @@ struct GgufFile {
     uint64_t                                          file_size    = 0;
     int64_t                                           mtime_ns     = 0;
     uint64_t                                          data_offset  = 0;
-    uint64_t                                          header_hash  = 0;
+    uint64_t                                          header_hash  = 0; // FNV-1a over header, tensor table, file_size & sampled weight bytes
     std::unordered_map<std::string, GgufValue>        kv;
     std::vector<GgufTensorInfo>                       tensors;
     std::unordered_map<std::string, size_t>           tensor_index;
@@ -251,6 +251,20 @@ struct GgufModelSummary {
     uint32_t expert_count        = 0;
     uint32_t expert_used_count   = 0;
 
+    // Hybrid / MoE / Recurrent (Mamba-2 / SSM) metadata
+    uint32_t n_attn_layers                    = 0;
+    uint32_t n_moe_layers                     = 0;
+    uint32_t n_mamba_layers                   = 0;
+    uint32_t expert_feed_forward_length       = 0;
+    uint32_t expert_shared_feed_forward_length = 0;
+    bool     expert_weights_norm              = false;
+    double   expert_weights_scale             = 1.0;
+    uint32_t ssm_conv_kernel                  = 0;
+    uint32_t ssm_state_size                   = 0;
+    uint32_t ssm_group_count                  = 0;
+    uint32_t ssm_inner_size                   = 0;
+    uint32_t ssm_time_step_rank               = 0;
+
     // Attention / RoPE / Softcap metadata
     uint32_t sliding_window         = 0;
     double   rope_freq_base         = 0.0;
@@ -295,7 +309,7 @@ struct GgufModelSummary {
 
     uint64_t primary_file_size  = 0;
     int64_t  primary_mtime_ns   = 0;
-    uint64_t header_hash        = 0;
+    uint64_t header_hash        = 0; // Combined content-sensitive hash across all shard header_hash values
 
     [[nodiscard]] bool is_moe() const noexcept { return expert_count > 0 || moe_expert_bytes > 0; }
     [[nodiscard]] bool has_dropped_legacy_quants() const noexcept { return !dropped_legacy_quants.empty(); }

@@ -17,6 +17,22 @@ namespace valinor::engine::kv {
 
 inline constexpr std::string_view kFaultKvBlockOom = "kv_block_oom";
 
+// Bit-30 tag used in block tables to distinguish compact far-tier Elastic KV physical blocks
+// from standard near-tier blocks while keeping all valid entries non-negative (never -1).
+inline constexpr int32_t kElasticFarBlockBit = 0x40000000;
+
+[[nodiscard]] constexpr int32_t encode_far_block_id(int32_t far_block_id) noexcept {
+    return (far_block_id >= 0) ? (far_block_id | kElasticFarBlockBit) : -1;
+}
+
+[[nodiscard]] constexpr bool is_encoded_far_block(int32_t block_entry) noexcept {
+    return (block_entry >= 0) && ((block_entry & kElasticFarBlockBit) != 0);
+}
+
+[[nodiscard]] constexpr int32_t decode_physical_block_id(int32_t block_entry) noexcept {
+    return (block_entry >= 0) ? (block_entry & ~kElasticFarBlockBit) : -1;
+}
+
 // ---------------------------------------------------------------------------
 // Configuration & Pure Geometry Helpers (Zone 1)
 // ---------------------------------------------------------------------------
@@ -28,6 +44,9 @@ struct PagedKvConfig {
     kernels::KvDtype                 v_dtype           = kernels::KvDtype::F16;
     uint32_t                         block_size        = kernels::kKvBlockSize; // 16
     uint32_t                         total_full_blocks = 0;
+    uint32_t                         total_far_full_blocks = 0; // Optional compact far-tier pool for Elastic KV (0 => disabled)
+    kernels::KvDtype                 far_k_dtype           = kernels::KvDtype::Q6;
+    kernels::KvDtype                 far_v_dtype           = kernels::KvDtype::Q4;
     uint32_t                         total_swa_blocks      = 0;
     uint32_t                         swa_window            = 0;
     uint32_t                         swa_extra_ring_blocks = 0; // Extra ring headroom for large prefill chunks past swa_window
@@ -37,6 +56,7 @@ struct PagedKvConfig {
 
     [[nodiscard]] core::Status validate() const;
     [[nodiscard]] bool has_full_layers() const noexcept;
+    [[nodiscard]] bool has_far_full_pool() const noexcept;
     [[nodiscard]] bool has_swa_layers() const noexcept;
     [[nodiscard]] bool is_layer_swa(uint32_t layer_idx) const noexcept;
     [[nodiscard]] KvBackingMode backing_for_layer(uint32_t layer_idx) const noexcept;
@@ -52,6 +72,8 @@ struct PagedKvConfig {
 
     [[nodiscard]] uint64_t layer_k_pool_bytes(uint32_t layer_idx) const noexcept;
     [[nodiscard]] uint64_t layer_v_pool_bytes(uint32_t layer_idx) const noexcept;
+    [[nodiscard]] uint64_t layer_far_k_pool_bytes(uint32_t layer_idx) const noexcept;
+    [[nodiscard]] uint64_t layer_far_v_pool_bytes(uint32_t layer_idx) const noexcept;
     [[nodiscard]] uint64_t total_vram_pool_bytes(uint64_t align = runtime::kDefaultVramAlignment) const noexcept;
     [[nodiscard]] uint64_t total_host_mapped_pool_bytes(uint64_t align = runtime::kDefaultVramAlignment) const noexcept;
 };
@@ -89,6 +111,9 @@ struct PagedKvStats {
     uint32_t free_full_blocks       = 0;
     uint32_t active_full_blocks     = 0;
     uint32_t cached_full_blocks     = 0;
+    uint32_t total_far_full_blocks  = 0;
+    uint32_t free_far_full_blocks   = 0;
+    uint32_t active_far_full_blocks = 0;
     uint32_t total_swa_blocks       = 0;
     uint32_t free_swa_blocks        = 0;
     uint32_t active_swa_blocks      = 0;
@@ -125,6 +150,26 @@ public:
     [[nodiscard]] bool                  is_block_cached(int32_t block_id) const noexcept;
     [[nodiscard]] bool                  is_block_pinned(int32_t block_id) const noexcept;
     [[nodiscard]] uint64_t              full_block_generation(int32_t block_id) const noexcept;
+
+    // --- Low-level Far-tier Elastic KV ref-counted block primitives ---
+    [[nodiscard]] core::Result<int32_t> acquire_far_block();
+    [[nodiscard]] core::Status          retain_far_block(int32_t far_block_id);
+    [[nodiscard]] core::Status          release_far_block(int32_t far_block_id);
+    [[nodiscard]] uint32_t              far_block_ref_count(int32_t far_block_id) const noexcept;
+    [[nodiscard]] bool                  is_far_block_free(int32_t far_block_id) const noexcept;
+    [[nodiscard]] uint32_t              total_far_full_blocks() const noexcept {
+        return static_cast<uint32_t>(far_full_pool_.size());
+    }
+    [[nodiscard]] uint32_t              free_far_full_blocks() const noexcept {
+        return static_cast<uint32_t>(far_full_free_.size());
+    }
+    [[nodiscard]] float                 near_full_utilization() const noexcept;
+    [[nodiscard]] std::vector<uint32_t> active_seq_ids() const;
+
+    // Atomically replaces all sequence references to `near_block_id` with `encode_far_block_id(far_block_id)`,
+    // transferring refcounts cleanly and returning `near_block_id` to the near free list if unreferenced.
+    // Expects `far_block_id` to be freshly acquired (active_refs == 1) by the caller.
+    [[nodiscard]] core::Status          migrate_full_block_to_far(int32_t near_block_id, int32_t far_block_id);
 
     // --- Low-level SWA-pool ref-counted block primitives ---
     [[nodiscard]] core::Result<int32_t> acquire_swa_block();
@@ -216,6 +261,8 @@ private:
     PagedKvConfig                         config_{};
     std::vector<BlockMeta>                full_pool_;
     std::vector<int32_t>                  full_free_;
+    std::vector<BlockMeta>                far_full_pool_;
+    std::vector<int32_t>                  far_full_free_;
     std::vector<BlockMeta>                swa_pool_;
     std::vector<int32_t>                  swa_free_;
     std::unordered_map<uint32_t, SeqState> seqs_;
@@ -231,12 +278,16 @@ private:
 //   Zero mid-run hipMalloc / hipFree (ADR-0005).
 // ---------------------------------------------------------------------------
 struct KvLayerPoolPtrs {
-    void*         k_pool_dev = nullptr;
-    void*         v_pool_dev = nullptr;
-    uint64_t      k_bytes    = 0;
-    uint64_t      v_bytes    = 0;
-    bool          is_swa     = false;
-    KvBackingMode backing    = KvBackingMode::Vram;
+    void*         k_pool_dev     = nullptr;
+    void*         v_pool_dev     = nullptr;
+    uint64_t      k_bytes        = 0;
+    uint64_t      v_bytes        = 0;
+    void*         far_k_pool_dev = nullptr;
+    void*         far_v_pool_dev = nullptr;
+    uint64_t      far_k_bytes    = 0;
+    uint64_t      far_v_bytes    = 0;
+    bool          is_swa         = false;
+    KvBackingMode backing        = KvBackingMode::Vram;
 };
 
 class KvPoolBuffers {

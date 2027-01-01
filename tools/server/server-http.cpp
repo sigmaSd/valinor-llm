@@ -17,8 +17,10 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -42,7 +44,28 @@ public:
     std::vector<std::thread> threads; // one thread per listener
     std::unique_ptr<httplib::ThreadPool> pool; // single pool shared among all listeners
     int n_threads_http = 0;
+    std::function<std::string(const httplib::Request &)> api_key_name; // set by init_listener()
+
+    std::string get_api_key_name(const httplib::Request & req) const {
+        return api_key_name ? api_key_name(req) : std::string();
+    }
 };
+
+static std::string get_request_api_key(const httplib::Request & req) {
+    // Check for API key in the Authorization header
+    std::string req_api_key = req.get_header_value("Authorization");
+    if (req_api_key.empty()) {
+        // retry with anthropic header
+        req_api_key = req.get_header_value("X-Api-Key");
+    }
+
+    // remove the "Bearer " prefix if needed
+    static const std::string prefix = "Bearer ";
+    if (req_api_key.size() >= prefix.size() && req_api_key.compare(0, prefix.size(), prefix) == 0) {
+        req_api_key = req_api_key.substr(prefix.size());
+    }
+    return req_api_key;
+}
 
 class server_http_task_queue : public httplib::TaskQueue {
     httplib::ThreadPool & pool;
@@ -382,7 +405,44 @@ bool server_http_context::init_listener(const common_params & params) {
         std::vector<std::string> key_files;
         std::vector<file_stamp>  stamps;
         std::vector<std::string> active_keys;
+        std::unordered_map<std::string, std::string> key_names; // key -> name, for the request log only
         std::mutex               mtx;
+
+        // The comment line directly above a key names it, as written by valinor-launcher and read by the Native server.
+        // Quota settings meant for Native ("priority=high", "rpm=60", ...) are not part of the name.
+        static std::string name_from_comment(const std::string & line) {
+            std::istringstream words(line.substr(1));
+            std::string word, name;
+            while (words >> word) {
+                if (word.rfind("priority=", 0) == 0 || word.rfind("max_concurrent=", 0) == 0 || word.rfind("rpm=", 0) == 0 || word.rfind("tpm=", 0) == 0) {
+                    continue;
+                }
+                name += (name.empty() ? "" : " ") + word;
+            }
+            const bool is_banner = name.rfind("Valinor Managed API Keys", 0) == 0;
+            return is_banner || name.size() > 200 || !is_valid_utf8(name) ? std::string() : name;
+        }
+
+        static void read_key_file(std::istream & in, std::vector<std::string> & keys, std::unordered_map<std::string, std::string> & names) {
+            std::string line;
+            std::string name;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (!line.empty() && line[0] == '#') {
+                    name = name_from_comment(line);
+                    continue;
+                }
+                if (!line.empty()) {
+                    keys.push_back(line);
+                    if (!name.empty()) {
+                        names.emplace(line, name);
+                    }
+                }
+                name.clear();
+            }
+        }
 
         static file_stamp probe_stamp(const std::string & path) {
             file_stamp st;
@@ -426,6 +486,10 @@ bool server_http_context::init_listener(const common_params & params) {
             stamps.resize(key_files.size());
             for (size_t i = 0; i < key_files.size(); ++i) {
                 stamps[i] = probe_stamp(key_files[i]);
+                // the keys themselves were already loaded with the arguments
+                std::ifstream kf(std::filesystem::u8path(key_files[i]));
+                std::vector<std::string> ignored;
+                read_key_file(kf, ignored, key_names);
             }
         }
 
@@ -446,6 +510,7 @@ bool server_http_context::init_listener(const common_params & params) {
             }
 
             std::vector<std::string> next_keys = static_keys;
+            std::unordered_map<std::string, std::string> next_names;
             for (size_t i = 0; i < key_files.size(); ++i) {
                 if (!cur_stamps[i].exists) {
                     continue;
@@ -460,18 +525,11 @@ bool server_http_context::init_listener(const common_params & params) {
                     // Transient sharing error during atomic replace: keep previous key set and retry next request
                     return;
                 }
-                std::string line;
-                while (std::getline(kf, line)) {
-                    if (!line.empty() && line.back() == '\r') {
-                        line.pop_back();
-                    }
-                    if (!line.empty() && line[0] != '#') {
-                        next_keys.push_back(line);
-                    }
-                }
+                read_key_file(kf, next_keys, next_names);
             }
 
-            stamps = std::move(cur_stamps);
+            stamps    = std::move(cur_stamps);
+            key_names = std::move(next_names); // a rename changes the file but not the keys
             if (next_keys != active_keys) {
                 active_keys = std::move(next_keys);
                 SRV_INF("api_keys: live-reloaded %zu active key(s) from --api-key-file\n", active_keys.size());
@@ -490,10 +548,21 @@ bool server_http_context::init_listener(const common_params & params) {
             if (!auth_required) return true;
             return std::find(active_keys.begin(), active_keys.end(), req_api_key) != active_keys.end();
         }
+
+        // Only for requests that already passed is_authorized(). Empty when the key has no name or no key is required.
+        std::string get_name(const std::string & req_api_key) {
+            if (key_files.empty() || req_api_key.empty()) {
+                return std::string();
+            }
+            std::lock_guard<std::mutex> lk(mtx);
+            const auto it = key_names.find(req_api_key);
+            return it != key_names.end() ? it->second : std::string();
+        }
     };
 
     auto api_key_store = std::make_shared<live_api_key_store>();
     api_key_store->init(params);
+    pimpl->api_key_name = [api_key_store](const httplib::Request & req) { return api_key_store->get_name(get_request_api_key(req)); };
 
     auto middleware_validate_api_key = [api_key_store](const httplib::Request & req, httplib::Response & res) {
         // If path is public or a UI asset, skip validation
@@ -501,18 +570,7 @@ bool server_http_context::init_listener(const common_params & params) {
             return true;
         }
 
-        // Check for API key in the Authorization header
-        std::string req_api_key = req.get_header_value("Authorization");
-        if (req_api_key.empty()) {
-            // retry with anthropic header
-            req_api_key = req.get_header_value("X-Api-Key");
-        }
-
-        // remove the "Bearer " prefix if needed
-        static const std::string prefix = "Bearer ";
-        if (req_api_key.size() >= prefix.size() && req_api_key.compare(0, prefix.size(), prefix) == 0) {
-            req_api_key = req_api_key.substr(prefix.size());
-        }
+        const std::string req_api_key = get_request_api_key(req);
 
         // validate the API key (reloads --api-key-file live if changed on disk)
         bool auth_required = false;
@@ -977,7 +1035,8 @@ void server_http_context::get(const std::string & path, const server_http_contex
             req.body,
             {},
             req.is_connection_closed,
-            req.remote_addr
+            req.remote_addr,
+            {}
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -990,7 +1049,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
 
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
-    auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
+    auto callback = [handler, impl = pimpl.get()](const httplib::Request & req, httplib::Response & res) {
         std::string body = req.body;
         std::map<std::string, uploaded_file> files;
 
@@ -1029,7 +1088,8 @@ void server_http_context::post(const std::string & path, const server_http_conte
             body,
             std::move(files),
             req.is_connection_closed,
-            req.remote_addr
+            req.remote_addr,
+            impl->get_api_key_name(req)
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -1051,7 +1111,8 @@ void server_http_context::del(const std::string & path, const server_http_contex
             req.body,
             {},
             req.is_connection_closed,
-            req.remote_addr
+            req.remote_addr,
+            {}
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -1212,6 +1273,7 @@ void server_http_context::register_gcp_compat() const {
                         {},
                         req.should_stop,
                         req.remote_addr,
+                        req.api_key_name,
                     };
 
                     server_http_res_ptr internal_res = handlers.at(dispatch_path)(internal_req);

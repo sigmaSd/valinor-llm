@@ -475,4 +475,30 @@ core::Result<std::vector<double>> parse_double_csv(std::string_view csv) {
     return out;
 }
 
+core::Result<std::vector<std::filesystem::path>> parse_path_csv(std::string_view csv) {
+    if (csv.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "empty path list");
+    }
+    std::vector<std::filesystem::path> out;
+    size_t pos = 0;
+    for (;;) {
+        size_t comma = csv.find(',', pos);
+        if (comma == std::string_view::npos) {
+            comma = csv.size();
+        }
+        std::string item(csv.substr(pos, comma - pos));
+        const size_t s = item.find_first_not_of(" \t\r\n");
+        const size_t e = item.find_last_not_of(" \t\r\n");
+        if (s == std::string::npos) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "empty path element in CSV");
+        }
+        out.emplace_back(item.substr(s, e - s + 1u));
+        if (comma == csv.size()) {
+            break;
+        }
+        pos = comma + 1u;
+    }
+    return out;
+}
+
 } // namespace valinor::engine

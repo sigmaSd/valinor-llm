@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor Launcher designs</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+  :root{color-scheme:light dark;--bg:light-dark(#ececec,#1b1b1c);--bar:light-dark(#fff,#262627);--ink:light-dark(#1c1c1e,#ececee);--mute:light-dark(#66666b,#9c9ca3);--line:light-dark(#d5d5d8,#3a3a3d);--on:light-dark(#1c1c1e,#ececee);--on-ink:light-dark(#fff,#1b1b1c)}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+  header{background:var(--bar);border-bottom:1px solid var(--line);padding:8px 14px;display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap}
+  nav{display:flex;gap:2px;flex-wrap:wrap}
+  button,select,.open{font:inherit;color:inherit;background:none;border:1px solid transparent;border-radius:6px;padding:5px 11px;min-height:32px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+  select{border-color:var(--line);background:var(--bar);padding-right:6px;max-width:300px}
+  button:hover,.open:hover{background:color-mix(in srgb,var(--ink) 8%,transparent)}
+  button[aria-current=true]{background:var(--on);color:var(--on-ink)}
+  :focus-visible{outline:2px solid #3b82f6;outline-offset:1px}
+  label{display:inline-flex;align-items:center;gap:7px;color:var(--mute)}
+  label select{color:var(--ink)}
+  .sp{flex:1}
+  main{flex:1;min-height:0;overflow:auto;padding:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:20px 18px}
+  .card{display:block;align-self:start;padding:0;border:0;text-align:left;min-height:0}
+  .card:hover{background:none}
+  .card:hover .shot{outline:2px solid var(--ink)}
+  .shot{display:block;position:relative;width:100%;aspect-ratio:1048/880;overflow:hidden;border-radius:8px;border:1px solid var(--line);background:var(--bar)}
+  .shot iframe{position:absolute;inset:0 auto auto 0;width:1048px;height:880px;border:0;transform-origin:0 0;pointer-events:none}
+  .cap{display:block;padding:9px 2px 0}
+  .cap b{display:block}
+  .cap span{color:var(--mute)}
+  .stage{margin:0 auto;position:relative}
+  .stage iframe{border:1px solid var(--line);border-radius:8px;background:var(--bar);transform-origin:0 0;display:block}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <nav id="tabs" aria-label="Designs"></nav>
+  <span class="sp"></span>
+  <label>State <select id="scenario"></select></label>
+  <label>Look <select id="look"><option value="">Own default</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+  <label id="size-wrap">Window <select id="size">
+    <option value="1048x880">1048 × 880 (default)</option>
+    <option value="980x640">980 × 640 (minimum)</option>
+    <option value="1440x900">1440 × 900</option>
+    <option value="1920x1080">1920 × 1080</option>
+    <option value="fill">Fill</option>
+  </select></label>
+  <a class="open" id="open" target="_blank" rel="noopener">Open in tab ↗</a>
+</header>
+<main id="main"><div class="grid" id="grid"></div><div class="stage" id="stage" hidden><iframe id="frame" title="Design"></iframe></div></main>
+<script>
+const $ = id => document.getElementById(id);
+let designs = [], cur = '';
+const host = d => location.protocol + '//' + location.hostname + ':' + d.port;
+
+function fit() {
+  document.querySelectorAll('.shot').forEach(s => { s.firstElementChild.style.transform = 'scale(' + s.clientWidth / 1048 + ')'; });
+  if ($('stage').hidden) return;
+  const m = $('main'), aw = m.clientWidth - 32, ah = m.clientHeight - 34, f = $('frame'), v = $('size').value;
+  const [w, h] = v === 'fill' ? [aw, ah] : v.split('x').map(Number), k = Math.min(1, aw / w, ah / h);
+  f.style.width = w + 'px'; f.style.height = h + 'px'; f.style.transform = 'scale(' + k + ')';
+  $('stage').style.width = w * k + 'px'; $('stage').style.height = h * k + 'px';
+}
+function show(id) {
+  cur = designs.some(d => d.id === id) ? id : '';
+  history.replaceState(null, '', cur ? '#' + cur : location.pathname);
+  document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-current', String(b.dataset.id === cur)));
+  $('grid').hidden = !!cur; $('stage').hidden = $('size-wrap').hidden = $('open').hidden = !cur;
+  document.querySelectorAll('.shot iframe').forEach(f => { const want = cur ? 'about:blank' : f.dataset.src; if (f.getAttribute('src') !== want) f.src = want; });
+  const d = designs.find(x => x.id === cur);
+  $('frame').src = d ? host(d) : 'about:blank';
+  if (d) $('open').href = host(d);
+  fit();
+}
+async function boot() {
+  const m = await (await fetch('/designs.json')).json();
+  designs = m.designs;
+  $('scenario').innerHTML = Object.entries(m.scenarios).map(([k, v]) => '<option value="' + k + '">' + v + '</option>').join('');
+  $('tabs').innerHTML = '<button data-id="">All</button>' + designs.map(d => '<button data-id="' + d.id + '">' + d.name + '</button>').join('');
+  $('grid').innerHTML = designs.map(d => '<button class="card" data-id="' + d.id + '"><span class="shot"><iframe tabindex="-1" title="' + d.name + '" data-src="' + host(d) + '"></iframe></span><span class="cap"><b>' + d.name + '</b><span>' + (d.blurb || '') + '</span></span></button>').join('');
+  try { $('scenario').value = (await (await fetch(host(designs[0]) + '/__mock/scenario')).json()).name; } catch {}
+  document.addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) show(b.dataset.id); });
+  $('scenario').onchange = e => designs.forEach(d => fetch(host(d) + '/__mock/scenario', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: e.target.value }) }).catch(() => {}));
+  $('look').onchange = async e => {
+    const v = e.target.value;
+    await Promise.all(designs.map(d => fetch(host(d) + '/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ theme: v ? d.looks[v] : 'classic' }) }).catch(() => {})));
+    document.querySelectorAll('.shot iframe').forEach(f => { f.src = 'about:blank'; });
+    show(cur); // reloads every visible page
+  };
+  $('size').onchange = fit;
+  addEventListener('resize', fit);
+  addEventListener('keydown', e => { if (e.target.matches('select')) return; if (e.key === 'Escape' || e.key === '0') show(''); const d = designs[Number(e.key) - 1]; if (d) show(d.id); });
+  show(location.hash.slice(1));
+}
+boot();
+</script>
+</body>
+</html>

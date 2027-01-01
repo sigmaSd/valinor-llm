@@ -11,7 +11,7 @@
 namespace valinor::engine::bench {
 
 void apply_candidate_live(
-    models::MuseGlimmerRunner& runner,
+    IModelRunner& runner,
     spec::SuffixDrafter* suffix_drafter,
     spec::CompositeDrafter* composite_drafter,
     const AutoTuneCandidate& cand) {
@@ -20,7 +20,7 @@ void apply_candidate_live(
         static_cast<uint32_t>(std::max<int32_t>(1, cand.draft_n_max)), 1u, DraftTree::kMaxNodes);
     tcfg.alpha      = static_cast<float>(std::clamp(cand.tree_alpha, 0.05, 1.0));
     tcfg.min_p      = static_cast<float>(std::clamp(cand.tree_min_p, 0.0, 1.0));
-    tcfg.pad_to     = DraftTree::kMaxNodes;
+    tcfg.pad_to     = (tcfg.max_nodes <= 7u) ? 8u : DraftTree::kMaxNodes;
     runner.set_tree_config(tcfg);
 
     runner.set_gemm_split_k_override(static_cast<uint32_t>(std::max<int32_t>(0, cand.gemm_split_k)));
@@ -44,7 +44,7 @@ void apply_candidate_live(
 }
 
 AutoTuneEvalFn make_live_runner_evaluator(
-    models::MuseGlimmerRunner& runner,
+    IModelRunner& runner,
     const vocab::Tokenizer* tokenizer,
     spec::SuffixDrafter* suffix_drafter,
     spec::CompositeDrafter* composite_drafter,

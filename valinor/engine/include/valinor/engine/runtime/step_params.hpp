@@ -71,6 +71,10 @@ struct alignas(64) StepParams {
     uint32_t          use_grammar_mask   = 0;
     uint32_t          draft_n_nodes      = 0;
     float             typical_p          = 1.0f;
+    float             repeat_penalty     = 1.0f;
+    float             presence_penalty   = 0.0f;
+    float             frequency_penalty  = 0.0f;
+    uint32_t          history_len        = 0;
     uint32_t          reserved_pad0      = 0;
 
     // Device pointers bound once or updated per step
@@ -81,6 +85,7 @@ struct alignas(64) StepParams {
     int32_t*          tree_parent_dev    = nullptr;
     uint32_t*         tree_mask_dev      = nullptr;
     uint32_t*         grammar_mask_dev   = nullptr;
+    int32_t*          history_tokens_dev = nullptr;
     CoherentMailbox*  mailbox_dev        = nullptr;
 };
 

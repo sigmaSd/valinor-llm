@@ -31,6 +31,30 @@ struct DenseFfnConfig {
     uint32_t ffn_row_offset = 0;
 };
 
+struct DenseFfnLoraSwigluScratchPlan {
+    void*  up_buf_f16             = nullptr;
+    void*  sub_gemm_scratch       = nullptr;
+    size_t sub_gemm_scratch_bytes = 0u;
+    bool   used_hook_scratch      = false;
+};
+
+// Pure Zone 1 scratch planner for split Gate/Up + SwiGLU LoRA execution (zero mid-loop hipMalloc).
+// Prefers LoraHook's static pre-allocated `ffn_up_scratch_f16`, falling back to carving
+// `up_buf_f16` from `gemm_scratch` when caller provides sufficient scratch capacity.
+[[nodiscard]] core::Result<DenseFfnLoraSwigluScratchPlan> plan_dense_ffn_lora_swiglu_scratch(
+    const DenseFfnConfig& cfg,
+    uint32_t T,
+    uint32_t split_k_override,
+    void* gemm_scratch,
+    size_t gemm_scratch_bytes,
+    const ILoRAHook* lora_hook);
+
+// Pure Zone 1 CPU FP16 SwiGLU reference matching k_swiglu_mul_f16:
+//   gate_inout_f16[i] = fp16(silu(fp32(gate_inout_f16[i])) * fp32(up_f16[i]))
+void swiglu_mul_f16_cpu(
+    std::span<uint16_t> gate_inout_f16,
+    std::span<const uint16_t> up_f16) noexcept;
+
 class DenseFfnBlock {
 public:
     DenseFfnBlock() noexcept = default;
@@ -93,7 +117,8 @@ public:
         uint32_t split_k_override = 0,
         bench::RooflineProfiler* profiler = nullptr,
         const uint8_t* x_fp8_prequant = nullptr,
-        const float* sx_tok_prequant = nullptr) const;
+        const float* sx_tok_prequant = nullptr,
+        ILoRAHook* lora_hook = nullptr) const;
 
     [[nodiscard]] core::Status forward_down_with_weights(
         const runtime::HipStream& stream,

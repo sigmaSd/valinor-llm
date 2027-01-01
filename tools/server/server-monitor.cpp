@@ -342,6 +342,7 @@ struct RequestRow {
     std::string via;
     std::string site;
     std::string country;
+    std::string key_name;
     std::string model;
 
     json to_storage_json() const {
@@ -369,6 +370,7 @@ struct RequestRow {
         if (!via.empty())     j["via"]     = via;
         if (!site.empty())    j["site"]    = site;
         if (!country.empty()) j["country"] = country;
+        if (!key_name.empty()) j["api_key_name"] = key_name;
         if (!model.empty())   j["model"]   = model;
         return j;
     }
@@ -406,6 +408,7 @@ struct RequestRow {
         if (j.contains("via") && j["via"].is_string())         r.via     = j["via"].get<std::string>();
         if (j.contains("site") && j["site"].is_string())       r.site    = j["site"].get<std::string>();
         if (j.contains("country") && j["country"].is_string()) r.country = j["country"].get<std::string>();
+        if (j.contains("api_key_name") && j["api_key_name"].is_string()) r.key_name = j["api_key_name"].get<std::string>();
         if (j.contains("model") && j["model"].is_string())     r.model   = j["model"].get<std::string>();
         return r.t_start > 0.0;
     }
@@ -435,6 +438,7 @@ struct RequestRow {
             {"via", via.empty() ? json(nullptr) : json(via)},
             {"site", site.empty() ? json(nullptr) : json(site)},
             {"country", country.empty() ? json(nullptr) : json(country)},
+            {"api_key_name", key_name.empty() ? json(nullptr) : json(key_name)},
             {"prefill_tps", (has_prompt_timing && prompt_n > 0 && prompt_ms > 0.0)
                                 ? json(round_nd((double) prompt_n / prompt_ms * 1000.0, 1))
                                 : json(nullptr)},
@@ -2176,6 +2180,7 @@ struct valinor_monitor::Impl {
             {"via", s.client.via.empty() ? json(nullptr) : json(s.client.via)},
             {"site", s.client.site.empty() ? json(nullptr) : json(s.client.site)},
             {"country", s.client.country.empty() ? json(nullptr) : json(s.client.country)},
+            {"api_key_name", s.client.key_name.empty() ? json(nullptr) : json(s.client.key_name)},
         };
     }
 
@@ -2812,6 +2817,7 @@ server_monitor_client_info valinor_monitor::resolve_client(const server_http_req
     server_monitor_client_info out;
     std::string peer = normalize_ip(req.remote_addr);
     out.client = peer;
+    out.key_name = req.api_key_name;
 
     bool is_proxy = false;
     bool resolve_dns = false;
@@ -2950,6 +2956,7 @@ void valinor_monitor::on_slot_finish(const server_monitor_slot_finish & ev) {
             r.via     = s.client.via;
             r.site    = s.client.site;
             r.country = s.client.country;
+            r.key_name = s.client.key_name;
             r.vision_images = ev.vision_images > 0 ? ev.vision_images : s.vision_images;
             if (ev.moe_probes_now >= s.moe_probes_start && ev.moe_hits_now >= s.moe_hits_start) {
                 r.expert_hits   = (int64_t) (ev.moe_hits_now - s.moe_hits_start);

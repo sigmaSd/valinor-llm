@@ -241,11 +241,9 @@ core::Status SuffixDrafter::propose_tree_cpu(
         const uint32_t start_cont = static_cast<uint32_t>(best_end_pos) + 1u;
         const uint32_t avail_cont = history_len_ - start_cont;
         const uint32_t n_draft    = std::min<uint32_t>(max_continuations, avail_cont);
-        float p_step = cfg_.draft_prob_base;
         for (uint32_t i = 0u; i < n_draft; ++i) {
             chain[1u + i] = history_[start_cont + i];
-            probs[1u + i] = p_step;
-            p_step        = std::max(0.5f, p_step * 0.98f);
+            probs[1u + i] = cfg_.draft_prob_base;
         }
         n_chain = 1u + n_draft;
         ++stats_.hits_total;

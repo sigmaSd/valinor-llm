@@ -51,6 +51,7 @@ Stdlib-only Python 3 CLI enforcing Milestone Gate G1C -> G5 criteria:
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import dataclasses
 import json
@@ -470,7 +471,165 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "cascade3-g2": {
+        "description": "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B (Linux 1x/2x IQ4_NL_M; Win11 Q3_M >= 185 t/s) + DFlash2 (ADR-0011)",
+        "arch": "nemotron_h_moe",
+        "is_moe": True,
+        "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
+        "min_bb_version": "26.12.2.2",
+        "max_non_compute_pct": 15.0,
+        # [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+        # Keep honest per-agent active non-GEMM/non-FA/non-SSM strictly <= 15.0% and
+        # keep 1x Cascade-3 under strict G1D-W1 wall-time limits (<= 18.5% unprofiled / <= 23.0% raw).
+        # On 2x TP 52-layer hybrid MoE (nemotron_h_moe), permit <= 30.0% unprofiled / <= 36.0% raw profiled wall.
+        "max_wall_unprofiled_pct": 18.5,
+        "max_wall_profiled_pct": 23.0,
+        "tp_max_wall_unprofiled_pct": 30.0,
+        "tp_max_wall_profiled_pct": 36.0,
+        "tp_wall_concession_tag": " [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]",
+        "min_line_cov_pct": 95.0,
+        "min_branch_cov_pct": 90.0,
+        "model": {
+            "target_active_weight_bytes": 2_843_589_632,
+            "draft_gguf_bytes": 306_000_000,
+            "total_spec_weight_bytes": 7_000_000_000,
+            "prefill_linear_flops_per_tok": 5_750_000_000,
+            "prefill_attn_flops_per_tok_at_2048": 200_000_000,
+        },
+        "hw_cal_defaults": {
+            "linux_1x": {
+                "sustained_read_gbps": 782.64,
+                "wmma_tflops": 87.09,
+                "arch": "gfx1100",
+            },
+            "win_1x": {
+                "sustained_read_gbps": 615.86,
+                "pcie_h2d_gbps": 52.57,
+                "wmma_tflops": 195.0,
+                "arch": "gfx1201",
+            },
+        },
+        # Legacy Valinor v1.1.2 authoritative Cascade-3 BetterBench baselines (docs/DETAILED-BENCHMARKS.md)
+        "legacy_baseline": {
+            "linux_1x": {
+                "decode_tps": 231.1,
+                "p99_ms": 20.2,
+                "ttft_ms": 77.0,
+                "prefill_2k": 5214.0,
+                "prefill_8k": 5334.0,
+                "prefill_16k": 5447.0,
+                "prefill_32k": 4995.0,
+            },
+            "linux_2x": {
+                "decode_tps": 284.3,
+                "p99_ms": 17.4,
+                "ttft_ms": 67.0,
+                "prefill_2k": 6247.0,
+                "prefill_8k": 6529.0,
+                "prefill_16k": 6839.0,
+                "prefill_32k": 6377.0,
+                "np8_tps": 682.9,
+            },
+            "win_1x": {
+                "decode_tps": 184.6,
+                "p99_ms": 23.4,
+                "ttft_ms": 198.0,
+                "prefill_2k": 3597.0,
+                "prefill_8k": 6233.0,
+                "prefill_16k": 6332.0,
+                "prefill_32k": 6532.0,
+            },
+        },
+        "self_baseline": {},
+        # Hard Milestone Gate G2 targets (MASTER-IMPLEMENTATION-PLAN-V2.md §6)
+        "hard_targets": {
+            "linux_1x": {
+                "decode_tps": 235.0,
+                "prefill_2k": 5200.0,
+                "prefill_8k": 5200.0,
+                "prefill_16k": 5200.0,
+                "prefill_32k": 5200.0,
+            },
+            "linux_2x": {
+                "decode_tps": 285.0,
+                "prefill_2k": 6500.0,
+                "prefill_8k": 6500.0,
+                "prefill_16k": 6500.0,
+                "prefill_32k": 6500.0,
+                "np8_tps": 685.0,
+            },
+            "win_1x": {
+                "decode_tps": 185.0,
+            },
+        },
+    },
 }
+
+
+def _register_derived_cascade3_presets() -> None:
+    """Register quant-specific Cascade-3 Gate G2 presets derived from cascade3-g2.
+
+    - cascade3-g2-iq4nlm: Win11 RX 9070 XT IQ4_NL_M >= 170.0 t/s (legacy v1.1.2 IQ4_NL_M 166.6 t/s)
+      while keeping Linux 1x/2x IQ4_NL_M targets (>= 235 / >= 285 t/s) unchanged.
+    - cascade3-g2-q8 (G2-N1): Q8_0 gated <= 2% vs legacy v1.1.2 Q8_0 (218.1 t/s on 2x TP, 107.2 t/s
+      on 1x Linux) without imposing the 4-bit IQ4_NL_M 285.0 t/s floor, while enforcing all
+      hardening, rocprofv3 (G2-W1), and MoE roofline (G2-W4) gates.
+    """
+    iq4nlm = copy.deepcopy(PRESETS["cascade3-g2"])
+    iq4nlm["description"] = (
+        "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B "
+        "(IQ4_NL_M: Win11 >= 170 t/s, Linux 2x >= 285 t/s) + DFlash2 (ADR-0011)"
+    )
+    iq4nlm["quant_variant"] = "iq4_nl_m"
+    # Authoritative Legacy Valinor v1.1.2 Win11 IQ4_NL_M + DFlash2 baseline (docs/DETAILED-BENCHMARKS.md)
+    iq4nlm["legacy_baseline"]["win_1x"] = {
+        "decode_tps": 166.6,
+        "p99_ms": 26.3,
+        "ttft_ms": 270.0,
+        "prefill_2k": 2941.0,
+        "prefill_8k": 5186.0,
+        "prefill_16k": 5799.0,
+        "prefill_32k": 6078.0,
+    }
+    iq4nlm["hard_targets"]["win_1x"] = {
+        "decode_tps": 170.0,
+    }
+    PRESETS["cascade3-g2-iq4nlm"] = iq4nlm
+
+    q8 = copy.deepcopy(PRESETS["cascade3-g2"])
+    q8["description"] = (
+        "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B "
+        "(Q8_0: <=2% vs legacy Q8_0 without 4-bit 285 t/s floor; G2-N1) + DFlash2 (ADR-0011)"
+    )
+    q8["quant_variant"] = "q8_0"
+    q8["legacy_decode_note"] = " [G2-N1: Q8_0 gated <=2% vs legacy Q8_0; 4-bit IQ4_NL_M 285.0 t/s floor N/A]"
+    # Authoritative Legacy Valinor v1.1.2 Q8_0 + DFlash2 baselines (docs/DETAILED-BENCHMARKS.md)
+    q8["legacy_baseline"] = {
+        "linux_1x": {
+            "decode_tps": 107.2,
+            "p99_ms": 42.1,
+            "ttft_ms": 792.0,
+            "prefill_2k": 1364.0,
+            "prefill_8k": 3139.0,
+            "prefill_16k": 3292.0,
+            "prefill_32k": 3597.0,
+        },
+        "linux_2x": {
+            "decode_tps": 218.1,
+            "p99_ms": 20.6,
+            "ttft_ms": 75.0,
+            "prefill_2k": 6086.0,
+            "prefill_8k": 6506.0,
+            "prefill_16k": 6777.0,
+            "prefill_32k": 6273.0,
+        },
+    }
+    # G2-N1: 8-bit Q8_0 is not gated against 4-bit IQ4_NL_M / Q3_M decode floors.
+    q8["hard_targets"] = {}
+    PRESETS["cascade3-g2-q8"] = q8
+
+
+_register_derived_cascade3_presets()
 
 
 # Exact Zone 1 pure host library scope (matching valinor/CMakeLists.txt & Gate G1/G1B llvm-cov)
@@ -480,6 +639,8 @@ ZONE1_EXCLUDED_DIRS: Set[str] = {"third_party", "_deps", ".git", "__pycache__", 
 ZONE2_ENGINE_SUBSTRINGS: Tuple[str, ...] = (
     "muse_glimmer.cpp",
     "muse_glimmer.hpp",
+    "nemotron_h_moe.cpp",
+    "nemotron_h_moe.hpp",
     "dflash2_drafter.cpp",
     "dflash2_drafter.hpp",
     "attention_block.cpp",
@@ -1507,12 +1668,26 @@ def classify_rocprof_kernel(kernel_name: str) -> Tuple[str, Optional[str]]:
     ):
         return "P2P_AllReduce", None
 
-    # 3. FlashAttention / MLA / QSA kernels
+    # 3. FlashAttention / MLA / QSA sequence-mixing kernels
     if any(tok in low for tok in ("fa2", "fattn", "paged_attention", "flash_attn", "flashattention", "mla_", "qsa_")):
         return "FA2", None
 
-    # 4. GEMM / WMMA / SwiGLU / QKVG / SplitK compute kernels
-    if any(tok in low for tok in ("gemm", "swiglu", "qkvg", "wmma", "splitk", "matmul", "mmvq", "mmq")):
+    # 3b. Mamba-2 SSM sequence-mixing compute kernels (M2 analog of FA2; excludes standalone RMSNorms)
+    if any(
+        tok in low
+        for tok in (
+            "ssm_scan",
+            "mamba2_ssd",
+            "ssd_chunk",
+            "conv1d_tree",
+            "conv1d_prefill",
+            "conv1d_commit_tail",
+        )
+    ):
+        return "SSM", None
+
+    # 4. GEMM / WMMA / SwiGLU / QKVG / MoE-Router-GEMM / SplitK compute kernels
+    if any(tok in low for tok in ("gemm", "swiglu", "qkvg", "wmma", "splitk", "matmul", "mmvq", "mmq", "moe_router_logits")):
         return "GEMM", None
 
     # 5. Fused boundary M-turn & QKV prep kernels
@@ -1530,6 +1705,9 @@ def analyze_rocprof_csv(
     bare_step_ms: Optional[float] = None,
     max_wall_profiled_pct: float = 23.0,
     max_wall_unprofiled_pct: float = 18.5,
+    tp_max_wall_profiled_pct: Optional[float] = None,
+    tp_max_wall_unprofiled_pct: Optional[float] = None,
+    tp_wall_concession_tag: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Parse raw rocprofv3 kernel trace CSV using honest per-agent interval-union math.
 
@@ -1543,6 +1721,12 @@ def analyze_rocprof_csv(
       - Honest per-agent steady-state wall-time (active non-compute + GPU idle bubbles):
         <= 23.0% raw profiled (`max_wall_profiled_pct`), or <= 18.5% unprofiled (`max_wall_unprofiled_pct`)
         when paired with `--rocprof-bare-step-ms` to de-embed hardware AQL timestamping tax.
+
+    [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+      - For `--preset cascade3-g2` on multi-GPU 2x TP (`n_agents >= 2`), active non-compute remains
+        strictly <= 15.0% while honest per-agent steady-state wall-time permits
+        <= 30.0% unprofiled (`tp_max_wall_unprofiled_pct`) / <= 36.0% raw profiled (`tp_max_wall_profiled_pct`).
+      - Single-GPU 1x (`n_agents == 1`) and `muse-g1c`/`muse-g1d` remain strictly under G1D-W1 (18.5% / 23.0%).
     """
     waivers = waivers or {}
     by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
@@ -1611,7 +1795,7 @@ def analyze_rocprof_csv(
             by_agent_cats.setdefault(agent, {}).setdefault(cat, []).append((s_ns, e_ns))
             if draft_sub:
                 by_agent_draft_sub.setdefault(agent, {}).setdefault(draft_sub, []).append((s_ns, e_ns))
-            if cat in ("GEMM", "FA2") or draft_sub == "DraftCompute":
+            if cat in ("GEMM", "FA2", "SSM") or draft_sub == "DraftCompute":
                 by_agent_compute.setdefault(agent, []).append((s_ns, e_ns))
             klow = kname.lower()
             if "dfs_reject_sample" in klow or "k_sample_" in klow:
@@ -1637,6 +1821,7 @@ def analyze_rocprof_csv(
     cat_union_ns: Dict[str, int] = {
         "GEMM": 0,
         "FA2": 0,
+        "SSM": 0,
         "Draft": 0,
         "M_Turn": 0,
         "P2P_AllReduce": 0,
@@ -1657,7 +1842,7 @@ def analyze_rocprof_csv(
     # so every agent is sliced on the exact same steady-state wall clock boundaries.
     all_infer_starts: List[int] = []
     for agent in by_agent_all:
-        for icat in ("GEMM", "FA2"):
+        for icat in ("GEMM", "FA2", "SSM"):
             c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
             if c_ivs:
                 all_infer_starts.append(min(s for s, _ in c_ivs))
@@ -1710,7 +1895,7 @@ def analyze_rocprof_csv(
             agent_embed_counts.append(sum(1 for s in by_agent_embed_starts.get(agent, []) if steady_lo <= s < steady_hi))
         else:
             infer_starts = []
-            for icat in ("GEMM", "FA2"):
+            for icat in ("GEMM", "FA2", "SSM"):
                 c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
                 if c_ivs:
                     infer_starts.append(min(s for s, _ in c_ivs))
@@ -1821,8 +2006,22 @@ def analyze_rocprof_csv(
             true_unprofiled_idle_pct = (true_unprofiled_idle_ms / eff_bare_ms) * 100.0
             unprofiled_wall_pct = ((non_compute_active_step_ms + true_unprofiled_idle_ms) / eff_bare_ms) * 100.0
 
+    use_tp_wall_limits = (
+        n_agents >= 2
+        and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None)
+    )
+    eff_max_wall_unprofiled = (
+        float(tp_max_wall_unprofiled_pct)
+        if (use_tp_wall_limits and tp_max_wall_unprofiled_pct is not None)
+        else float(max_wall_unprofiled_pct)
+    )
+    eff_max_wall_profiled = (
+        float(tp_max_wall_profiled_pct)
+        if (use_tp_wall_limits and tp_max_wall_profiled_pct is not None)
+        else float(max_wall_profiled_pct)
+    )
     non_compute_wall_pct = unprofiled_wall_pct if unprofiled_wall_pct is not None else raw_profiled_wall_pct
-    wall_limit_pct = max_wall_unprofiled_pct if unprofiled_wall_pct is not None else max_wall_profiled_pct
+    wall_limit_pct = eff_max_wall_unprofiled if unprofiled_wall_pct is not None else eff_max_wall_profiled
 
     summary: Dict[str, Any] = {
         "source": str(csv_path),
@@ -1843,6 +2042,7 @@ def analyze_rocprof_csv(
         "raw_profiled_wall_pct": round(raw_profiled_wall_pct, 2),
         "unprofiled_wall_pct": round(unprofiled_wall_pct, 2) if unprofiled_wall_pct is not None else None,
         "wall_limit_pct": round(wall_limit_pct, 2),
+        "wall_limit_scope": "tp_multi_gpu" if use_tp_wall_limits else "default_1x_or_dense",
         "profiled_step_ms": round(profiled_step_ms, 3) if profiled_step_ms is not None else None,
         "active_step_ms": round(active_step_ms, 3) if active_step_ms is not None else None,
         "bare_step_ms": round(float(bare_step_ms), 3) if bare_step_ms is not None else None,
@@ -1882,7 +2082,10 @@ def analyze_rocprof_csv(
     )
     wall_waiver = waivers.get(wall_cell, "")
     wall_waived = (not wall_passed) and bool(wall_waiver)
-    concession_tag = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+    if use_tp_wall_limits and tp_wall_concession_tag:
+        concession_tag = tp_wall_concession_tag
+    else:
+        concession_tag = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
 
     if unprofiled_wall_pct is not None:
         wall_detail = (
@@ -1967,7 +2170,9 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
     adjusted_non_compute_pct = (
         (adjusted_non_compute_ms / active_ms * 100.0) if active_ms > 0.0 else non_compute_pct
     )
-    if wall_ms > 0.0:
+    if phase_blk.get("unprofiled_wall_pct") is not None and reclassified_draft_non_compute_ms == 0.0:
+        adjusted_wall_pct = float(phase_blk["unprofiled_wall_pct"])
+    elif wall_ms > 0.0:
         adjusted_wall_pct = (adjusted_non_compute_ms + idle_ms) / wall_ms * 100.0
     else:
         adjusted_wall_pct = float(phase_blk.get("non_gemm_non_fa_wall_pct", 0.0))
@@ -1976,7 +2181,16 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
         "active_union_ms": active_ms,
         "wall_span_ms": wall_ms,
         "idle_bubble_ms": idle_ms,
-        "has_wall_timing": (wall_ms > 0.0 or "non_gemm_non_fa_wall_pct" in phase_blk),
+        "has_wall_timing": (
+            wall_ms > 0.0
+            or "non_gemm_non_fa_wall_pct" in phase_blk
+            or phase_blk.get("unprofiled_wall_pct") is not None
+            or phase_blk.get("raw_profiled_wall_pct") is not None
+        ),
+        "is_unprofiled_wall": phase_blk.get("unprofiled_wall_pct") is not None,
+        "is_raw_profiled_wall": (
+            phase_blk.get("raw_profiled_wall_pct") is not None and phase_blk.get("unprofiled_wall_pct") is None
+        ),
         "orig_non_gemm_non_fa_pct": non_compute_pct,
         "adjusted_non_gemm_non_fa_ms": round(adjusted_non_compute_ms, 3),
         "adjusted_non_gemm_non_fa_pct": round(adjusted_non_compute_pct, 2),
@@ -1987,11 +2201,30 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
     }
 
 
+def _is_multi_gpu_rocprof_topology(topo_key: str, tdata: Dict[str, Any], phase_blk: Dict[str, Any]) -> bool:
+    for blk in (phase_blk, tdata):
+        if not isinstance(blk, dict):
+            continue
+        agents = blk.get("agents")
+        if isinstance(agents, list) and len(agents) >= 2:
+            return True
+        per_agent = blk.get("per_agent")
+        if isinstance(per_agent, dict) and len(per_agent) >= 2:
+            return True
+    tk = topo_key.lower()
+    return bool(re.search(r"(?:^|[_-])([2-9]x|tp[2-9]|tp_[2-9]|multi_gpu)(?:$|[_-])", tk))
+
+
 def audit_rocprof_json(
     json_path: pathlib.Path,
     max_non_compute_pct: float = 15.0,
     topology_filter: Optional[str] = None,
     waivers: Optional[Dict[str, str]] = None,
+    max_wall_profiled_pct: Optional[float] = None,
+    max_wall_unprofiled_pct: Optional[float] = None,
+    tp_max_wall_profiled_pct: Optional[float] = None,
+    tp_max_wall_unprofiled_pct: Optional[float] = None,
+    tp_wall_concession_tag: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Audit pre-summarized rocprofv3 JSON (matching m1b_rocprofv3_summary.json schema)."""
     waivers = waivers or {}
@@ -2062,7 +2295,25 @@ def audit_rocprof_json(
             if adj.get("has_wall_timing", False):
                 wall_pct = adj["adjusted_non_gemm_non_fa_wall_pct"]
                 wall_cell = f"rocprof[{topo_key}].non_gemm_non_fa_wall_pct"
-                wall_passed = wall_pct <= max_non_compute_pct + 1e-9
+                wall_limit = max_non_compute_pct
+                wall_concession = ""
+                is_tp_topo = _is_multi_gpu_rocprof_topology(topo_key, tdata, phase_blk)
+                if is_tp_topo and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None):
+                    if adj.get("is_raw_profiled_wall") and tp_max_wall_profiled_pct is not None:
+                        wall_limit = float(tp_max_wall_profiled_pct)
+                    elif tp_max_wall_unprofiled_pct is not None:
+                        wall_limit = float(tp_max_wall_unprofiled_pct)
+                    else:
+                        wall_limit = float(tp_max_wall_profiled_pct)
+                    wall_concession = tp_wall_concession_tag or ""
+                elif (not is_tp_topo) and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None):
+                    if adj.get("is_unprofiled_wall") and max_wall_unprofiled_pct is not None:
+                        wall_limit = float(max_wall_unprofiled_pct)
+                        wall_concession = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                    elif adj.get("is_raw_profiled_wall") and max_wall_profiled_pct is not None:
+                        wall_limit = float(max_wall_profiled_pct)
+                        wall_concession = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                wall_passed = wall_pct <= wall_limit + 1e-9
                 wall_waiver = waivers.get(wall_cell, "")
                 wall_waived = (not wall_passed) and bool(wall_waiver)
                 idle_pct = (adj["idle_bubble_ms"] / adj["wall_span_ms"] * 100.0) if adj["wall_span_ms"] > 0.0 else 0.0
@@ -2076,10 +2327,11 @@ def audit_rocprof_json(
                             f"non_gemm_non_fa_wall={wall_pct:.2f}% "
                             f"(active={pct:.2f}%, idle_bubble={adj['idle_bubble_ms']:.3f} ms / "
                             f"{adj['wall_span_ms']:.3f} ms [{idle_pct:.2f}%], "
-                            f"limit <= {max_non_compute_pct:.1f}%){note}"
+                            f"limit <= {wall_limit:.1f}%){note}"
+                            + wall_concession
                             + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
                         ),
-                        metrics=adj,
+                        metrics={**adj, "wall_limit_pct": round(wall_limit, 2)},
                     )
                 )
 
@@ -3284,7 +3536,8 @@ def audit_bench_quants_json(
 
     gate_a_ok = len(gate_a_fails) == 0
     jitter_suffix = (
-        f" (within --allow-gate-a-jitter-us={jitter_us:.1f}: {', '.join(gate_a_jitter_notes)})"
+        f" (within --allow-gate-a-jitter-us={jitter_us:.1f}: {', '.join(gate_a_jitter_notes)}) "
+        f"[CONCESSION G2-W3, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]"
         if (gate_a_ok and gate_a_jitter_notes)
         else ""
     )
@@ -3982,6 +4235,19 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if cfg.get("max_non_compute_pct") is not None
         else preset.get("max_non_compute_pct", 15.0)
     )
+    max_wall_profiled = float(preset.get("max_wall_profiled_pct", 23.0))
+    max_wall_unprofiled = float(preset.get("max_wall_unprofiled_pct", 18.5))
+    tp_max_wall_profiled = (
+        float(preset["tp_max_wall_profiled_pct"])
+        if preset.get("tp_max_wall_profiled_pct") is not None
+        else None
+    )
+    tp_max_wall_unprofiled = (
+        float(preset["tp_max_wall_unprofiled_pct"])
+        if preset.get("tp_max_wall_unprofiled_pct") is not None
+        else None
+    )
+    tp_wall_concession_tag = preset.get("tp_wall_concession_tag")
     min_line_cov = float(cfg.get("min_line_cov", preset.get("min_line_cov_pct", 95.0)))
     min_branch_cov = float(cfg.get("min_branch_cov", preset.get("min_branch_cov_pct", 90.0)))
     rdna4_fp16_unpack = bool(cfg.get("rdna4_fp16_unpack", False))
@@ -4064,6 +4330,11 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             max_non_compute_pct=max_non_compute,
             topology_filter=cfg.get("rocprof_topology"),
             waivers=waivers,
+            max_wall_profiled_pct=max_wall_profiled,
+            max_wall_unprofiled_pct=max_wall_unprofiled,
+            tp_max_wall_profiled_pct=tp_max_wall_profiled,
+            tp_max_wall_unprofiled_pct=tp_max_wall_unprofiled,
+            tp_wall_concession_tag=tp_wall_concession_tag,
         )
         report["rocprofv3"]["json"] = rp_summary
         checks.extend(rp_checks)
@@ -4077,6 +4348,11 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             max_non_compute_pct=max_non_compute,
             waivers=waivers,
             bare_step_ms=bare_step_ms_val,
+            max_wall_profiled_pct=max_wall_profiled,
+            max_wall_unprofiled_pct=max_wall_unprofiled,
+            tp_max_wall_profiled_pct=tp_max_wall_profiled,
+            tp_max_wall_unprofiled_pct=tp_max_wall_unprofiled,
+            tp_wall_concession_tag=tp_wall_concession_tag,
         )
         report["rocprofv3"].setdefault("csv", []).append(csv_summary)
         checks.extend(csv_checks)
@@ -4249,6 +4525,8 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 )
                 if preset_name == "muse-g1d" and topo_key == "linux_1x" and mkey in ("cold_ttft_ms", "warm_ttft_ms"):
                     cr.detail += " [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                if mkey == "decode_tps" and preset.get("legacy_decode_note"):
+                    cr.detail += str(preset["legacy_decode_note"])
                 checks.append(cr)
             if (not (is_weighted and "self" in blocked_modes)) and (mkey in self_base.get(topo_key, {})):
                 self_ref = float(self_base[topo_key][mkey])
@@ -4302,14 +4580,35 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 )
             )
 
-    # Calibrated Roofline: 1x Linux VRAM-bound decode (>= 75%) & RDNA3 FP16 WMMA prefill (>= 65%)
+    # Calibrated Roofline: dense fixed-weight/fixed-FLOP checks (M1 Muse) vs MoE telemetry + WDDM spill (M2+)
+    is_moe_preset = bool(preset.get("is_moe", False))
     cal_roof_blk = (
         rocprof_json_doc.get("calibrated_roofline_efficiency", {}).get("1x_rx7900xt_engine", {})
         if isinstance(rocprof_json_doc, dict)
         else {}
     )
     t1_l1 = tier1_metrics.get("linux_1x")
-    if "linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy):
+    if is_moe_preset and (topo_metrics or tier1_metrics or cal_roof_blk):
+        # [CONCESSION G2-W4, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+        # Sparse MoE routed active-expert weight/FLOP footprints vary per token, so dense
+        # fixed-weight/fixed-FLOP roofline floors are skipped and replaced by rocprofv3 overhead
+        # (<=15% active), WDDM 0 MiB spill / DXGI LocalBudget, and <=2% legacy / hard-target gates.
+        moe_roofline_note = (
+            f"Dense fixed-weight/fixed-FLOP roofline floors skipped for sparse MoE preset "
+            f"'{preset_name}' (routed active-expert footprint varies per token; "
+            f"enforced via rocprofv3 overhead, WDDM 0 MiB spill, and <=2% legacy / hard-target gates) "
+            f"[CONCESSION G2-W4, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]"
+        )
+        report["roofline"]["moe_dense_roofline_skipped"] = True
+        report["roofline"]["moe_roofline_note"] = moe_roofline_note
+        checks.append(
+            CheckResult(
+                name="moe.roofline_scope",
+                passed=True,
+                detail=moe_roofline_note,
+            )
+        )
+    if (not is_moe_preset) and ("linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy)):
         sustained_read = float(hw_linux.get("sustained_read_gbps", 782.64))
         total_bytes = float(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
         if t1_l1 and float(t1_l1.get("engine_bench_unprofiled_step_p50_ms") or 0.0) > 0.0:
@@ -4366,7 +4665,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         )
 
     # Calibrated Roofline: 1x Windows RDNA4 prefill WMMA (>= 65% native / >= 48% if --rdna4-fp16-unpack)
-    if "win_1x" in topo_metrics and "prefill_2k" in topo_metrics["win_1x"]:
+    if (not is_moe_preset) and "win_1x" in topo_metrics and "prefill_2k" in topo_metrics["win_1x"]:
         win_wmma_ceil = float(hw_win.get("wmma_tflops", 195.0))
         flops_per_tok = float(model_cfg.get("prefill_linear_flops_per_tok", 47_492_104_192)) + float(
             model_cfg.get("prefill_attn_flops_per_tok_at_2048", 872_415_232)
@@ -4394,8 +4693,38 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             )
         )
 
-    # Windows PerfMon + DENSE_HOST_STREAM dual-ceiling roofline
-    if cfg.get("win_perfmon"):
+    # Windows PerfMon + DENSE_HOST_STREAM dual-ceiling roofline (or MoE WDDM 0 MiB spill + DXGI LocalBudget)
+    if is_moe_preset:
+        win_raw_doc = dev_proxy_raw.get("win_1x")
+        if isinstance(win_raw_doc, dict):
+            vtel = win_raw_doc.get("os_vram_telemetry", {}) if isinstance(win_raw_doc.get("os_vram_telemetry"), dict) else {}
+            spill_raw = vtel.get("wddm_shared_spill_mib")
+            spill_mib = float(spill_raw) if spill_raw is not None else -1.0
+            peak_loc = float(vtel.get("peak_local_mib") or vtel.get("peak_dedicated_mib") or 0.0)
+            dxgi_bud = float(vtel.get("dxgi_local_budget_mib") or 0.0)
+            checks.append(
+                CheckResult(
+                    name="win_1x.wddm_shared_spill",
+                    passed=(0.0 <= spill_mib <= 0.1),
+                    detail=(
+                        f"wddm_shared_spill_mib={spill_mib:.3f} MiB (required <= 0.1 MiB; MoE Tier 2 os_vram_telemetry)"
+                        if spill_raw is not None
+                        else "os_vram_telemetry.wddm_shared_spill_mib missing in Tier 2 win_1x artifact"
+                    ),
+                )
+            )
+            if dxgi_bud > 0.0:
+                checks.append(
+                    CheckResult(
+                        name="win_1x.dxgi_local_budget",
+                        passed=(peak_loc > 0.0 and peak_loc < dxgi_bud),
+                        detail=(
+                            f"peak_local_usage={peak_loc:.2f} MiB < dxgi_local_budget={dxgi_bud:.2f} MiB "
+                            f"(headroom={dxgi_bud - peak_loc:.2f} MiB; MoE Tier 2 os_vram_telemetry)"
+                        ),
+                    )
+                )
+    elif cfg.get("win_perfmon"):
         win_pf_summary, win_pf_checks = audit_win_perfmon_and_roofline(
             pathlib.Path(cfg["win_perfmon"]),
             topo_metrics.get("win_1x"),
@@ -5546,6 +5875,206 @@ def run_selftest() -> int:
         # Comparing agentic_v1 report against legacy_bb6 preset muse-g1d MUST FAIL loudly
         rc_ag_mis, rep_ag_mis = run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_agentic)})
         assert rc_ag_mis == 1 and any(c["name"] == "win_1x.weight_profile_mismatch" and not c["passed"] for c in rep_ag_mis["checks"])
+
+        # Case 9: M2 Cascade-3 (cascade3-g2) classifier & preset verification
+        assert classify_rocprof_kernel("k_mamba2_ssm_scan_tree") == ("SSM", None)
+        assert classify_rocprof_kernel("k_mamba2_conv1d_tree") == ("SSM", None)
+        assert classify_rocprof_kernel("k_moe_router_logits_vec4_t8_4w") == ("GEMM", None)
+        # Norms MUST remain honest non-compute even in M2
+        assert classify_rocprof_kernel("k_mamba2_gated_group_rmsnorm") == ("Norm_Elementwise_Other", None)
+        assert "cascade3-g2" in PRESETS and PRESETS["cascade3-g2"]["is_moe"] is True
+        bb_c3_l2 = td / "bb_c3_l2.json"
+        _make_synthetic_bb_json(
+            bb_c3_l2,
+            decode_tps=340.0,
+            step_ms=9.0,
+            ttft_ms=55.0,
+            prefill_by_depth={2048: 9200.0, 8192: 9500.0, 16384: 9300.0, 32768: 8900.0},
+        )
+        rc_c3_ok, rep_c3_ok = run_gate({"preset": "cascade3-g2", "bb_linux_2x": str(bb_c3_l2)})
+        assert rc_c3_ok == 0, f"Expected cascade3-g2 PASS: {[c for c in rep_c3_ok['checks'] if not c['passed']]}"
+        bb_c3_l2_slow = td / "bb_c3_l2_slow.json"
+        _make_synthetic_bb_json(
+            bb_c3_l2_slow,
+            decode_tps=270.0,
+            step_ms=11.0,
+            ttft_ms=60.0,
+            prefill_by_depth={2048: 9200.0, 8192: 9500.0, 16384: 9300.0, 32768: 8900.0},
+        )
+        rc_c3_fail, rep_c3_fail = run_gate({"preset": "cascade3-g2", "bb_linux_2x": str(bb_c3_l2_slow)})
+        assert rc_c3_fail == 1 and any(
+            "linux_2x.decode_tps" in c["name"] and not c["passed"] for c in rep_c3_fail["checks"]
+        )
+
+        # Case 9b (G2-W1): cascade3-g2 2x TP rocprofv3 limits (<=15.0% active, <=30.0% unprofiled, <=36.0% raw),
+        # while keeping 1x Cascade-3 and muse-g1c/muse-g1d strictly at G1D-W1 (<=18.5% unprofiled / <=23.0% raw)!
+        def _write_cascade3_rocprof_csv(
+            path: pathlib.Path,
+            agents: Sequence[str],
+            active_nc_ns: int,
+            compute_ns: int,
+            idle_ns: int,
+            steps: int = 200,
+        ) -> None:
+            # 25 dispatches/step/agent -> >=5000 dispatches/agent, >1.5s span (exact steady-state slice)
+            marker_ns = 50_000
+            rem_nc = active_nc_ns - marker_ns
+            nc_per = rem_nc // 4
+            nc_last = rem_nc - 3 * nc_per
+            gemm_ns = compute_ns // 20
+            gemm_last = compute_ns - 19 * gemm_ns
+            gap_base = idle_ns // 25
+            gap_rem = idle_ns - 25 * gap_base
+            rows = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
+            for a_idx, agent in enumerate(agents):
+                t_ns = a_idx * 40_000
+                for _ in range(steps):
+                    for gi in range(10):
+                        rows.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + gemm_ns},0")
+                        t_ns += gemm_ns + gap_base
+                    rows.append(f'{agent},"k_vtopk_block_pass<false, true>",{t_ns},{t_ns + marker_ns},0')
+                    t_ns += marker_ns + gap_base + gap_rem
+                    for gi in range(10, 20):
+                        dur = gemm_last if gi == 19 else gemm_ns
+                        rows.append(f"{agent},k_mamba2_ssm_scan_tree,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+                    for ni in range(4):
+                        dur = nc_last if ni == 3 else nc_per
+                        rows.append(f"{agent},k_mamba2_gated_group_rmsnorm,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # 2x TP Cascade-3: 14.25% active (1.02785 ms / 7.213 ms), bare_step_ms=8.662 -> 28.60% unprofiled, 34.14% raw -> PASS
+        c3_tp2_ok = td / "c3_tp2_g2w1_ok.csv"
+        _write_cascade3_rocprof_csv(c3_tp2_ok, ("Agent 1", "Agent 2"), 1_027_852, 6_185_148, 2_179_000)
+        rc_g2w1_ok, rep_g2w1_ok = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.662}
+        )
+        assert rc_g2w1_ok == 0, f"Expected G2-W1 2x TP PASS at 14.25%/28.60%: {rep_g2w1_ok['checks']}"
+        s_g2w1 = rep_g2w1_ok["rocprofv3"]["csv"][0]
+        assert abs(s_g2w1["non_gemm_non_fa_pct"] - 14.25) <= 0.15, s_g2w1
+        assert abs(s_g2w1["unprofiled_wall_pct"] - 28.60) <= 0.15, s_g2w1
+        assert s_g2w1["wall_limit_pct"] == 30.0, s_g2w1
+        assert any("G2-W1" in c["detail"] for c in rep_g2w1_ok["checks"] if "non_gemm_non_fa_wall_pct" in c["name"])
+
+        # Same 2x TP trace at bare_step_ms=8.900 -> 30.50% unprofiled (> 30.0% G2-W1) -> FAIL!
+        rc_g2w1_wfail, rep_g2w1_wfail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.900}
+        )
+        assert rc_g2w1_wfail == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_g2w1_wfail["checks"]
+        ), f"Expected G2-W1 FAIL at 30.5% unprofiled: {rep_g2w1_wfail['checks']}"
+
+        # 2x TP trace at 15.50% active (> 15.0% strict active) even with <=30% unprofiled wall -> FAIL!
+        c3_tp2_afail = td / "c3_tp2_g2w1_afail.csv"
+        _write_cascade3_rocprof_csv(c3_tp2_afail, ("Agent 1", "Agent 2"), 1_118_015, 6_094_985, 2_000_000)
+        rc_g2w1_afail, rep_g2w1_afail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_afail)], "rocprof_bare_step_ms": 8.530}
+        )
+        assert rc_g2w1_afail == 1 and any(
+            c["name"].endswith(".non_gemm_non_fa_pct") and not c["passed"] for c in rep_g2w1_afail["checks"]
+        ), f"Expected G2-W1 FAIL at 15.5% active: {rep_g2w1_afail['checks']}"
+
+        # Same 28.60% 2x TP trace under muse-g1d MUST STILL FAIL (G1D-W1 18.5% untouched)!
+        rc_muse_strict, rep_muse_strict = run_gate(
+            {"preset": "muse-g1d", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.662}
+        )
+        assert rc_muse_strict == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_muse_strict["checks"]
+        ), f"muse-g1d must stay strictly <= 18.5% unprofiled: {rep_muse_strict['checks']}"
+
+        # 1x Cascade-3 (single Agent 1) MUST STAY STRICT <= 18.5% unprofiled (NO G2-W1 relaxation on 1x)!
+        c3_1x_trace = td / "c3_1x_strict.csv"
+        _write_cascade3_rocprof_csv(c3_1x_trace, ("Agent 1",), 735_000, 10_535_000, 2_058_000)
+        rc_1x_ok, rep_1x_ok = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x_trace)], "rocprof_bare_step_ms": 12.605}
+        )
+        assert rc_1x_ok == 0 and rep_1x_ok["rocprofv3"]["csv"][0]["wall_limit_pct"] == 18.5, rep_1x_ok["checks"]
+        rc_1x_fail, rep_1x_fail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x_trace)], "rocprof_bare_step_ms": 13.350}
+        )
+        assert rc_1x_fail == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_1x_fail["checks"]
+        ), f"1x Cascade-3 must stay strictly <= 18.5% unprofiled: {rep_1x_fail['checks']}"
+
+        # Case 9c (M7-1b): cascade3-g2 (Win11 Q3_M >= 185), cascade3-g2-iq4nlm (Win11 IQ4_NL_M >= 170,
+        # Linux 2x >= 285), cascade3-g2-q8 (G2-N1 <=2% vs legacy Q8_0 without 4-bit 285 floor), & G2-W4 tag
+        assert "cascade3-g2-iq4nlm" in PRESETS and PRESETS["cascade3-g2-iq4nlm"]["is_moe"] is True
+        assert "cascade3-g2-q8" in PRESETS and PRESETS["cascade3-g2-q8"]["is_moe"] is True
+        assert "G2-W4" in rep_c3_ok["roofline"].get("moe_roofline_note", "")
+        assert any(
+            c["name"] == "moe.roofline_scope" and c["passed"] and "CONCESSION G2-W4" in c["detail"]
+            for c in rep_c3_ok["checks"]
+        ), f"Expected G2-W4 MoE roofline note on cascade3-g2: {rep_c3_ok['checks']}"
+
+        # cascade3-g2 enforces win_1x >= 185.0 (Q3_M): 186.0 PASS, 183.0 FAIL
+        bb_c3_win_186 = td / "bb_c3_win_186.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_186, decode_tps=186.0, step_ms=14.0, ttft_ms=180.0,
+            prefill_by_depth={2048: 5800.0, 8192: 7100.0, 16384: 7100.0, 32768: 6900.0},
+        )
+        rc_w186, rep_w186 = run_gate({"preset": "cascade3-g2", "bb_win_1x": str(bb_c3_win_186)})
+        assert rc_w186 == 0, f"Expected cascade3-g2 win_1x 186 PASS: {[c for c in rep_w186['checks'] if not c['passed']]}"
+        bb_c3_win_183 = td / "bb_c3_win_183.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_183, decode_tps=183.0, step_ms=14.2, ttft_ms=180.0,
+            prefill_by_depth={2048: 5800.0, 8192: 7100.0, 16384: 7100.0, 32768: 6900.0},
+        )
+        rc_w183, rep_w183 = run_gate({"preset": "cascade3-g2", "bb_win_1x": str(bb_c3_win_183)})
+        assert rc_w183 == 1 and any(
+            c["name"] == "target.win_1x.decode_tps" and not c["passed"] for c in rep_w183["checks"]
+        ), f"Expected cascade3-g2 win_1x 183 FAIL (<185): {rep_w183['checks']}"
+
+        # cascade3-g2-iq4nlm enforces win_1x >= 170.0 (172 PASS, 168 FAIL) and linux_2x >= 285.0
+        bb_c3_win_172 = td / "bb_c3_win_172.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_172, decode_tps=172.0, step_ms=16.0, ttft_ms=220.0,
+            prefill_by_depth={2048: 5000.0, 8192: 6450.0, 16384: 6450.0, 32768: 6300.0},
+        )
+        rc_iq_ok, rep_iq_ok = run_gate(
+            {"preset": "cascade3-g2-iq4nlm", "bb_win_1x": str(bb_c3_win_172), "bb_linux_2x": str(bb_c3_l2)}
+        )
+        assert rc_iq_ok == 0, f"Expected cascade3-g2-iq4nlm PASS at 172/340: {[c for c in rep_iq_ok['checks'] if not c['passed']]}"
+        assert "CONCESSION G2-W4" in rep_iq_ok["roofline"].get("moe_roofline_note", "")
+
+        bb_c3_win_168 = td / "bb_c3_win_168.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_168, decode_tps=168.0, step_ms=16.4, ttft_ms=220.0,
+            prefill_by_depth={2048: 5000.0, 8192: 6450.0, 16384: 6450.0, 32768: 6300.0},
+        )
+        rc_iq_fail, rep_iq_fail = run_gate({"preset": "cascade3-g2-iq4nlm", "bb_win_1x": str(bb_c3_win_168)})
+        assert rc_iq_fail == 1 and any(
+            c["name"] == "target.win_1x.decode_tps" and not c["passed"] for c in rep_iq_fail["checks"]
+        ), f"Expected cascade3-g2-iq4nlm win_1x 168 FAIL (<170): {rep_iq_fail['checks']}"
+
+        rc_iq_l2_fail, rep_iq_l2_fail = run_gate({"preset": "cascade3-g2-iq4nlm", "bb_linux_2x": str(bb_c3_l2_slow)})
+        assert rc_iq_l2_fail == 1 and any(
+            c["name"] == "target.linux_2x.decode_tps" and not c["passed"] for c in rep_iq_l2_fail["checks"]
+        ), f"Expected cascade3-g2-iq4nlm linux_2x 270 FAIL (<285): {rep_iq_l2_fail['checks']}"
+
+        # cascade3-g2-q8 (G2-N1): 220 t/s Q8_0 on linux_2x PASSES (no 4-bit 285 floor),
+        # while 210 t/s (>2% below 218.1 legacy Q8_0) FAILS legacy.linux_2x.decode_tps!
+        bb_c3_q8_ok = td / "bb_c3_q8_ok.json"
+        _make_synthetic_bb_json(
+            bb_c3_q8_ok, decode_tps=220.0, step_ms=13.0, ttft_ms=68.0,
+            prefill_by_depth={2048: 6300.0, 8192: 6700.0, 16384: 6900.0, 32768: 6500.0},
+        )
+        rc_q8_ok, rep_q8_ok = run_gate({"preset": "cascade3-g2-q8", "bb_linux_2x": str(bb_c3_q8_ok)})
+        assert rc_q8_ok == 0, f"Expected cascade3-g2-q8 220 t/s PASS: {[c for c in rep_q8_ok['checks'] if not c['passed']]}"
+        assert "CONCESSION G2-W4" in rep_q8_ok["roofline"].get("moe_roofline_note", "")
+        assert any(
+            c["name"] == "legacy.linux_2x.decode_tps" and "G2-N1" in c["detail"] for c in rep_q8_ok["checks"]
+        )
+
+        bb_c3_q8_slow = td / "bb_c3_q8_slow.json"
+        _make_synthetic_bb_json(
+            bb_c3_q8_slow, decode_tps=210.0, step_ms=13.8, ttft_ms=68.0,
+            prefill_by_depth={2048: 6300.0, 8192: 6700.0, 16384: 6900.0, 32768: 6500.0},
+        )
+        rc_q8_fail, rep_q8_fail = run_gate({"preset": "cascade3-g2-q8", "bb_linux_2x": str(bb_c3_q8_slow)})
+        assert rc_q8_fail == 1 and any(
+            c["name"] == "legacy.linux_2x.decode_tps" and not c["passed"] for c in rep_q8_fail["checks"]
+        ), f"Expected cascade3-g2-q8 210 t/s FAIL vs 218.1 legacy Q8_0: {rep_q8_fail['checks']}"
 
     print(
         "[check_roofline_gate] self-test PASS "

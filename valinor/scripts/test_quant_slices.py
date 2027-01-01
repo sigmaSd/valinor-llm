@@ -554,7 +554,62 @@ def run_engine_capture(
     }
 
 
-def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float]:
+def infer_quant_tier_name(quant_name: str, bpw: float, has_fallback: bool = False) -> str:
+    """Infer bitrate tier from quant_name when fallback_qtype inflates effective BPW (or for Q4_1/Q4_K),
+    falling back to BPW thresholds for mixed/unknown recipes."""
+    q_up = quant_name.upper()
+    if q_up in ("BF16", "F16"):
+        return "native16"
+    if q_up == "FP8":
+        return "fp8"
+    if not q_up.startswith("MIX-"):
+        if q_up.startswith(("Q8_", "IQ8_")):
+            return "8bit"
+        if q_up.startswith(("Q6_", "IQ6_")):
+            return "6bit"
+        if q_up.startswith(("Q5_", "IQ5_")):
+            return "5bit"
+        if q_up.startswith(("Q4_", "IQ4_")) or q_up in ("MXFP4", "NVFP4"):
+            return "4bit"
+        if q_up.startswith(("Q3_", "IQ3_")):
+            return "3bit"
+        if q_up.startswith(("Q2_", "IQ2_")):
+            return "2bit"
+        if q_up.startswith(("Q1_", "IQ1_")):
+            return "1bit"
+    if has_fallback:
+        for pref, tier in (
+            ("IQ1_", "1bit"), ("Q1_", "1bit"),
+            ("IQ2_", "2bit"), ("Q2_", "2bit"),
+            ("IQ3_", "3bit"), ("Q3_", "3bit"),
+            ("IQ4_", "4bit"), ("Q4_", "4bit"), ("MXFP4", "4bit"), ("NVFP4", "4bit"),
+            ("IQ5_", "5bit"), ("Q5_", "5bit"),
+            ("IQ6_", "6bit"), ("Q6_", "6bit"),
+            ("Q8_", "8bit"),
+        ):
+            if pref in q_up:
+                return tier
+    if bpw >= 8.0:
+        return "8bit"
+    if bpw >= 6.0:
+        return "6bit"
+    if bpw >= 5.0:
+        return "5bit"
+    if bpw >= 4.0:
+        return "4bit"
+    if bpw >= 3.0:
+        return "3bit"
+    if bpw >= 2.0:
+        return "2bit"
+    return "1bit"
+
+
+def accuracy_tier_limits(
+    quant_name: str,
+    bpw: float,
+    architecture: str = "",
+    has_fallback: bool = False,
+) -> Tuple[str, float, float]:
     """Return (tier_name, max_kl_div, min_cosine) bounds for real-weight Pass 2.
 
     Native 16-bit formats (BF16/F16) are gated directly against BF16.
@@ -563,8 +618,29 @@ def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float
     FP8 (E4M3FN, 3-bit mantissa) is placed in its own 'fp8' tier separate from 7-bit-mantissa
     integer 8-bit ('8bit' = Q8_0) so floating-point mantissa truncation doesn't invert the
     integer bitrate monotonicity ladder.
+
+    Muse 2L (default) preserves the strict CAT1-MED-2 ceilings 100% unchanged.
+    Cascade-3 3L (`nemotron_h_moe`, 1 Mamba-2 + 128-expert ReLU² MoE + 1 NoPE Attn) uses
+    independently CPU-reference-verified 3L bounds when `architecture == "nemotron_h_moe"`.
     """
-    # CAT1-MED-2: Calibrated Pass 2 KL ceilings anchored to real 36-slice measurements
+    arch_low = (architecture or "").strip().lower()
+    if arch_low == "nemotron_h_moe":
+        tier = infer_quant_tier_name(quant_name, bpw, has_fallback=has_fallback)
+        nemotron_bounds = {
+            "native16": (0.005, 0.999),
+            "fp8":      (0.05,  0.980),
+            "8bit":     (0.02,  0.997),
+            "6bit":     (0.02,  0.995),
+            "5bit":     (0.05,  0.990),
+            "4bit":     (0.10,  0.950),
+            "3bit":     (0.15,  0.940),
+            "2bit":     (0.75,  0.580),
+            "1bit":     (0.60,  0.720),
+        }
+        kl_lim, cos_lim = nemotron_bounds[tier]
+        return (tier, kl_lim, cos_lim)
+
+    # CAT1-MED-2: Calibrated Pass 2 KL ceilings anchored to real 36-slice Muse 2L measurements
     # (2x-4x safety margin above measured peaks, catching real quant bugs 5x-13x tighter).
     q_up = quant_name.upper()
     if q_up in ("BF16", "F16"):
@@ -599,9 +675,13 @@ def evaluate_pass2_slice(
     outer_is_bf16: bool,
     cmp_bf16: Dict[str, Any],
     cmp_q8: Optional[Dict[str, Any]],
+    architecture: str = "",
+    has_fallback: bool = False,
 ) -> Tuple[str, bool, str]:
     """Evaluate Pass 2 accuracy using BF16 for BF16-outer slices and Q8_0 anchor (+ BF16 sanity) for Q4_K-outer slices."""
-    tier_name, max_kl_lim, min_cos_lim = accuracy_tier_limits(quant_name, bpw)
+    tier_name, max_kl_lim, min_cos_lim = accuracy_tier_limits(
+        quant_name, bpw, architecture=architecture, has_fallback=has_fallback
+    )
     if outer_is_bf16 or cmp_q8 is None:
         ok = (
             cmp_bf16["finite"]
@@ -731,11 +811,31 @@ def run_self_test() -> int:
     cmp_q8_bad = {"finite": True, "kl_div": 0.05, "cosine": 0.995}
     _, ok_bad, _ = evaluate_pass2_slice("Q6_K", 6.5625, False, cmp_bf16_q4outer, cmp_q8_bad)
     assert not ok_bad, "Real Q6_K corruption (KL=0.05 > 0.02) must FAIL Pass 2"
-    # Verify tightened CAT1-MED-2 ceilings across 4/3/2/1-bit tiers
+    # Verify tightened CAT1-MED-2 ceilings across 4/3/2/1-bit tiers (Muse 2L default unchanged!)
     assert accuracy_tier_limits("Q4_K", 4.5)[1] <= 0.10
     assert accuracy_tier_limits("IQ3_S", 3.4)[1] <= 0.20
     assert accuracy_tier_limits("IQ2_XXS", 2.1)[1] <= 0.60
     assert accuracy_tier_limits("IQ1_M", 1.75)[1] <= 0.60
+    # Verify nemotron_h_moe fallback-inflated BPW tier inference + calibrated 3L bounds
+    assert accuracy_tier_limits("IQ1_S", 4.452, architecture="nemotron_h_moe", has_fallback=True)[0] == "1bit"
+    assert accuracy_tier_limits("IQ2_XXS", 4.460, architecture="nemotron_h_moe", has_fallback=True)[0] == "2bit"
+    assert accuracy_tier_limits("IQ3_KS", 4.480, architecture="nemotron_h_moe", has_fallback=True)[0] == "3bit"
+    assert accuracy_tier_limits("Q4_K", 5.484, architecture="nemotron_h_moe", has_fallback=True)[0] == "4bit"
+    assert accuracy_tier_limits("Q4_1", 5.000, architecture="nemotron_h_moe", has_fallback=False)[0] == "4bit"
+    t_c3, ok_c3, _ = evaluate_pass2_slice(
+        "MXFP4", 4.250, False,
+        {"finite": True, "kl_div": 0.052, "cosine": 0.959},
+        {"finite": True, "kl_div": 0.052, "cosine": 0.959},
+        architecture="nemotron_h_moe", has_fallback=False,
+    )
+    assert t_c3 == "4bit" and ok_c3
+    _, ok_c3_bad, _ = evaluate_pass2_slice(
+        "MXFP4", 4.250, False,
+        {"finite": True, "kl_div": 0.25, "cosine": 0.90},
+        {"finite": True, "kl_div": 0.25, "cosine": 0.90},
+        architecture="nemotron_h_moe", has_fallback=False,
+    )
+    assert not ok_c3_bad, "Real MXFP4 corruption on nemotron_h_moe must FAIL Pass 2"
     # 3. F-R4-WDDM-01: SustainedSpillTracker filters 2-3 tick (40-60 ms) cold-start WDDM lazy commit
     #    pulses while immediately catching any >= 4 consecutive poll (>= 80 ms) real sustained spill!
     tr_transient = SustainedSpillTracker(min_consecutive_samples=4)
@@ -792,6 +892,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_arch = str(manifest.get("architecture", "") or "")
     all_slices: List[Dict[str, Any]] = list(manifest.get("slices", []))
     if not all_slices:
         print("[test_quant_slices] ERROR: manifest contains 0 slices", file=sys.stderr)
@@ -983,8 +1084,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             anchor_ref = q8_ref if (cmp_q8 is not None and q8_ref is not None) else bf16_ref
             gen_matches = sum(1 for a, b in zip(anchor_ref.generated_tokens, v_graph.generated_tokens) if a == b)
             gen_pct = (100.0 * gen_matches / max(1, len(anchor_ref.generated_tokens)))
+            has_fallback = bool(entry.get("fallback_qtype"))
             tier_name, pass2_ok, pass2_detail = evaluate_pass2_slice(
-                qname, bpw, outer_is_bf16, cmp_bf16, cmp_q8
+                qname, bpw, outer_is_bf16, cmp_bf16, cmp_q8,
+                architecture=manifest_arch, has_fallback=has_fallback,
             )
             rec["accuracy_tier"] = tier_name
             rec["pass2_kl"] = cmp_bf16["kl_div"]

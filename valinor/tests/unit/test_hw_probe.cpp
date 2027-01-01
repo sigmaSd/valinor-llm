@@ -141,6 +141,40 @@ TEST_CASE("GPU free-for-plan heuristics across VRAM classes, busy cards, iGPUs, 
     g.vram_total_mib = 20480; g.vram_used_mib = 512; g.vram_free_mib = 19968;
     g.render_accessible = false;
     CHECK_FALSE(is_gpu_free_for_plan(g));
+
+    // CAT3-R5-L3: Preserving inaccessible renderD* nodes through apply_visible_devices_filter
+    // keeps render_accessible=false intact (with accessible GPUs ordered first for ROCm ordinals).
+    {
+        GpuDeviceInfo accessible = g;
+        accessible.device_index      = 0;
+        accessible.drm_render_minor  = 129;
+        accessible.render_accessible = true;
+        accessible.is_free           = is_gpu_free_for_plan(accessible);
+
+        GpuDeviceInfo blocked = g;
+        blocked.device_index      = 1;
+        blocked.drm_render_minor  = 128;
+        blocked.render_accessible = false;
+        blocked.is_free           = is_gpu_free_for_plan(blocked);
+
+        StubEnv env;
+        bool exp = false;
+        auto mixed = apply_visible_devices_filter({accessible, blocked}, env, exp);
+        REQUIRE(mixed.size() == 2u);
+        CHECK(mixed[0].rocm_ordinal == 0);
+        CHECK(mixed[0].render_accessible);
+        CHECK(mixed[0].is_free);
+        CHECK(mixed[1].rocm_ordinal == 1);
+        CHECK_FALSE(mixed[1].render_accessible);
+        CHECK_FALSE(mixed[1].is_free);
+        CHECK(mixed[1].drm_render_minor == 128);
+
+        // All-inaccessible LXC container preserves the KFD node so Autopilot reports LXC permissions.
+        auto all_blocked = apply_visible_devices_filter({blocked}, env, exp);
+        REQUIRE(all_blocked.size() == 1u);
+        CHECK_FALSE(all_blocked[0].render_accessible);
+        CHECK(all_blocked[0].drm_render_minor == 128);
+    }
 }
 
 TEST_CASE("HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES filtering, memd RAM clamping, and hardware signature") {

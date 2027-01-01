@@ -122,6 +122,68 @@ core::Status read_gguf_tensor_raw(
     return core::Status::Ok();
 }
 
+// Loads a selector codebook [V, R] into out_bytes as BF16 or F16 (dequantizing quantized codebooks to BF16).
+core::Status load_selector_codebook_bytes(
+    const core::GgufShardedModel& gguf,
+    const core::IFileSystem& io,
+    const core::GgufTensorInfo& info,
+    bool force_bf16,
+    bool& out_is_bf16,
+    std::vector<uint8_t>& out_bytes,
+    std::vector<uint8_t>& raw_buf) {
+    if (auto st = read_gguf_tensor_raw(gguf, io, info, raw_buf); !st.ok()) {
+        return st;
+    }
+    if (!force_bf16 &&
+        (info.quant_type == core::GgufQuantType::BF16 || info.quant_type == core::GgufQuantType::F16)) {
+        out_is_bf16 = (info.quant_type == core::GgufQuantType::BF16);
+        out_bytes   = std::move(raw_buf);
+        return core::Status::Ok();
+    }
+    if (info.n_dims < 2u || info.dims[0] == 0u || info.dims[1] == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "DFlash2: invalid selector codebook dimensions on " + info.name);
+    }
+    const kernels::QuantId qid = kernels::quant_id_from_gguf(info.quant_type);
+    if (!kernels::is_valid_quant_id(qid)) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "DFlash2: unsupported selector codebook quant type on " + info.name);
+    }
+    const uint32_t cols      = static_cast<uint32_t>(info.dims[0]);
+    const uint32_t rows      = static_cast<uint32_t>(info.dims[1]);
+    const uint32_t bs        = kernels::gguf_quant_block_size(qid);
+    const uint32_t bb        = kernels::gguf_quant_block_bytes(qid);
+    if (bs == 0u || (cols % bs) != 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "DFlash2: selector codebook inner dim not divisible by quant block size on " + info.name);
+    }
+    const size_t row_raw_bytes = static_cast<size_t>(cols / bs) * bb;
+    if (raw_buf.size() < static_cast<size_t>(rows) * row_raw_bytes) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "DFlash2: truncated selector codebook buffer on " + info.name);
+    }
+    out_is_bf16 = true;
+    out_bytes.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t));
+    auto* dst_bf16 = reinterpret_cast<uint16_t*>(out_bytes.data());
+    std::vector<float> row_f32(cols);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const auto src_row = std::span<const uint8_t>(
+            raw_buf.data() + static_cast<size_t>(r) * row_raw_bytes, row_raw_bytes);
+        if (auto st = kernels::dequantize_gguf_row_f32(qid, src_row, cols, row_f32); !st.ok()) {
+            return st;
+        }
+        uint16_t* dst_row = dst_bf16 + static_cast<size_t>(r) * cols;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            dst_row[c] = kernels::f32_to_bf16(row_f32[c]);
+        }
+    }
+    return core::Status::Ok();
+}
+
 core::Status load_norm_into_host_slab(
     const core::GgufShardedModel& gguf,
     const core::IFileSystem& io,
@@ -447,6 +509,35 @@ core::Result<DFlash2Spec> read_dflash2_spec(
     return parse_dflash2_spec_from_gguf(gguf_res.value());
 }
 
+core::Result<std::vector<int32_t>> load_draft_vocab_file(
+    const std::filesystem::path& path,
+    const core::IFileSystem* fs) {
+    core::RealFileSystem real_fs;
+    const core::IFileSystem& io = (fs != nullptr) ? *fs : real_fs;
+    auto raw_res = io.read_all(path);
+    if (!raw_res.ok()) {
+        return raw_res.status();
+    }
+    const auto& bytes = raw_res.value();
+    if (bytes.empty() || (bytes.size() % sizeof(int32_t)) != 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "load_draft_vocab_file: expected non-empty int32 array in " + path.string());
+    }
+    const size_t n = bytes.size() / sizeof(int32_t);
+    std::vector<int32_t> out(n);
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+    for (size_t i = 0u; i < n; ++i) {
+        if (out[i] < 0) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "load_draft_vocab_file: negative token ID at index " + std::to_string(i) +
+                    " in " + path.string());
+        }
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Zone 1 Pure-C++20 FP64 CPU References & GPU Kernel Dispatch Wrappers
 // ---------------------------------------------------------------------------
@@ -693,7 +784,13 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
                 local_kv_heads = std::max(local_kv_heads, rk.kv_head_count);
             }
         }
-        const uint32_t fc_align = (n_taps * H >= 256u * world_size) ? 256u : 1u;
+        uint32_t fc_align = 1u;
+        if (const auto* fc_ti = gguf.find_tensor("fc.weight")) {
+            const uint32_t bs = kernels::gguf_quant_block_size(kernels::quant_id_from_gguf(fc_ti->quant_type));
+            if (bs > 0u && (n_taps * H) >= world_size * bs) {
+                fc_align = bs;
+            }
+        }
         if (auto fs = runtime::compute_calibrated_shards(n_taps * H, fc_align, eq_w); fs.ok()) {
             local_fc_cols = 0u;
             for (const auto& sr : fs.value()) {
@@ -703,7 +800,13 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
                 }
             }
         }
-        const uint32_t ffn_align = (FFN >= 256u * world_size) ? 256u : 32u;
+        uint32_t ffn_align = 32u;
+        if (const auto* dn_ti = gguf.find_tensor("blk.0.ffn_down.weight")) {
+            const uint32_t bs = std::max<uint32_t>(32u, kernels::gguf_quant_block_size(kernels::quant_id_from_gguf(dn_ti->quant_type)));
+            if (FFN >= world_size * bs) {
+                ffn_align = bs;
+            }
+        }
         if (auto ffs = runtime::compute_calibrated_shards(FFN, ffn_align, eq_w); ffs.ok()) {
             local_ffn = 0u;
             for (const auto& sr : ffs.value()) {
@@ -1480,35 +1583,43 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     if (spec_.has_selector) {
         const auto* pi = gguf.find_tensor("selector_predecessor.weight");
         const auto* si = gguf.find_tensor("selector_successor.weight");
-        if (pi->quant_type != si->quant_type ||
-            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16)) {
-            return core::Status::Error(
-                core::ErrorCode::UnsupportedFormat,
-                "DFlash2: selector codebooks must be BF16 or F16");
+        const bool force_bf16 =
+            (pi->quant_type != si->quant_type) ||
+            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16);
+        bool pred_bf16 = true;
+        bool succ_bf16 = true;
+        std::vector<uint8_t> pred_bytes;
+        std::vector<uint8_t> succ_bytes;
+        if (auto st = load_selector_codebook_bytes(gguf, io, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
+            return st;
         }
-        codebook_is_bf16_ = (pi->quant_type == core::GgufQuantType::BF16);
-        const size_t cb_bytes = static_cast<size_t>(pi->byte_size);
+        if (auto st = load_selector_codebook_bytes(gguf, io, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
+            return st;
+        }
+        if (pred_bytes.size() != succ_bytes.size() || pred_bf16 != succ_bf16) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "DFlash2: selector predecessor/successor codebook size or dtype mismatch");
+        }
+        codebook_is_bf16_     = pred_bf16;
+        const size_t cb_bytes = pred_bytes.size();
 
         if (cfg_.selector_codebooks_in_vram) {
             auto pb = runtime::HipDeviceBuffer::allocate(cb_bytes, cfg_.device_id);
             auto sb = runtime::HipDeviceBuffer::allocate(cb_bytes, cfg_.device_id);
             if (!pb.ok()) return pb.status();
             if (!sb.ok()) return sb.status();
-            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
-            if (auto st = pb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
-            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
-            if (auto st = sb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
+            if (auto st = pb.value().copy_from_host(pred_bytes.data(), cb_bytes); !st.ok()) return st;
+            if (auto st = sb.value().copy_from_host(succ_bytes.data(), cb_bytes); !st.ok()) return st;
             pred_codebook_vram_ = std::move(pb.value());
             succ_codebook_vram_ = std::move(sb.value());
         } else {
-            auto pp = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
+            auto pp   = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
             auto sp_b = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
             if (!pp.ok()) return pp.status();
             if (!sp_b.ok()) return sp_b.status();
-            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
-            std::memcpy(pp.value().host_ptr(), raw_buf.data(), cb_bytes);
-            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
-            std::memcpy(sp_b.value().host_ptr(), raw_buf.data(), cb_bytes);
+            std::memcpy(pp.value().host_ptr(), pred_bytes.data(), cb_bytes);
+            std::memcpy(sp_b.value().host_ptr(), succ_bytes.data(), cb_bytes);
             pred_codebook_pinned_ = std::move(pp.value());
             succ_codebook_pinned_ = std::move(sp_b.value());
         }
@@ -2280,24 +2391,34 @@ core::Status DFlash2Drafter::load_tp_sharded(
     if (spec_.has_selector) {
         const auto* pi = gguf.find_tensor("selector_predecessor.weight");
         const auto* si = gguf.find_tensor("selector_successor.weight");
-        if (pi->quant_type != si->quant_type ||
-            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16)) {
-            return core::Status::Error(
-                core::ErrorCode::UnsupportedFormat,
-                "DFlash2: selector codebooks must be BF16 or F16");
+        const bool force_bf16 =
+            (pi->quant_type != si->quant_type) ||
+            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16);
+        bool pred_bf16 = true;
+        bool succ_bf16 = true;
+        std::vector<uint8_t> pred_bytes;
+        std::vector<uint8_t> succ_bytes;
+        if (auto st = load_selector_codebook_bytes(gguf, io, *pi, force_bf16, pred_bf16, pred_bytes, raw_buf); !st.ok()) {
+            return st;
         }
-        codebook_is_bf16_ = (pi->quant_type == core::GgufQuantType::BF16);
-        const size_t cb_bytes = static_cast<size_t>(pi->byte_size);
+        if (auto st = load_selector_codebook_bytes(gguf, io, *si, force_bf16, succ_bf16, succ_bytes, raw_buf); !st.ok()) {
+            return st;
+        }
+        if (pred_bytes.size() != succ_bytes.size() || pred_bf16 != succ_bf16) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "DFlash2: selector predecessor/successor codebook size or dtype mismatch");
+        }
+        codebook_is_bf16_     = pred_bf16;
+        const size_t cb_bytes = pred_bytes.size();
 
         if (cfg_.selector_codebooks_in_vram) {
             auto pb = runtime::HipDeviceBuffer::allocate(cb_bytes, tp_ranks_[0].device_id);
             auto sb = runtime::HipDeviceBuffer::allocate(cb_bytes, tp_ranks_[0].device_id);
             if (!pb.ok()) return pb.status();
             if (!sb.ok()) return sb.status();
-            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
-            if (auto st = pb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
-            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
-            if (auto st = sb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
+            if (auto st = pb.value().copy_from_host(pred_bytes.data(), cb_bytes); !st.ok()) return st;
+            if (auto st = sb.value().copy_from_host(succ_bytes.data(), cb_bytes); !st.ok()) return st;
             pred_codebook_vram_ = std::move(pb.value());
             succ_codebook_vram_ = std::move(sb.value());
         } else {
@@ -2305,10 +2426,8 @@ core::Status DFlash2Drafter::load_tp_sharded(
             auto sp_b = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
             if (!pp.ok()) return pp.status();
             if (!sp_b.ok()) return sp_b.status();
-            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
-            std::memcpy(pp.value().host_ptr(), raw_buf.data(), cb_bytes);
-            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
-            std::memcpy(sp_b.value().host_ptr(), raw_buf.data(), cb_bytes);
+            std::memcpy(pp.value().host_ptr(), pred_bytes.data(), cb_bytes);
+            std::memcpy(sp_b.value().host_ptr(), succ_bytes.data(), cb_bytes);
             pred_codebook_pinned_ = std::move(pp.value());
             succ_codebook_pinned_ = std::move(sp_b.value());
         }
@@ -5178,28 +5297,50 @@ core::Status DFlash2Drafter::restore_after_prefill(
             ws_leases[r] = std::move(wsl_res.value());
         }
 
+        auto rollback_tp_ptrs = [&](uint32_t submitted_ranks) {
+            for (uint32_t rr = 0u; rr < submitted_ranks; ++rr) {
+                if (rr == 0u) {
+                    (void)stream.synchronize();
+                } else if (tp_ranks_[rr].stream != nullptr) {
+                    (void)tp_ranks_[rr].stream->synchronize();
+                }
+            }
+            for (auto& rk : tp_ranks_) {
+                bind_tp_rank_weight_pointers(rk, nullptr);
+                bind_tp_rank_workspace_pointers(rk, nullptr);
+            }
+        };
+
         for (uint32_t r = 0u; r < tp_world_size_; ++r) {
             auto& rk = tp_ranks_[r];
-            rk.weights_lease   = std::move(w_leases[r]);
-            rk.workspace_lease = std::move(ws_leases[r]);
             const runtime::HipStream& r_strm = (r == 0u) ? stream : *rk.stream;
             auto dg = runtime::HipDeviceGuard::make(rk.device_id);
-            if (!dg.ok()) return dg.status();
+            if (!dg.ok()) {
+                rollback_tp_ptrs(r);
+                return dg.status();
+            }
             hipError_t err = hipMemcpyAsync(
-                rk.weights_lease.data(),
+                w_leases[r].data(),
                 rk.weights_shadow_pinned.host_ptr(),
                 static_cast<size_t>(rk.weights_slab_bytes),
                 hipMemcpyHostToDevice,
                 r_strm.native_handle());
             if (err != hipSuccess) {
+                rollback_tp_ptrs(r);
                 return runtime::hip_error_status(err, "DFlash2Drafter::restore_after_prefill: hipMemcpyAsync(tp)", r_strm.device_id());
             }
-            bind_tp_rank_weight_pointers(rk, rk.weights_lease.as<uint8_t>());
-            bind_tp_rank_workspace_pointers(rk, rk.workspace_lease.as<uint8_t>());
+            bind_tp_rank_weight_pointers(rk, w_leases[r].as<uint8_t>());
+            bind_tp_rank_workspace_pointers(rk, ws_leases[r].as<uint8_t>());
             if (auto st = init_tp_rank_static_tables(rk, &r_strm); !st.ok()) {
+                rollback_tp_ptrs(r + 1u);
                 return st;
             }
             rk.graph_cache.clear();
+        }
+        // Commit leases to member fields ONLY after all rank transfers & table init succeed (CAT3-R5-L1).
+        for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+            tp_ranks_[r].weights_lease   = std::move(w_leases[r]);
+            tp_ranks_[r].workspace_lease = std::move(ws_leases[r]);
         }
         ctx_len_ = 0u;
         evicted_ = false;
@@ -5220,6 +5361,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
     if (!wl_res.ok()) {
         return wl_res.status();
     }
+    runtime::DynamicLease w_lease = std::move(wl_res.value());
 
     runtime::LeaseRequest ws_req{};
     ws_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
@@ -5229,13 +5371,9 @@ core::Status DFlash2Drafter::restore_after_prefill(
     ws_req.evictable  = true;
     auto wsl_res = arena.try_lease_dynamic(ws_req);
     if (!wsl_res.ok()) {
-        wl_res.value().release();
         return wsl_res.status();
     }
-
-    weights_lease_   = std::move(wl_res.value());
-    workspace_lease_ = std::move(wsl_res.value());
-    active_arena_    = &arena;
+    runtime::DynamicLease ws_lease = std::move(wsl_res.value());
 
     // Bulk H2D async restore of repacked weights from pinned host shadow!
     {
@@ -5244,7 +5382,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
             return guard.status();
         }
         hipError_t err = hipMemcpyAsync(
-            weights_lease_.data(),
+            w_lease.data(),
             weights_shadow_pinned_.host_ptr(),
             static_cast<size_t>(weights_slab_bytes_),
             hipMemcpyHostToDevice,
@@ -5254,11 +5392,18 @@ core::Status DFlash2Drafter::restore_after_prefill(
         }
     }
 
-    bind_weight_pointers(weights_lease_.as<uint8_t>());
-    bind_workspace_pointers(workspace_lease_.as<uint8_t>());
+    bind_weight_pointers(w_lease.as<uint8_t>());
+    bind_workspace_pointers(ws_lease.as<uint8_t>());
     if (auto st = init_workspace_static_tables(&stream); !st.ok()) {
+        (void)stream.synchronize();
+        bind_weight_pointers(nullptr);
+        bind_workspace_pointers(nullptr);
         return st;
     }
+    // Commit leases and arena ONLY after all H2D transfers & table init succeed (CAT3-R5-L1).
+    weights_lease_   = std::move(w_lease);
+    workspace_lease_ = std::move(ws_lease);
+    active_arena_    = &arena;
     graph_cache_.clear();
     ctx_len_ = 0u;
     evicted_ = false;

@@ -1,4 +1,5 @@
 #include "valinor-autopilot.h"
+#include "valinor-kv-estimate.h"
 #include "../src/llama-memd-proto.h"
 
 #include "ggml-backend.h"
@@ -412,41 +413,7 @@ static std::string discover_nemochonk_vocab_path(const std::string & model_path,
 
 // Estimate KV cache size per GPU (MiB) at q8_0 K / q4_0 V for Valinor models.
 static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp, bool host_sparse = false) {
-    // Empirically measured on RX 9070 XT (1x) & CT121 2x RX 7900 XT (TP=2) at 262K/512K/1M, ctk=q8_0, ctv=q4_0:
-    //   NemoChonk (8 MQA layers, 1 KV head replicated per rank + GDN + indexer):
-    //     262K: 832 MiB sparse KV + 302 MiB indexer/GDN = 1134 MiB/GPU (both 1x and TP=2)
-    //   Qwen4-35B (10 QSA layers, 2 KV heads split in TP=2 + 30 GDN + indexer):
-    //     262K: 2080 MiB sparse KV (1040/rank TP=2) + 743 MiB indexer/GDN
-    //   Qwen3.8-125B (12 QSA layers, 2 KV heads split in TP=2 + 36 GDN + indexer):
-    //     262K: ~2496 MiB sparse KV (~1248/rank TP=2) + ~890 MiB indexer/GDN
-    const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
-    if (model.arch == "nemochonk") {
-        if (host_sparse) {
-            return 302.0 * ctx_scale;
-        }
-        return 1134.0 * ctx_scale;
-    }
-    if (model.arch == "muse-glimmer") {
-        // 13 full-attn + 39 SWA(2048) layers, 2 KV heads (1/rank in TP=2), head_dim=128 at q8_0/q4_0
-        return (use_tp ? 768.0 : 1480.0) * ctx_scale + (use_tp ? 24.0 : 48.0);
-    }
-    if (model.arch == "nemotron_h_moe") {
-        // 6 dense NoPE GQA-2 attention layers (2 KV heads, 1/rank in TP=2, head_dim=128 at q8_0/q4_0)
-        // + 23 Mamba-2 SSM layers (~92 MiB total state, ~46 MiB/rank in TP=2).
-        // Empirically measured on RX 9070 XT: 126 MiB @ 32K ctx (~34 MiB KV + ~92 MiB SSM), ~362 MiB @ 262K ctx.
-        return (use_tp ? 135.0 : 270.0) * ctx_scale + (use_tp ? 46.0 : 92.0);
-    }
-    if (model.arch == "hy_v4_flash") {
-        // 12 sparse MLA layers (1 latent KV head=576, replicated per rank in TP=2) + 12 k-pool indexer layers (256 dims) + 30 SWA-512 layers
-        return 2780.0 * ctx_scale + 80.0;
-    }
-    const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
-    const double idx_gdn_mib = is_qwen38 ? 890.0 : 743.0;
-    const double sparse_1x   = is_qwen38 ? 2496.0 : 2080.0;
-    if (host_sparse) {
-        return idx_gdn_mib * ctx_scale;
-    }
-    return (idx_gdn_mib + (use_tp ? sparse_1x * 0.5 : sparse_1x)) * ctx_scale;
+    return valinor_kv_rank_mib(model.arch, model.expert_count, n_ctx, use_tp, host_sparse);
 }
 
 // Estimate total host RAM (MiB) consumed by GPU-mapped sparse K/V across all ranks when --kv-host-sparse is active.
@@ -492,26 +459,7 @@ static double estimate_single_gpu_kv_mib(
     const double def_v    = default_q8_q8 ? (34.0 / 32.0) : (18.0 / 32.0);
     const double eff_k    = ov.ctk_explicit ? kv_cache_type_bytes_per_elem(ov.ctk_value, def_k) : def_k;
     const double eff_v    = ov.ctv_explicit ? kv_cache_type_bytes_per_elem(ov.ctv_value, def_v) : def_v;
-    const double kv_ratio = (eff_k + eff_v) / (34.0 / 32.0 + 18.0 / 32.0);
-    const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
-    const double par_rec   = (double) std::max<int32_t>(1, eff_par);
-
-    if (model.arch == "nemochonk") {
-        const double gdn_idx   = 302.0 * ctx_scale + (par_rec - 1.0) * 64.0;
-        const double sparse_kv = host_sparse ? 0.0 : (832.0 * ctx_scale * kv_ratio);
-        return gdn_idx + sparse_kv;
-    }
-    if (model.arch == "nemotron_h_moe") {
-        return 270.0 * ctx_scale * kv_ratio + 92.0 * par_rec;
-    }
-    if (model.arch == "hy_v4_flash") {
-        const double k_ratio = eff_k / (34.0 / 32.0);
-        return 2780.0 * ctx_scale * k_ratio + 80.0 * par_rec;
-    }
-    const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
-    const double idx_gdn   = (is_qwen38 ? 890.0 : 743.0) * ctx_scale + (par_rec - 1.0) * 64.0;
-    const double sparse_kv = host_sparse ? 0.0 : ((is_qwen38 ? 2496.0 : 2080.0) * ctx_scale * kv_ratio);
-    return idx_gdn + sparse_kv;
+    return valinor_kv_rank_mib(model.arch, model.expert_count, n_ctx, /*use_tp=*/false, host_sparse, eff_k, eff_v, eff_par);
 }
 
 static double estimate_single_gpu_moe_scratch_mib(int32_t n_ubatch, bool has_dflash_taps) {

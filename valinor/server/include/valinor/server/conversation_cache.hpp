@@ -66,6 +66,8 @@ struct ConversationCacheConfig {
     uint32_t              prompt_learn_min_hits    = 2u;
     uint32_t              prompt_learn_max_pinned  = 8u;
     size_t                prompt_learn_history_cap = 64u;
+    size_t                prompt_learn_max_lora_namespaces = 64u;
+    size_t                prompt_learn_max_unpinned_records = 256u;
 };
 
 struct ConversationCacheStats {
@@ -145,7 +147,8 @@ public:
     [[nodiscard]] std::optional<RestoredPrefix> lookup_best(
         std::span<const int32_t> query_tokens,
         uint32_t min_usable_tokens,
-        uint32_t swa_window);
+        uint32_t swa_window,
+        uint64_t lora_fingerprint = 0ull);
 
     [[nodiscard]] bool has_key(const std::string& key_hex) const;
     [[nodiscard]] bool is_key_pinned(const std::string& key_hex) const;
@@ -229,7 +232,8 @@ public:
 
     [[nodiscard]] std::optional<RestoredPrefix> lookup_and_load(
         std::span<const int32_t> query_tokens,
-        uint32_t min_usable_tokens);
+        uint32_t min_usable_tokens,
+        uint64_t lora_fingerprint = 0ull);
 
     [[nodiscard]] core::Result<engine::kv::KvPrefixSnapshot> load_by_key(
         const std::string& key_hex,
@@ -259,6 +263,7 @@ private:
         std::string           key_hex;
         std::filesystem::path path;
         std::vector<int32_t>  tokens;
+        uint64_t              lora_fingerprint      = 0ull;
         uint32_t              swa_start_logical_blk = 0u;
         uint32_t              num_full_blocks       = 0u;
         uint32_t              num_swa_blocks        = 0u;
@@ -318,18 +323,21 @@ private:
 //   - Preserves records across models & restarts; atomic JSON persistence
 // ---------------------------------------------------------------------------
 struct PromptLearnerConfig {
-    bool                  enabled     = true;
+    bool                  enabled             = true;
     std::filesystem::path store_path;
-    uint32_t              min_tokens  = 256u;
-    uint32_t              min_hits    = 2u;
-    uint32_t              max_pinned  = 8u;
-    size_t                history_cap = 64u;
+    uint32_t              min_tokens          = 256u;
+    uint32_t              min_hits            = 2u;
+    uint32_t              max_pinned          = 8u;
+    size_t                history_cap         = 64u;
+    size_t                max_lora_namespaces = 64u;
+    size_t                max_unpinned_records = 256u;
 };
 
 struct LearnedPrefixRecord {
     std::string          prefix_key_hex;
     std::string          model_fingerprint;
     std::string          fingerprint_hash;
+    uint64_t             lora_fingerprint = 0ull;
     std::vector<int32_t> tokens;
     uint32_t             token_count = 0u;
     uint32_t             hit_count   = 0u;
@@ -343,6 +351,7 @@ struct PromptLearnDecision {
     bool                                                 matched_pinned_prefix = false;
     std::string                                          prefix_key_hex;
     std::vector<std::pair<std::string, std::vector<int32_t>>> unpinned_evictions;
+    std::vector<uint64_t>                                unpinned_eviction_lora_fingerprints;
 };
 
 class SystemPromptLearner {
@@ -359,7 +368,8 @@ public:
 
     [[nodiscard]] PromptLearnDecision observe_prompt(
         std::span<const int32_t> prompt_tokens,
-        bool explicit_ephemeral_hint = false);
+        bool explicit_ephemeral_hint = false,
+        uint64_t lora_fingerprint = 0ull);
 
     [[nodiscard]] std::vector<LearnedPrefixRecord> pinned_records_for_current_model() const;
     [[nodiscard]] core::Status                     save() const;
@@ -369,11 +379,21 @@ public:
     [[nodiscard]] uint64_t pinned_count() const noexcept;
     [[nodiscard]] uint64_t hits_total() const noexcept;
     [[nodiscard]] uint64_t tracked_count() const noexcept;
+    [[nodiscard]] size_t   lora_namespace_count() const noexcept;
+    [[nodiscard]] size_t   unpinned_count() const noexcept;
 
 private:
+    struct LoraHistoryBucket {
+        std::deque<std::vector<int32_t>> prompts;
+        uint64_t                         last_tick = 0u;
+    };
+
     void enforce_max_pinned_locked(
         const std::string& protect_key,
-        std::vector<std::pair<std::string, std::vector<int32_t>>>& out_unpinned);
+        std::vector<std::pair<std::string, std::vector<int32_t>>>& out_unpinned,
+        std::vector<uint64_t>& out_unpinned_lora_fps);
+    void enforce_max_lora_namespaces_locked(uint64_t protect_lora_fp);
+    bool enforce_max_unpinned_locked(const std::string& protect_key);
     [[nodiscard]] core::Status save_locked() const;
     [[nodiscard]] int64_t      now_epoch_s() const;
 
@@ -383,9 +403,10 @@ private:
     std::string                                          fp_hash_;
 
     mutable std::mutex                                   mu_;
-    std::deque<std::vector<int32_t>>                     recent_prompts_;
-    std::unordered_map<std::string, LearnedPrefixRecord> records_;       // Current model/fp records
-    std::vector<LearnedPrefixRecord>                     other_records_; // Preserved records from other models
+    std::unordered_map<uint64_t, LoraHistoryBucket>      recent_prompts_by_lora_;
+    uint64_t                                             observe_tick_ = 0u;
+    std::unordered_map<std::string, LearnedPrefixRecord> records_;       // Current model/fp records (base + LoRA)
+    std::vector<LearnedPrefixRecord>                               other_records_; // Preserved records from other models
     uint64_t                                             hits_total_  = 0u;
     mutable bool                                         dirty_       = false;
     mutable int64_t                                      last_save_s_ = 0;
@@ -419,22 +440,29 @@ public:
     // Startup Pre-Warm: restores pinned learned prefixes matching loaded model into RAM + VRAM.
     [[nodiscard]] uint32_t prewarm_learned_prefixes(engine::IModelRunner& runner);
 
-    // Queries Tier 2 (RAM) then Tier 3 (Disk) for a prefix strictly longer than `min_usable_tokens`.
+    // Queries Tier 2 (RAM) then Tier 3 (Disk) for a prefix strictly longer than `min_usable_tokens`
+    // matching `lora_fingerprint` (0ull = base model, non-zero = active LoRA configuration).
     [[nodiscard]] std::optional<RestoredPrefix> lookup_best_prefix(
         std::span<const int32_t> query_tokens,
-        uint32_t min_usable_tokens);
+        uint32_t min_usable_tokens,
+        uint64_t lora_fingerprint = 0ull);
 
     // Parks a KV prefix snapshot into RAM (if enabled), replacing superseded same-conversation
     // ancestors in-place. Writes to Disk ONLY on pinned promotion (once), genuine RAM eviction,
     // or disk-only mode (ram_budget_bytes == 0).
     void park_snapshot(engine::kv::KvPrefixSnapshot snap, bool pinned);
 
-    [[nodiscard]] bool has_exact_prefix(std::span<const int32_t> block_aligned_tokens) const;
-    [[nodiscard]] bool has_pinned_prefix(std::span<const int32_t> block_aligned_tokens) const;
+    [[nodiscard]] bool has_exact_prefix(
+        std::span<const int32_t> block_aligned_tokens,
+        uint64_t lora_fingerprint = 0ull) const;
+    [[nodiscard]] bool has_pinned_prefix(
+        std::span<const int32_t> block_aligned_tokens,
+        uint64_t lora_fingerprint = 0ull) const;
 
     [[nodiscard]] PromptLearnDecision observe_prompt(
         std::span<const int32_t> prompt_tokens,
-        bool explicit_ephemeral_hint = false);
+        bool explicit_ephemeral_hint = false,
+        uint64_t lora_fingerprint = 0ull);
 
     void unpin_prefix_key(const std::string& key_hex);
 

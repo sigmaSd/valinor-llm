@@ -101,6 +101,9 @@ struct TraitF16 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t c8 = 0; c8 < 32u; ++c8) {
+            if (k_tile_base + c8 * 8u >= K) {
+                break;
+            }
             const uint4 raw = slab[c8 * 32u + lane];
             _Float16 w[8];
             __builtin_memcpy(w, &raw, 16u);

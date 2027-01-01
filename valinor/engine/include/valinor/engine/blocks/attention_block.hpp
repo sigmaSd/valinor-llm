@@ -94,6 +94,10 @@ struct AttentionForwardInputs {
     const kernels::GemmPeerPushQ8*  peer_push_q8  = nullptr; // Optional fused W_o epilogue Q8 BAR1 push (lora_hook == nullptr)
     const uint8_t*                  x_fp8_prequant  = nullptr; // Optional pre-quantized [T, H] OCP FP8 (fused from preceding k_m_turn)
     const float*                    sx_tok_prequant = nullptr; // Optional [T] per-token FP8 scale paired with x_fp8_prequant
+    const void*                     far_k_pool_dev  = nullptr; // Optional Elastic KV far-tier K pool (nullptr = disabled, 0 overhead)
+    const void*                     far_v_pool_dev  = nullptr; // Optional Elastic KV far-tier V pool (nullptr = disabled, 0 overhead)
+    kernels::KvDtype                far_k_dtype     = kernels::KvDtype::Q6;
+    kernels::KvDtype                far_v_dtype     = kernels::KvDtype::Q4;
 };
 
 struct AttentionBatchedForwardInputs {
@@ -109,6 +113,10 @@ struct AttentionBatchedForwardInputs {
     ILoRAHook*                      lora_hook           = nullptr;
     bench::RooflineProfiler*        profiler            = nullptr;
     const kernels::GemmPeerPushF16* peer_push_f16       = nullptr;
+    const void*                     far_k_pool_dev      = nullptr; // Optional Elastic KV far-tier K pool (nullptr = disabled, 0 overhead)
+    const void*                     far_v_pool_dev      = nullptr; // Optional Elastic KV far-tier V pool (nullptr = disabled, 0 overhead)
+    kernels::KvDtype                far_k_dtype         = kernels::KvDtype::Q6;
+    kernels::KvDtype                far_v_dtype         = kernels::KvDtype::Q4;
 };
 
 class AttentionBlock {
@@ -121,8 +129,8 @@ public:
 
     // Pure-C++ Zone 1 scratch size helpers.
     [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override = 0) const noexcept;
-    [[nodiscard]] size_t required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv) const noexcept;
-    [[nodiscard]] size_t required_fa2_batched_scratch_bytes(uint32_t B, uint32_t max_n_kv) const noexcept;
+    [[nodiscard]] size_t required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv, bool elastic_kv = false) const noexcept;
+    [[nodiscard]] size_t required_fa2_batched_scratch_bytes(uint32_t B, uint32_t max_n_kv, bool elastic_kv = false) const noexcept;
 
     // Executes local per-rank attention (QKVG -> qkv_prep -> PagedFA2 -> W_o -> optional LoRA).
     [[nodiscard]] core::Status forward_local(

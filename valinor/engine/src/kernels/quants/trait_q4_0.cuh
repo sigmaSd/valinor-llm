@@ -139,6 +139,9 @@ struct TraitQ4_0 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const uint4 qs = payload[sb * 32u + lane];
             const float d  = get_sb_scale(h, sb);
             const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};

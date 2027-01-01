@@ -55,6 +55,7 @@ struct server_http_req {
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
     const std::function<bool()> & should_stop;
     std::string remote_addr; // TCP peer address (for Valinor monitor client attribution)
+    std::string api_key_name; // name of the API key used (from --api-key-file comments), never the key itself
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);

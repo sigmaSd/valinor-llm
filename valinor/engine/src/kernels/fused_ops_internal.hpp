@@ -89,6 +89,12 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const LoopIterConditionParams& params);
 
+[[nodiscard]] core::Status hip_launch_swiglu_mul_f16(
+    const runtime::HipStream& stream,
+    void* gate_inout_f16,
+    const void* up_f16,
+    uint64_t count);
+
 [[nodiscard]] core::Status hip_preload_fused_ops_module(const runtime::HipStream& stream);
 
 #endif

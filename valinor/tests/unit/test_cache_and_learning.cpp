@@ -2737,3 +2737,316 @@ TEST_CASE("Track 1 Issues #7a, #7b & #8: Tiered Zero-SSD-Storm Lifecycle, Ancest
         std::filesystem::remove_all(dir, ec);
     }
 }
+
+TEST_CASE("WP 2.2B Hybrid .valkv Recurrent State (VALREC01) Serialization, Streaming Verify & Error Branches") {
+    const auto fp = make_test_fp(2u, 0u, valinor::engine::kernels::KvDtype::Q8, valinor::engine::kernels::KvDtype::Q4, "cascade3-hybrid");
+    auto snap = make_test_snap(fp, make_token_vec(200, 64u), 2048u, 0u, 0u);
+    snap.rank_recurrent_payloads.resize(2u);
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        snap.rank_recurrent_payloads[r].resize(128u + r * 32u);
+        for (size_t i = 0u; i < snap.rank_recurrent_payloads[r].size(); ++i) {
+            snap.rank_recurrent_payloads[r][i] = static_cast<uint8_t>((i * 19u + r * 53u + 7u) & 0xFFu);
+        }
+    }
+    REQUIRE(snap.validate().ok());
+    CHECK(snap.payload_bytes() == 2u * 2048u + 128u + 160u);
+
+    auto bin_r = serialize_valkv(snap, /*pinned=*/true, /*last_access=*/1770001234LL);
+    REQUIRE(bin_r.ok());
+    const auto& bin = bin_r.value();
+
+    ValkvHeaderInfo hdr{};
+    auto dec = deserialize_valkv(bin, &fp, &hdr);
+    REQUIRE(dec.ok());
+    CHECK(hdr.pinned);
+    CHECK(hdr.has_recurrent_state);
+    REQUIRE(hdr.rank_recurrent_payload_sizes.size() == 2u);
+    CHECK(hdr.rank_recurrent_payload_sizes[0] == 128u);
+    CHECK(hdr.rank_recurrent_payload_sizes[1] == 160u);
+    CHECK(dec.value().rank_payloads == snap.rank_payloads);
+    CHECK(dec.value().rank_recurrent_payloads == snap.rank_recurrent_payloads);
+
+    // File streaming verification & read round-trip
+    {
+        const auto dir  = make_clean_temp_dir("valkv_hybrid_rec");
+        const auto path = dir / "hybrid.valkv";
+        RealFileSystem fs;
+        REQUIRE(fs.write_all(path, bin).ok());
+        auto vf = verify_valkv_file(path, &fp);
+        REQUIRE(vf.ok());
+        CHECK(vf.value().has_recurrent_state);
+        CHECK(vf.value().rank_recurrent_payload_sizes == hdr.rank_recurrent_payload_sizes);
+        auto rf = read_valkv_file(path, &fp);
+        REQUIRE(rf.ok());
+        CHECK(rf.value().rank_recurrent_payloads == snap.rank_recurrent_payloads);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Validation & corruption error branches
+    {
+        KvPrefixSnapshot bad = snap;
+        bad.rank_recurrent_payloads.pop_back(); // size != world_size
+        CHECK_FALSE(bad.validate().ok());
+
+        // Flip a byte inside recurrent payload -> SHA-256 mismatch
+        auto corrupt_rec = bin;
+        corrupt_rec.back() ^= 0x3Cu;
+        CHECK(deserialize_valkv(corrupt_rec, &fp).error_code() == ErrorCode::CorruptFormat);
+    }
+}
+
+TEST_CASE("WP2.3B: LoRA-keyed KvCacheFingerprint, .valkv round-trip, RAM/Disk/Learner isolation") {
+    const auto dir = make_clean_temp_dir("wp23b_lora_cache");
+    const auto base_fp = make_test_fp(1u, 0u);
+    auto fp_a = base_fp;
+    fp_a.lora_fingerprint = 0x1122334455667788ULL;
+    auto fp_b = base_fp;
+    fp_b.lora_fingerprint = 0xAABBCCDDEEFF0011ULL;
+
+    CHECK(base_fp.matches_base_layout(fp_a));
+    CHECK(fp_a.matches_base_layout(fp_b));
+    CHECK(base_fp != fp_a);
+    CHECK(base_fp.fingerprint_hash() != fp_a.fingerprint_hash());
+    CHECK(fp_a.fingerprint_hash() != fp_b.fingerprint_hash());
+    {
+        auto diff_arch = base_fp;
+        diff_arch.architecture = "other";
+        CHECK_FALSE(base_fp.matches_base_layout(diff_arch));
+    }
+
+    const auto toks = make_token_vec(700, 64u);
+    const auto snap_base = make_test_snap(base_fp, toks, 128u);
+    const auto snap_a    = make_test_snap(fp_a, toks, 128u);
+    const auto snap_b    = make_test_snap(fp_b, toks, 128u);
+    CHECK(snap_base.prefix_key_hex() != snap_a.prefix_key_hex());
+    CHECK(snap_a.prefix_key_hex() != snap_b.prefix_key_hex());
+
+    // 1. .valkv binary serialization preserves legacy flag=0 for base & flag bit 2 for LoRA
+    {
+        auto b_base = serialize_valkv(snap_base, false, 1770001000LL);
+        auto b_a    = serialize_valkv(snap_a, true, 1770001001LL);
+        REQUIRE(b_base.ok());
+        REQUIRE(b_a.ok());
+        CHECK(b_a.value().size() == b_base.value().size() + 8u);
+
+        ValkvHeaderInfo hb{}, ha{};
+        auto dec_base = deserialize_valkv(b_base.value(), &base_fp, &hb);
+        auto dec_a    = deserialize_valkv(b_a.value(), &fp_a, &ha);
+        REQUIRE(dec_base.ok());
+        REQUIRE(dec_a.ok());
+        CHECK(hb.fingerprint.lora_fingerprint == 0ull);
+        CHECK(ha.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+        CHECK(dec_a.value().fingerprint == fp_a);
+
+        // Cross-LoRA fingerprint mismatch rejected cleanly
+        CHECK(deserialize_valkv(b_a.value(), &base_fp).error_code() == ErrorCode::InvalidArgument);
+        CHECK(deserialize_valkv(b_a.value(), &fp_b).error_code() == ErrorCode::InvalidArgument);
+
+        // Corrupt header: kValkvFlagHasLoraFingerprint set with 0 lora_fingerprint rejected
+        auto bad_lora = b_a.value();
+        const uint32_t hdr_bytes =
+            static_cast<uint32_t>(bad_lora[12]) | (static_cast<uint32_t>(bad_lora[13]) << 8u) |
+            (static_cast<uint32_t>(bad_lora[14]) << 16u) | (static_cast<uint32_t>(bad_lora[15]) << 24u);
+        for (size_t i = 0u; i < 8u; ++i) {
+            bad_lora[hdr_bytes - 8u + i] = 0u;
+        }
+        const uint32_t c0 = crc32_ieee(std::span<const uint8_t>(bad_lora.data(), 28u), 0u);
+        const uint32_t c1 = crc32_ieee(std::span<const uint8_t>(bad_lora.data() + 32u, hdr_bytes - 32u), c0);
+        bad_lora[28] = static_cast<uint8_t>(c1 & 0xFFu);
+        bad_lora[29] = static_cast<uint8_t>((c1 >> 8u) & 0xFFu);
+        bad_lora[30] = static_cast<uint8_t>((c1 >> 16u) & 0xFFu);
+        bad_lora[31] = static_cast<uint8_t>((c1 >> 24u) & 0xFFu);
+        CHECK(parse_valkv_header(bad_lora, bad_lora.size()).error_code() == ErrorCode::CorruptFormat);
+    }
+
+    // 2. RamKvCachePool isolation & same-fingerprint-only ancestor replacement
+    {
+        RamKvCachePool pool(1024ull * 1024ull);
+        const auto short_toks = make_token_vec(700, 32u);
+        const auto long_toks  = make_token_vec(700, 64u);
+        const auto query_toks = make_token_vec(700, 80u);
+
+        REQUIRE(pool.put(make_test_snap(base_fp, short_toks, 128u), false));
+        REQUIRE(pool.put(make_test_snap(fp_a, long_toks, 128u), false));
+        // LoRA-A long snapshot MUST NOT replace Base short ancestor!
+        CHECK(pool.entry_count() == 2u);
+
+        auto hit_base = pool.lookup_best(query_toks, 0u, 0u, 0ull);
+        REQUIRE(hit_base.has_value());
+        CHECK(hit_base->usable_tokens == 32u);
+        CHECK(hit_base->snapshot.fingerprint.lora_fingerprint == 0ull);
+
+        auto hit_a = pool.lookup_best(query_toks, 0u, 0u, fp_a.lora_fingerprint);
+        REQUIRE(hit_a.has_value());
+        CHECK(hit_a->usable_tokens == 64u);
+        CHECK(hit_a->snapshot.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+
+        CHECK_FALSE(pool.lookup_best(query_toks, 0u, 0u, fp_b.lora_fingerprint).has_value());
+    }
+
+    // 3. ConversationCacheManager (RAM + Disk + PromptLearner) restart & cross-LoRA isolation
+    {
+        FakeClock clk;
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = 16ull * 1024ull * 1024ull;
+        ccfg.disk_enabled            = true;
+        ccfg.disk_budget_bytes       = 32ull * 1024ull * 1024ull;
+        ccfg.disk_dir                = dir / "kv";
+        ccfg.prompt_learn_enabled    = true;
+        ccfg.learned_prefixes_path   = dir / "learned.json";
+        ccfg.prompt_learn_min_tokens = 32u;
+        ccfg.prompt_learn_min_hits   = 2u;
+        ccfg.prompt_learn_max_pinned = 4u;
+
+        const auto p_base_1 = make_token_vec(800, 48u);
+        const auto p_a_1    = make_token_vec(800, 48u); // identical tokens, different LoRA!
+        const auto q_toks   = make_token_vec(800, 64u);
+
+        {
+            ConversationCacheManager mgr(ccfg, &clk);
+            REQUIRE(mgr.initialize(base_fp).ok());
+            mgr.start();
+
+            // Observe prompt twice under Base -> promotes under Base only (NOT LoRA-A!)
+            auto d_b1 = mgr.observe_prompt(p_base_1, false, 0ull);
+            CHECK_FALSE(d_b1.should_promote_pin);
+            auto d_a1 = mgr.observe_prompt(p_a_1, false, fp_a.lora_fingerprint);
+            CHECK_FALSE(d_a1.should_promote_pin); // Isolated recent_prompts ring!
+
+            auto d_a2 = mgr.observe_prompt(p_a_1, false, fp_a.lora_fingerprint);
+            CHECK(d_a2.should_promote_pin);
+            CHECK(d_a2.promote_prefix_tokens == 48u);
+
+            // Park snapshots under Base and LoRA-A
+            mgr.park_snapshot(make_test_snap(base_fp, p_base_1, 128u), false);
+            mgr.park_snapshot(make_test_snap(fp_a, p_a_1, 128u), true);
+            CHECK(mgr.has_exact_prefix(p_base_1, 0ull));
+            CHECK_FALSE(mgr.has_pinned_prefix(p_base_1, 0ull));
+            CHECK(mgr.has_pinned_prefix(p_a_1, fp_a.lora_fingerprint));
+            CHECK_FALSE(mgr.has_exact_prefix(p_a_1, fp_b.lora_fingerprint));
+
+            REQUIRE(mgr.flush_to_disk(5000u));
+            mgr.stop();
+        }
+
+        // Restart from disk: BOTH base and LoRA-A .valkv files MUST survive and remain isolated!
+        {
+            ConversationCacheConfig ccfg_disk_only = ccfg;
+            ccfg_disk_only.ram_budget_bytes = 0u;
+            ConversationCacheManager mgr2(ccfg_disk_only, &clk);
+            REQUIRE(mgr2.initialize(base_fp).ok());
+            CHECK(mgr2.stats().disk_entries == 2u);
+            CHECK(mgr2.stats().disk_incompatible_skipped_total == 0u);
+            CHECK(mgr2.stats().learned_prefixes_pinned == 1u);
+
+            auto hit_base = mgr2.lookup_best_prefix(q_toks, 0u, 0ull);
+            REQUIRE(hit_base.has_value());
+            CHECK(hit_base->snapshot.fingerprint.lora_fingerprint == 0ull);
+
+            auto hit_a = mgr2.lookup_best_prefix(q_toks, 0u, fp_a.lora_fingerprint);
+            REQUIRE(hit_a.has_value());
+            CHECK(hit_a->snapshot.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+            CHECK(hit_a->pinned);
+
+            CHECK_FALSE(mgr2.lookup_best_prefix(q_toks, 0u, fp_b.lora_fingerprint).has_value());
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("CAT3-R5-M4 (L2): SystemPromptLearner bounds recent_prompts_by_lora_ namespaces & unpinned records_") {
+    const auto dir        = make_clean_temp_dir("cat3_r5_m4_learner_caps");
+    const auto store_path = dir / "learned-prefixes.json";
+
+    FakeClock clk;
+    const auto fp = make_test_fp(
+        1u, 0u, valinor::engine::kernels::KvDtype::Q8, valinor::engine::kernels::KvDtype::Q4, "m_l2_caps");
+
+    // 1. Cap recent_prompts_by_lora_ outer map (default 64, custom cap 8) preserving base (0ull) namespace
+    {
+        PromptLearnerConfig lcfg{};
+        lcfg.enabled              = true;
+        lcfg.store_path           = store_path;
+        lcfg.min_tokens           = 32u;
+        lcfg.min_hits             = 3u;
+        lcfg.max_pinned           = 4u;
+        lcfg.history_cap          = 8u;
+        lcfg.max_lora_namespaces  = 8u;
+        lcfg.max_unpinned_records = 12u;
+
+        SystemPromptLearner learner(lcfg, &clk);
+        REQUIRE(learner.load(fp).ok());
+
+        // Seed base (0ull) namespace first, then flood 40 unique LoRA fingerprints.
+        const auto base_prompt = make_token_vec(100, 32u);
+        (void)learner.observe_prompt(base_prompt, /*explicit_ephemeral_hint=*/false, /*lora_fingerprint=*/0ull);
+        for (uint64_t lfp = 1ull; lfp <= 40ull; ++lfp) {
+            clk.advance_sec(1);
+            const auto p = make_token_vec(static_cast<int32_t>(1000 + lfp * 100), 32u);
+            (void)learner.observe_prompt(p, false, lfp);
+            CHECK(learner.lora_namespace_count() <= 8u);
+        }
+        CHECK(learner.lora_namespace_count() == 8u);
+
+        // Base (0ull) namespace MUST still have its history intact -> second base prompt discovers LCP!
+        const auto d_base2 = learner.observe_prompt(base_prompt, false, 0ull);
+        CHECK(learner.tracked_count() >= 1u);
+        (void)d_base2;
+
+        // 2. Cap unpinned entries in records_ (evict lowest-hit / oldest unpinned, NEVER pinned!)
+        // Promote 2 pinned prefixes first (each observed 3 times -> hit_count >= min_hits=3)
+        for (int p = 0; p < 2; ++p) {
+            const auto sp = make_token_vec(50000 + p * 500, 32u);
+            (void)learner.observe_prompt(sp, true, 0ull);
+            clk.advance_sec(1);
+            (void)learner.observe_prompt(sp, true, 0ull);
+            clk.advance_sec(1);
+            const auto d = learner.observe_prompt(sp, true, 0ull);
+            CHECK(d.should_promote_pin);
+        }
+        CHECK(learner.pinned_count() == 2u);
+
+        // Flood 40 unique single-hit unpinned candidates via explicit_ephemeral_hint
+        for (int u = 0; u < 40; ++u) {
+            clk.advance_sec(1);
+            const auto up = make_token_vec(70000 + u * 200, 32u);
+            (void)learner.observe_prompt(up, /*explicit_ephemeral_hint=*/true, 0ull);
+            CHECK(learner.unpinned_count() <= 12u);
+            CHECK(learner.pinned_count() == 2u); // Pinned records NEVER evicted by unpinned cap!
+        }
+        CHECK(learner.unpinned_count() == 12u);
+        CHECK(learner.tracked_count() == 14u); // 2 pinned + 12 unpinned
+
+        // Persist and reload with a stricter unpinned cap (4) -> load() prunes excess unpinned records!
+        REQUIRE(learner.save().ok());
+
+        PromptLearnerConfig strict_cfg = lcfg;
+        strict_cfg.max_unpinned_records = 4u;
+        SystemPromptLearner learner2(strict_cfg, &clk);
+        REQUIRE(learner2.load(fp).ok());
+        CHECK(learner2.pinned_count() == 2u);
+        CHECK(learner2.unpinned_count() == 4u);
+        CHECK(learner2.tracked_count() == 6u);
+        CHECK(learner2.is_dirty());
+    }
+
+    // 3. Edge case: max_lora_namespaces == 1 fallback when base (0ull) + non-base coexist
+    {
+        PromptLearnerConfig tiny_cfg{};
+        tiny_cfg.enabled              = true;
+        tiny_cfg.min_tokens           = 32u;
+        tiny_cfg.max_lora_namespaces  = 1u;
+        tiny_cfg.max_unpinned_records = 2u;
+        SystemPromptLearner tiny(tiny_cfg, &clk);
+        REQUIRE(tiny.load(fp).ok());
+        (void)tiny.observe_prompt(make_token_vec(1, 32u), false, 0ull);
+        (void)tiny.observe_prompt(make_token_vec(2, 32u), false, 99ull);
+        CHECK(tiny.lora_namespace_count() == 1u);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

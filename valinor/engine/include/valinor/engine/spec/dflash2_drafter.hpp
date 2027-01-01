@@ -71,6 +71,11 @@ struct DFlash2Spec {
 [[nodiscard]] core::Result<DFlash2Spec> read_dflash2_spec(
     const std::filesystem::path& path,
     const core::IFileSystem* fs = nullptr);
+
+// Loads a raw little-endian int32_t[] draft-to-target vocabulary ID map (--spec-draft-vocab).
+[[nodiscard]] core::Result<std::vector<int32_t>> load_draft_vocab_file(
+    const std::filesystem::path& path,
+    const core::IFileSystem* fs = nullptr);
 #endif // !defined(__HIP_DEVICE_COMPILE__)
 
 // ---------------------------------------------------------------------------

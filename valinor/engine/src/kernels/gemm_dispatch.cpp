@@ -127,7 +127,7 @@ core::Status prepare_gfx12_act_fp8(
     out_x_fp8        = base;
     out_sx_tok       = reinterpret_cast<float*>(base + x_b);
     return detail::launch_quantize_act_fp8_tok(
-        stream, x_f16, out_x_fp8, out_sx_tok, T, K, is_gfx12_tiled_act_enabled());
+        stream, x_f16, out_x_fp8, out_sx_tok, T, K, is_gfx12_tiled_act_enabled() && ((K & 255u) == 0u));
 }
 #endif
 
@@ -302,11 +302,13 @@ uint32_t select_gemm_split_k(
     }
 
     const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(N) / kTileRows);
-    const uint32_t target_wgs  = (T == 1u) ? 256u : ((n_row_tiles <= 32u) ? 256u : 128u);
-    const uint32_t min_k_tiles = (T >= 2u && n_row_tiles <= 32u && n_col_tiles >= 16u) ? 2u : kMinKTilesPerSplit;
-    // For medium-N matrices (e.g. DFlash2 BF16 conv_proj rt=52, N=1664), 8-wave split_k=1 hits
-    // 692 GB/s with ZERO split-K reduce launch/scratch overhead (beating sk=13 2w by ~16%)!
-    if (T >= 2u && n_row_tiles > 32u && n_row_tiles < target_wgs && n_col_tiles >= 16u) {
+    const uint32_t target_wgs  = (n_row_tiles <= 32u) ? 256u : 128u;
+    const uint32_t min_k_tiles = (n_row_tiles <= 32u && n_col_tiles >= 16u) ? 2u : kMinKTilesPerSplit;
+    // For medium-N matrices (e.g. DFlash2 BF16 conv_proj rt=52, N=1664, and Cascade-3
+    // Mamba2 W_out / Attn W_o / shared_down rt=84, ct=8..15), split_k=1 avoids split-K
+    // reduce launch/scratch overhead, unlocks fused peer_f16 on TP=2, and keeps T=1
+    // numerically bit-exact with T=2..16 speculative verification!
+    if (n_row_tiles > 32u && n_row_tiles < target_wgs && n_col_tiles >= 8u) {
         return 1u;
     }
     if (n_row_tiles >= target_wgs || n_col_tiles < (kMinKTilesPerSplit * 2u)) {
@@ -405,7 +407,8 @@ core::Status gemm_f16_in_f32_out(
     void* scratch,
     size_t scratch_bytes,
     bool accumulate,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    bool allow_gfx12_fp8) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t split_k = 1u;
     if (auto st = validate_single_gemm_args(
@@ -420,7 +423,7 @@ core::Status gemm_f16_in_f32_out(
     if (ops == nullptr || ops->gemm_f32 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f32_out: quant not compiled");
     }
-    if (split_k == 1u && scratch != nullptr && ops->gemm_f32_gfx12_fp8 != nullptr &&
+    if (allow_gfx12_fp8 && split_k == 1u && scratch != nullptr && ops->gemm_f32_gfx12_fp8 != nullptr &&
         can_use_gfx12_native_prefill(
             W.quant, W.rows, W.cols, T, scratch_bytes,
             is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
@@ -441,7 +444,7 @@ core::Status gemm_f16_in_f32_out(
     return core::Status::Ok();
 #else
     (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
-    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override; (void)allow_gfx12_fp8;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f32_out requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -532,8 +535,8 @@ bool can_use_gfx12_native_prefill(
     size_t scratch_bytes,
     bool enabled,
     bool is_gfx12_device) noexcept {
-    if (!enabled || !is_gfx12_device || T < kGfx12NativeWmmaMinTokens || N == 0u || K < kTileCols ||
-        (K & (kTileCols - 1u)) != 0u || !is_gfx12_native_prefill_quant(quant)) {
+    if (!enabled || !is_gfx12_device || T < kGfx12NativeWmmaMinTokens || N == 0u || K < 64u ||
+        (K & 63u) != 0u || !is_gfx12_native_prefill_quant(quant)) {
         return false;
     }
     return scratch_bytes >= gfx12_act_fp8_required_bytes(T, K);
@@ -710,7 +713,9 @@ core::Status gemm_f16_in_f16_out(
     void* scratch,
     size_t scratch_bytes,
     bool accumulate,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    bool allow_gfx12_fp8,
+    bool relu2_epilogue) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t split_k = 1u;
     if (auto st = validate_single_gemm_args(
@@ -721,11 +726,16 @@ core::Status gemm_f16_in_f16_out(
     if (T == 0) {
         return core::Status::Ok();
     }
+    if (relu2_epilogue && (accumulate || T > 16u || split_k > 1u)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "gemm_f16_in_f16_out: relu2_epilogue requires !accumulate, T <= 16, and split_k == 1");
+    }
     const auto* ops = detail::find_quant_ops(W.quant);
     if (ops == nullptr || ops->gemm_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f16_out: quant not compiled");
     }
-    if (split_k == 1u && scratch != nullptr && ops->gemm_f16_gfx12_fp8 != nullptr &&
+    if (!relu2_epilogue && allow_gfx12_fp8 && split_k == 1u && scratch != nullptr && ops->gemm_f16_gfx12_fp8 != nullptr &&
         can_use_gfx12_native_prefill(
             W.quant, W.rows, W.cols, T, scratch_bytes,
             is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
@@ -737,7 +747,11 @@ core::Status gemm_f16_in_f16_out(
         return ops->gemm_f16_gfx12_fp8(stream, W, x_fp8, sx_tok, y_f16, T, accumulate, false);
     }
     float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
-    if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, accumulate, false); !st.ok()) {
+    // Encoding: (accumulate=true, silu_gate_mul=true) selects fused ReLU^2 epilogue in store_elem<uint16_t>
+    // with zero extra kernel template instantiations across all 33 QuantTrait<Q> types!
+    const bool eff_acc  = relu2_epilogue ? true : accumulate;
+    const bool eff_silu = relu2_epilogue;
+    if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, eff_acc, eff_silu); !st.ok()) {
         return st;
     }
     if (split_k > 1u) {
@@ -747,6 +761,7 @@ core::Status gemm_f16_in_f16_out(
 #else
     (void)stream; (void)W; (void)x_f16; (void)y_f16; (void)T;
     (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    (void)allow_gfx12_fp8; (void)relu2_epilogue;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f16_out requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -1058,7 +1073,7 @@ core::Status gemm_multi_f16_in_f16_out(
         const size_t fp8_req = gfx12_act_fp8_required_bytes(T, K);
         bool all_fp8_eligible = (split_k == 1u) && g12_en && g12_dev &&
                                 (T >= kGfx12NativeWmmaMinTokens) &&
-                                (K >= kTileCols) && ((K & (kTileCols - 1u)) == 0u) &&
+                                (K >= 64u) && ((K & 63u) == 0u) &&
                                 (has_prequant || (x_f16 != nullptr && scratch != nullptr && scratch_bytes >= fp8_req));
         if (all_fp8_eligible) {
             for (uint32_t g = 0u; g < n_groups; ++g) {

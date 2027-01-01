@@ -21,6 +21,9 @@ add_executable(valinor-test-unit
     unit/test_concurrency_and_guards.cpp
     unit/test_cache_and_learning.cpp
     unit/test_vision_and_dense_cpu.cpp
+    unit/test_mamba2_cpu.cpp
+    unit/test_moe_cpu.cpp
+    unit/test_elastic_kv_and_lora_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -244,6 +247,75 @@ if(VALINOR_ENABLE_HIP)
     endif()
 
     # -----------------------------------------------------------------------
+    # Layer 2 — Clean-Room Mamba-2 RecurrentBlock & SSD GPU Suite (WP 2.1)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-mamba2
+        gpu/test_mamba2_gpu.cpp
+    )
+
+    target_link_libraries(valinor-test-mamba2
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-mamba2 COMMAND valinor-test-mamba2)
+    set_tests_properties(valinor-test-mamba2 PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-mamba2 PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    # -----------------------------------------------------------------------
+    # Layer 2 — Clean-Room All-33-Quant MoE & MoeBlock GPU Suite (WP 2.2A)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-moe
+        gpu/test_moe_gpu.cpp
+    )
+
+    target_link_libraries(valinor-test-moe
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-moe COMMAND valinor-test-moe)
+    set_tests_properties(valinor-test-moe PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-moe PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    # -----------------------------------------------------------------------
+    # Layer 2 — Elastic KV (Near-F16 / Far-Q6/Q4) & Per-Request LoRAHook GPU Suite (M2 WP 2.3)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-elastic-kv-lora
+        gpu/test_elastic_kv_and_lora_gpu.cpp
+    )
+
+    target_link_libraries(valinor-test-elastic-kv-lora
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-elastic-kv-lora COMMAND valinor-test-elastic-kv-lora)
+    set_tests_properties(valinor-test-elastic-kv-lora PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-elastic-kv-lora PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    # -----------------------------------------------------------------------
     # Layer 3 — Synthetic 2 MiB Toy-Model End-to-End Suite (WP 1.6)
     # -----------------------------------------------------------------------
     add_executable(valinor-test-e2e
@@ -367,6 +439,36 @@ if(VALINOR_ENABLE_HIP)
         )
     endif()
 
+    # -----------------------------------------------------------------------
+    # Layer 3 — Synthetic Toy Cascade-3 (nemotron_h_moe) E2E Suite (M2 WP 2.2B)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-cascade3-e2e
+        e2e/toy_gguf_gen.cpp
+        e2e/test_cascade3_e2e.cpp
+    )
+    add_dependencies(valinor-test-cascade3-e2e valinor-engine)
+
+    target_link_libraries(valinor-test-cascade3-e2e
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::json
+            valinor::doctest
+            valinor::build_flags
+    )
+    target_compile_definitions(valinor-test-cascade3-e2e
+        PRIVATE
+            VALINOR_ENGINE_BIN_PATH="$<TARGET_FILE:valinor-engine>"
+    )
+
+    add_test(NAME valinor-test-cascade3-e2e COMMAND valinor-test-cascade3-e2e)
+    set_tests_properties(valinor-test-cascade3-e2e PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-cascade3-e2e PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
     # Consolidated ADR-0003 Zero-Spill Check across all compiled libraries, binaries, .hsaco, and GPU tests.
     # Deduplicates shared offload bundles across inputs while verifying EVERY unique compiled kernel once.
     add_test(
@@ -381,10 +483,14 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor-test-runtime>"
             --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
             --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
+            --input "$<TARGET_FILE:valinor-test-mamba2>"
+            --input "$<TARGET_FILE:valinor-test-moe>"
+            --input "$<TARGET_FILE:valinor-test-elastic-kv-lora>"
             --input "$<TARGET_FILE:valinor-test-e2e>"
             --input "$<TARGET_FILE:valinor-test-spec-e2e>"
             --input "$<TARGET_FILE:valinor-test-server>"
             --input "$<TARGET_FILE:valinor-test-bench-e2e>"
+            --input "$<TARGET_FILE:valinor-test-cascade3-e2e>"
     )
 endif()
 

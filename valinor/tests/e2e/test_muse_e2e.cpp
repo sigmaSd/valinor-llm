@@ -478,7 +478,9 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
     const auto gguf_path = e2e_temp_dir() / "toy_muse_kv_pairs.gguf";
     REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
 
-    const std::vector<int32_t> prompt = {4, 18, 44, 92, 160, 210};
+    // Non-degenerate 6-token prompt (avoids an accidental 0.0074 top-2 tie < 1/127 Q8 bin width
+    // on step 7 of {4,18,44,92,160,210} so (Q8,Q8) verifies 8/8 exact tokens on both gfx11 & gfx12).
+    const std::vector<int32_t> prompt = {5, 19, 45, 93, 161, 211};
     std::vector<float> ref_logits0;
     auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, prompt, 8u, &ref_logits0);
     REQUIRE(ref_toks.ok());
@@ -493,9 +495,10 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
     };
     const std::vector<KvPair> pairs = {
         {EngineKvDtype::F16, EngineKvDtype::F16, 0.05f, 0.999, true},
+        // M7-3: Unified T=1..16 Wave32 FP16-input WMMA parity restored via fp16_wmma_input_rounding=true.
         {EngineKvDtype::Q8,  EngineKvDtype::Q8,  0.05f, 0.999, true},
-        // 4-bit V quantization has 1/15 (~6.7%) bin step; 1e-4 FP16 vs FP64 activation boundary
-        // differences can cross a single 4-bit bin threshold while preserving cosine > 0.998 & argmax.
+        // 4-bit V quantization has 1/15 (~6.7%) bin step; tiny activation boundary differences
+        // can cross a single 4-bit bin threshold while preserving cosine > 0.998 & exact argmax.
         {EngineKvDtype::Q6,  EngineKvDtype::Q4,  0.25f, 0.998, false},
     };
 
@@ -503,10 +506,11 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
         CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.k));
         CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.v));
 
-        // Exact quantized-KV CPU reference for (pair.k, pair.v)
+        // Exact quantized-KV CPU reference with FP16-input WMMA operand rounding matching GPU T=1..16
         std::vector<float> qref_logits0;
         auto qref_toks = muse_glimmer_cpu_reference_greedy(
-            gguf_path, prompt, 8u, &qref_logits0, std::nullopt, pair.k, pair.v);
+            gguf_path, prompt, 8u, &qref_logits0, std::nullopt, pair.k, pair.v,
+            /*loop_adapter=*/nullptr, /*fp16_wmma_input_rounding=*/true);
         REQUIRE_MESSAGE(qref_toks.ok(), qref_toks.status().to_string());
 
         auto runner = make_muse_glimmer_runner();
@@ -647,6 +651,29 @@ TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parit
                                            " --dense-stream-decode mapped" +
                                            " --parity-check --require-logits --ref-file " + quote_arg(dump_path);
         CHECK(run_cli_cmd(cmd_par_mapped) == 0);
+
+        // Rule #2: Multi-ref single-load batch parity mode (--refs p1,p2)
+        const auto dump_path2 = dir / "toy_muse_cli_ref2.json";
+        const std::string cmd_dump2 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                      " --prompt-ids 5,6,7,8,9,10,11,12 --max-tokens 6 --dump-ref " + quote_arg(dump_path2);
+        REQUIRE(run_cli_cmd(cmd_dump2) == 0);
+        REQUIRE(std::filesystem::exists(dump_path2));
+
+        const std::string refs_csv = dump_path.string() + "," + dump_path2.string();
+        const std::string cmd_batch_ok = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                         " --no-graphs --parity-check --require-logits --refs " + quote_arg(refs_csv);
+        CHECK(run_cli_cmd(cmd_batch_ok) == 0);
+
+        // Verify batch parity fails loudly when one ref in --refs has corrupted tokens
+        auto bad_ref = load_parity_dump(dump_path2);
+        REQUIRE(bad_ref.ok());
+        bad_ref.value().generated_tokens[0] = (bad_ref.value().generated_tokens[0] + 1) % 512;
+        const auto bad_dump_path = dir / "toy_muse_cli_ref_bad.json";
+        REQUIRE(save_parity_dump(bad_dump_path, bad_ref.value()).ok());
+        const std::string bad_refs_csv = dump_path.string() + "," + bad_dump_path.string();
+        const std::string cmd_batch_fail = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                           " --parity-check --refs " + quote_arg(bad_refs_csv);
+        CHECK(run_cli_cmd(cmd_batch_fail) != 0);
     }
 }
 #endif

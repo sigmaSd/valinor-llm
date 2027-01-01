@@ -169,6 +169,7 @@ static std::vector<LinuxDrmCard> discover_drm_cards() {
 
 struct ValinorHwMonitor::Impl {
     bool                      initialized       = false;
+    uint32_t                  server_pid        = 0;
     bool                      has_prev_cpu      = false;
     uint64_t                  prev_cpu_idle     = 0;
     uint64_t                  prev_cpu_total    = 0;
@@ -184,6 +185,12 @@ ValinorHwMonitor::ValinorHwMonitor() : impl_(new Impl()) {}
 ValinorHwMonitor::~ValinorHwMonitor() {
     delete impl_;
     impl_ = nullptr;
+}
+
+void ValinorHwMonitor::set_server_pid(uint32_t pid) {
+    if (impl_) {
+        impl_->server_pid = pid;
+    }
 }
 
 void ValinorHwMonitor::set_preferred_amd_index(int idx) {
@@ -334,6 +341,7 @@ ValinorHwTelemetry ValinorHwMonitor::sample() {
         const uint64_t vram_used_b  = read_u64_file(card.dev_dir / "mem_info_vram_used", 0);
         g.vram_total_mib = vram_total_b / (1024ULL * 1024ULL);
         g.vram_used_mib  = vram_used_b  / (1024ULL * 1024ULL);
+        g.server_vram_mib = impl_->server_pid == 0 ? 0 : -1; // not read per process here; the core keeps the last value from before the start
         if (g.vram_total_mib > 0) {
             g.vram_pct = std::clamp(100.0 * (double) g.vram_used_mib / (double) g.vram_total_mib, 0.0, 100.0);
         }

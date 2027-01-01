@@ -4,8 +4,10 @@
 
 add_library(valinor_engine STATIC
     src/hooks.cpp
+    src/hooks/lora_hook.cpp
     src/loop_adapter.cpp
     src/kv/paged_kv_manager.cpp
+    src/kv/elastic_kv.cpp
     src/kv/kv_pool_buffers.cpp
     src/kv/kv_snapshot.cpp
     src/kv/radix_prefix_tree.cpp
@@ -13,9 +15,12 @@ add_library(valinor_engine STATIC
     src/blocks/attention_block.cpp
     src/blocks/dense_ffn_block.cpp
     src/blocks/lm_head_block.cpp
+    src/blocks/moe_block.cpp
+    src/blocks/recurrent_block.cpp
     src/model_runner.cpp
     src/parity.cpp
     src/models/muse_glimmer.cpp
+    src/models/nemotron_h_moe.cpp
     src/models/standard_dense.cpp
     src/runtime/hip_raii.cpp
     src/runtime/vram_planner.cpp
@@ -29,6 +34,8 @@ add_library(valinor_engine STATIC
     src/kernels/gemm_dispatch.cpp
     src/kernels/kv_layout.cpp
     src/kernels/fused_ops_dispatch.cpp
+    src/kernels/mamba2_dispatch.cpp
+    src/kernels/moe_dispatch.cpp
     src/kernels/paged_attention_dispatch.cpp
     src/kernels/tp_sampler_dispatch.cpp
     src/kernels/reference_cpu.cpp
@@ -86,6 +93,8 @@ if(VALINOR_ENABLE_HIP)
         src/runtime/tp_runtime_kernels.hip
         src/kernels/splitk_reduce.hip
         src/kernels/fused_ops.hip
+        src/kernels/mamba2.hip
+        src/kernels/moe_kernels.hip
         src/kernels/paged_attention_k_f16.hip
         src/kernels/paged_attention_k_fp8.hip
         src/kernels/paged_attention_k_q8.hip
@@ -93,6 +102,8 @@ if(VALINOR_ENABLE_HIP)
         src/kernels/paged_attention_k_q5.hip
         src/kernels/paged_attention_k_q4.hip
         src/kernels/paged_attention_aux.hip
+        src/kernels/elastic_kv_kernels.hip
+        src/hooks/lora_kernels.hip
         src/kernels/tp_sampler.hip
         src/spec/dflash2_kernels.hip
         src/vision/muse_vision_kernels.hip

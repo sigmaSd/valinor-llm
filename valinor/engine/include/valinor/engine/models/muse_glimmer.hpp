@@ -5,6 +5,7 @@
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
 #include "valinor/engine/blocks/lm_head_block.hpp"
 #include "valinor/engine/blocks/norm_block.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/loop_adapter.hpp"
@@ -74,12 +75,14 @@ public:
     [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override;
 
     // On-demand full-vocab logit gather for per-slot CpuFallbackSampler (DRY/XTC/logit_bias/logprobs).
-    [[nodiscard]] core::Result<std::vector<float>> fetch_current_logits_f32(uint32_t T_lm = 1u) {
+    [[nodiscard]] core::Result<std::vector<float>> fetch_current_logits_f32(uint32_t T_lm = 1u) override {
         if (auto st = gather_full_logits_from_ranks(T_lm); !st.ok()) {
             return st;
         }
         return last_logits_f32_;
     }
+
+    [[nodiscard]] bool is_gpu_runner() const noexcept override { return true; }
 
     void reset_graphs() noexcept override;
     void clear_kv() noexcept override;
@@ -94,6 +97,12 @@ public:
     [[nodiscard]] core::Status set_loop_count(uint32_t loop_count) override;
 
     // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).
+    void set_active_lora_fingerprint(uint64_t fingerprint) noexcept override {
+        active_lora_fingerprint_         = fingerprint;
+        kv_fingerprint_.lora_fingerprint = fingerprint;
+        prefix_tree_.set_active_namespace(fingerprint);
+    }
+    [[nodiscard]] uint64_t active_lora_fingerprint() const noexcept override { return active_lora_fingerprint_; }
     [[nodiscard]] kv::KvCacheFingerprint kv_cache_fingerprint() const override { return kv_fingerprint_; }
     [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override;
     [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
@@ -111,6 +120,7 @@ public:
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] const LoopAdapter& loop_adapter() const noexcept { return loop_adapter_; }
+    [[nodiscard]] LoraTpShardPlan build_lora_tp_shard_plan() const override;
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
@@ -135,10 +145,10 @@ public:
         return std::nullopt;
     }
 
-    void set_gemm_split_k_override(uint32_t split_k) noexcept;
-    [[nodiscard]] uint32_t gemm_split_k_override() const noexcept { return gemm_split_k_override_; }
-    void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept { tp_q8_prefill_threshold_ = threshold; }
-    [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept { return tp_q8_prefill_threshold_; }
+    void set_gemm_split_k_override(uint32_t split_k) noexcept override;
+    [[nodiscard]] uint32_t gemm_split_k_override() const noexcept override { return gemm_split_k_override_; }
+    void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept override { tp_q8_prefill_threshold_ = threshold; }
+    [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept override { return tp_q8_prefill_threshold_; }
     [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept override { return total_active_weight_bytes_; }
     [[nodiscard]] uint64_t layer_weight_bytes() const noexcept override { return layer_weight_bytes_; }
     [[nodiscard]] uint64_t layer_param_count() const noexcept override { return layer_param_count_; }
@@ -155,11 +165,11 @@ public:
         drafter_ = drafter;
         clear_pending_taps();
     }
-    void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
+    void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept override { grammar_matcher_ = grammar; }
     void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
 
     [[nodiscard]] IDrafter*             drafter() const noexcept override { return drafter_; }
-    [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }
+    [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept override { return grammar_matcher_; }
     [[nodiscard]] const TreeConfig&     tree_config() const noexcept override { return tree_cfg_; }
     [[nodiscard]] uint32_t              pending_prefill_tap_tokens() const noexcept { return pending_prefill_tap_tokens_; }
     [[nodiscard]] uint32_t              pending_header_tap_count() const noexcept { return pending_header_tap_count_; }
@@ -178,21 +188,34 @@ public:
     }
 
     [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
-    [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
-    [[nodiscard]] std::vector<const void*> header_tap_buffers_dev(uint32_t rank) const;
+    [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const override;
+    [[nodiscard]] std::vector<const void*> header_tap_buffers_dev(uint32_t rank) const override;
     [[nodiscard]] runtime::TpWorld&        tp_world() noexcept { return tp_world_; }
     [[nodiscard]] const runtime::TpWorld&  tp_world() const noexcept { return tp_world_; }
+    [[nodiscard]] runtime::TpWorld*        tp_world_ptr() noexcept override { return &tp_world_; }
     [[nodiscard]] uint32_t num_tap_layers() const noexcept { return static_cast<uint32_t>(tap_layer_to_slot_.size()); }
     [[nodiscard]] const kernels::WeightTensor& shared_lm_head(uint32_t rank) const noexcept;
-    [[nodiscard]] uint32_t                     shared_lm_head_vocab_offset(uint32_t rank) const noexcept {
+    [[nodiscard]] kernels::WeightTensor        shared_lm_head_tensor(uint32_t rank) const noexcept override {
+        return shared_lm_head(rank);
+    }
+    [[nodiscard]] uint32_t                     shared_lm_head_vocab_offset(uint32_t rank) const noexcept override {
         return ranks_.at(rank).lm_head.config().vocab_offset;
     }
     [[nodiscard]] int                          rank_device_id(uint32_t rank) const noexcept override {
         return ranks_.at(rank).device_id;
     }
     [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
+    [[nodiscard]] kernels::WeightTensor        shared_token_embd_tensor(uint32_t rank) const noexcept override {
+        return shared_token_embd(rank);
+    }
     [[nodiscard]] runtime::VramArena&          rank_arena(uint32_t rank) { return ranks_.at(rank).arena; }
+    [[nodiscard]] runtime::VramArena*          rank_arena_ptr(uint32_t rank) noexcept override {
+        return (rank < ranks_.size()) ? &ranks_[rank].arena : nullptr;
+    }
     [[nodiscard]] const runtime::HipStream&    rank_stream(uint32_t rank) const { return tp_world_.stream(rank); }
+    [[nodiscard]] const runtime::HipStream*    rank_stream_ptr(uint32_t rank) const noexcept override {
+        return (rank < ranks_.size()) ? &tp_world_.stream(rank) : nullptr;
+    }
     [[nodiscard]] uint64_t                     dense_staging_vram_bytes(uint32_t rank = 0u) const noexcept {
         return (rank < ranks_.size() && ranks_[rank].staging_lease_.active())
                    ? ranks_[rank].staging_lease_.size_bytes()
@@ -211,10 +234,10 @@ public:
                    ? ranks_[rank].host_ffn_pinned_.size_bytes()
                    : 0u;
     }
-    [[nodiscard]] void*                        decode_staging_slab_dev(uint32_t rank = 0u) const noexcept {
+    [[nodiscard]] void*                        decode_staging_slab_dev(uint32_t rank = 0u) const noexcept override {
         return (rank < ranks_.size()) ? ranks_[rank].prefill_slab_dev_ : nullptr;
     }
-    [[nodiscard]] uint64_t                     decode_staging_slab_bytes(uint32_t rank = 0u) const noexcept {
+    [[nodiscard]] uint64_t                     decode_staging_slab_bytes(uint32_t rank = 0u) const noexcept override {
         return (rank < ranks_.size()) ? ranks_[rank].prefill_slab_bytes_ : 0u;
     }
     [[nodiscard]] bool                         compact_dense_scratch_active() const noexcept {
@@ -223,7 +246,7 @@ public:
     [[nodiscard]] bool                         staging_uses_prefill_slab(uint32_t rank = 0u) const noexcept {
         return (rank < ranks_.size()) && ranks_[rank].staging_uses_prefill_slab_;
     }
-    [[nodiscard]] uint64_t                     prefill_tap_pinned_bytes(uint32_t rank = 0u) const noexcept {
+    [[nodiscard]] uint64_t                     prefill_tap_pinned_bytes(uint32_t rank = 0u) const noexcept override {
         return (rank < ranks_.size() && ranks_[rank].prefill_tap_pinned_.valid())
                    ? ranks_[rank].prefill_tap_pinned_.size_bytes()
                    : 0u;
@@ -277,6 +300,31 @@ public:
     // (DFlash2 / Suffix / Composite), XGrammar GPU bitmask, --spec-prefill-evict, and
     // automatic CpuFallbackSampler routing (DRY/XTC/logit_bias/logprobs).
     [[nodiscard]] core::Result<GenerateResult> generate(const GenerateOptions& opts);
+
+    [[nodiscard]] core::Result<SimpleGenerateResult> generate_simple(const SimpleGenerateOptions& opts) override {
+        GenerateOptions gopts{};
+        gopts.seq_id           = opts.seq_id;
+        gopts.prompt_tokens    = opts.prompt_tokens;
+        gopts.max_tokens       = opts.max_tokens;
+        gopts.sampling.base    = opts.sampling;
+        gopts.use_prefix_cache = opts.use_prefix_cache;
+        gopts.stop_on_eos      = opts.stop_on_eos;
+        if (opts.on_token) {
+            gopts.on_token = [&](int32_t tok, const spec::CpuSampleResult*) { return opts.on_token(tok); };
+        }
+        auto gr = generate(gopts);
+        if (!gr.ok()) {
+            return gr.status();
+        }
+        SimpleGenerateResult out{};
+        out.tokens                = std::move(gr.value().tokens);
+        out.prefix_matched_tokens = gr.value().prefix_matched_tokens;
+        out.prefilled_tokens      = gr.value().prefilled_tokens;
+        out.stopped_on_grammar    = gr.value().stopped_on_grammar;
+        out.stopped_on_eos        = gr.value().stopped_on_eos;
+        out.stopped_by_callback   = gr.value().stopped_by_callback;
+        return out;
+    }
 
 private:
     struct LayerStep {
@@ -396,6 +444,12 @@ private:
         runtime::HipEvent                       tp_ffn_ready_event{};
         runtime::HipEvent                       meta_upload_done_event{};
         bool                                    meta_upload_pending   = false;
+        // Pre-allocated Elastic KV staging (allocated ONLY when elastic_kv.enabled == true; 0 B when disabled!)
+        kv::ElasticBlockPair*                   elastic_pairs_dev      = nullptr;
+        uint32_t                                elastic_pairs_capacity = 0u;
+        runtime::HipPinnedBuffer                elastic_pairs_pinned{};
+        runtime::HipEvent                       elastic_upload_done_event{};
+        bool                                    elastic_upload_pending = false;
         runtime::HipDeviceBuffer                peer_inbox_attn_buf{};     // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_inbox_ffn_buf{};      // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_signal_buf{};         // Uncached VRAM for BAR1 P2P barrier
@@ -578,6 +632,7 @@ private:
     static void                dma_timing_end_cb(void* user_data) noexcept;
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+    [[nodiscard]] core::Status maybe_run_elastic_kv_downquant();
     [[nodiscard]] core::Result<kv::SlotAllocationResult> allocate_slots_with_pin_reclaim(
         uint32_t seq_id,
         uint32_t n_tokens);
@@ -621,8 +676,10 @@ private:
     runtime::TpWorld                            tp_world_{};
     std::vector<RankState>                      ranks_;
     kv::PagedKvManager                          kv_manager_{};
+    kv::ElasticKvController                     elastic_kv_ctrl_{};
     kv::RadixPrefixTree                         prefix_tree_{};
     kv::KvCacheFingerprint                      kv_fingerprint_{};
+    uint64_t                                    active_lora_fingerprint_ = 0ull;
     std::string                                 model_fingerprint_sha256_;
     std::unordered_map<uint32_t, SeqTokenHistory> seq_tokens_;
 
@@ -721,5 +778,17 @@ private:
     uint32_t                                    grammar_mask_words_   = 0u;
 #endif
 };
+
+// Pure Zone 1 helper building per-rank LoRA TP shard plan for dense models (MuseGlimmer / StandardDense).
+struct DenseRankShardGeometry {
+    int                           device_id = 0;
+    runtime::RankKvHeadAssignment kv_assign{};
+    runtime::ShardRange           ffn_shard{};
+    runtime::ShardRange           vocab_shard{};
+};
+
+[[nodiscard]] LoraTpShardPlan build_dense_lora_tp_shard_plan(
+    std::span<const DenseRankShardGeometry> ranks,
+    uint32_t head_dim);
 
 } // namespace valinor::engine::models

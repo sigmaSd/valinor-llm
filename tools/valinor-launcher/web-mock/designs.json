@@ -1,0 +1,7 @@
+{
+  "gallery_port": 4870,
+  "designs": [
+    { "id": "stack", "name": "Stack", "port": 4874, "dir": "../web", "looks": { "light": "day", "dark": "night" },
+      "blurb": "The launcher UI. Each GPU is a tower drawn to scale, with the parts of the model stacked inside it." }
+  ]
+}

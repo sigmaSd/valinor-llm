@@ -58,8 +58,33 @@ struct ToyDFlash2Config {
     uint32_t              mask_token_id    = 511u;
     float                 rms_eps          = 1e-5f;
     float                 rope_freq_base   = 500000.0f;
-    bool                  use_f16_codebooks = false; // false => BF16 (matching real Muse DFlash2), true => F16
-    uint64_t              seed             = 0xDF1A542ULL;
+    bool                  use_f16_codebooks  = false; // false => BF16 (matching real Muse DFlash2), true => F16
+    bool                  use_q4_0_codebooks = false; // true => Q4_0 selector codebooks (matching quantized Cascade-3 DFlash2)
+    bool                  causal             = false; // true => causal DFlash2 / DSpine (Cascade-3)
+    uint64_t              seed               = 0xDF1A542ULL;
+};
+
+struct ToyCascade3Config {
+    uint32_t hidden_size      = 256u;
+    uint32_t vocab_size       = 512u;
+    uint32_t context_length   = 2048u;
+    uint32_t ssm_n_heads      = 4u;
+    uint32_t ssm_head_dim     = 64u;
+    uint32_t ssm_n_groups     = 2u;
+    uint32_t ssm_d_state      = 16u;
+    uint32_t ssm_d_conv       = 4u;
+    uint32_t moe_n_experts    = 8u;
+    uint32_t moe_top_k        = 2u;
+    uint32_t moe_expert_ffn   = 128u;
+    uint32_t moe_shared_ffn   = 256u;
+    float    moe_weight_scale = 2.5f;
+    uint32_t attn_n_head_q    = 4u;
+    uint32_t attn_n_head_kv   = 2u;
+    uint32_t attn_head_dim    = 64u;
+    float    rms_eps          = 1e-5f;
+    bool     mixed_quants     = false;
+    bool     use_4d_dims      = true;
+    uint64_t seed             = 0xCA5CADE3ULL;
 };
 
 struct ToyStandardDenseConfig {
@@ -123,15 +148,18 @@ struct ToyMuseMmprojConfig {
 // Pure C++20 FP64-accumulated CPU reference forward pass reading exact quantized weights
 // directly from the GGUF file (verifying end-to-end GPU output against ground truth).
 // Optional (kv_k_dtype, kv_v_dtype) simulates exact split-scale KV cache quantization round-trip.
+// Optional fp16_wmma_input_rounding rounds GEMM operands and FP16 intermediate buffers to IEEE
+// binary16, matching the unified T=1..16 Wave32 FP16-input WMMA GPU contract.
 [[nodiscard]] core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     const std::filesystem::path& gguf_path,
     std::span<const int32_t> tokens,
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
     engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
-    const engine::LoopAdapter* loop_adapter = nullptr);
+    const engine::LoopAdapter* loop_adapter = nullptr,
+    bool fp16_wmma_input_rounding = false);
 
-// Autoregressive greedy decode using the exact FP64 CPU reference.
+// Autoregressive greedy decode using the exact FP64 CPU reference (with optional FP16-WMMA rounding).
 [[nodiscard]] core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
     const std::filesystem::path& gguf_path,
     std::span<const int32_t> prompt_tokens,
@@ -140,6 +168,23 @@ struct ToyMuseMmprojConfig {
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
     engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
-    const engine::LoopAdapter* loop_adapter = nullptr);
+    const engine::LoopAdapter* loop_adapter = nullptr,
+    bool fp16_wmma_input_rounding = false);
+
+// Clean-room GGUF v3 binary writer emitting a ~1 MiB 3-layer toy nemotron_h_moe (Mamba2 + MoE + NoPE Attn).
+[[nodiscard]] core::Status write_toy_cascade3_gguf(
+    const std::filesystem::path& path,
+    const ToyCascade3Config& cfg = {});
+
+// Pure C++20 FP64-accumulated CPU reference forward & greedy decode for nemotron_h_moe.
+[[nodiscard]] core::Result<CpuReferenceOutput> nemotron_h_moe_cpu_reference_forward(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> tokens);
+
+[[nodiscard]] core::Result<std::vector<int32_t>> nemotron_h_moe_cpu_reference_greedy(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> prompt_tokens,
+    uint32_t n_generate,
+    std::vector<float>* out_first_step_logits = nullptr);
 
 } // namespace valinor::test_e2e

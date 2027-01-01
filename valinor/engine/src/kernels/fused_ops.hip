@@ -1803,6 +1803,9 @@ __global__ void k_qkv_prep_4w128(
 
     const uint32_t d0 = lane * 4u;
     if (head_work < n_head_q) {
+        if (q_norm_w_f32 == nullptr && q_bias_f32 == nullptr && rope_mode_u32 == 2u && q_out_f16 == q_in_f16) {
+            return;
+        }
         const uint32_t h_q       = head_work;
         const size_t   base      = (static_cast<size_t>(t) * n_head_q + h_q) * 128u;
         const uint2    raw       = reinterpret_cast<const uint2*>(q_in_f16 + base)[lane];
@@ -1835,6 +1838,25 @@ __global__ void k_qkv_prep_4w128(
         const uint32_t h_kv  = head_work - n_head_q;
         const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * 128u;
         const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, 128u, phys_blk, h_kv);
+        if (k_norm_w_f32 == nullptr && rope_mode_u32 == 2u) {
+            // NoPE + no K-RMSNorm: bypass LDS completely (direct vectorized copy or quantize like V!)
+            if (ktype == KvDtype::F16 && k_bias_f32 == nullptr) {
+                reinterpret_cast<uint2*>(k_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
+                    reinterpret_cast<const uint2*>(k_in_f16 + base)[lane];
+            } else {
+                #pragma unroll
+                for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                    const uint32_t d = (sb << 5u) + lane;
+                    float k_val = kv_u16_f16_to_f32(k_in_f16[base + d]);
+                    if (k_bias_f32 != nullptr) {
+                        k_val += k_bias_f32[static_cast<size_t>(h_kv) * 128u + d];
+                    }
+                    kv_quantize_subblock_wave32_dev(ktype, k_head_base, 128u, tok_in_blk, sb, lane, k_val);
+                }
+            }
+            return;
+        }
         const uint2    raw   = reinterpret_cast<const uint2*>(k_in_f16 + base)[lane];
         float v0 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         float v1 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
@@ -1846,7 +1868,6 @@ __global__ void k_qkv_prep_4w128(
         }
         smem[d0 + 0u] = v0; smem[d0 + 1u] = v1; smem[d0 + 2u] = v2; smem[d0 + 3u] = v3;
         apply_norm_and_rope_128(k_norm_w_f32);
-        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, 128u, phys_blk, h_kv);
         if (ktype == KvDtype::F16) {
             reinterpret_cast<uint2*>(k_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
                 pack_f32x4_to_u16x4(smem[d0 + 0u], smem[d0 + 1u], smem[d0 + 2u], smem[d0 + 3u]);
@@ -2140,7 +2161,7 @@ core::Status hip_launch_m_turn(
                 core::ErrorCode::UnsupportedHardware,
                 "launch_m_turn: fused FP8 output requires RDNA4 (gfx12) GPU");
         }
-        const bool tiled_fp8 = is_gfx12_tiled_act_enabled();
+        const bool tiled_fp8 = is_gfx12_tiled_act_enabled() && ((params.H & 255u) == 0u);
         if (tiled_fp8) {
             if ((params.H & 31u) != 0u) {
                 return core::Status::Error(
@@ -2924,9 +2945,51 @@ core::Status hip_launch_loop_iter_condition(
 }
 
 namespace {
+__launch_bounds__(256)
+__global__ void k_swiglu_mul_f16(
+    uint16_t* __restrict__ gate_inout_f16,
+    const uint16_t* __restrict__ up_f16,
+    uint64_t count) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+         idx < count;
+         idx += stride) {
+        const float g      = kv_u16_f16_to_f32(gate_inout_f16[idx]);
+        const float u      = kv_u16_f16_to_f32(up_f16[idx]);
+        const float silu_g = g / (1.0f + expf(-g));
+        gate_inout_f16[idx] = kv_f32_to_u16_f16(silu_g * u);
+    }
+}
+
 __launch_bounds__(32)
 __global__ void k_fused_ops_preload_nop() {}
 } // namespace
+
+core::Status hip_launch_swiglu_mul_f16(
+    const runtime::HipStream& stream,
+    void* gate_inout_f16,
+    const void* up_f16,
+    uint64_t count) {
+    if (count == 0u) {
+        return core::Status::Ok();
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint64_t blocks = (count + 255ull) >> 8u;
+    const uint32_t grid_x = static_cast<uint32_t>((blocks > 65535ull) ? 65535ull : blocks);
+    hipLaunchKernelGGL(
+        k_swiglu_mul_f16,
+        dim3(grid_x, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        static_cast<uint16_t*>(gate_inout_f16),
+        static_cast<const uint16_t*>(up_f16),
+        count);
+    return check_hip_launch("k_swiglu_mul_f16");
+}
 
 core::Status hip_preload_fused_ops_module(const runtime::HipStream& stream) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());

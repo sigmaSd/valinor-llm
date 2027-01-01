@@ -3,7 +3,7 @@
 #include "valinor/core/autopilot.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/core/sys_interfaces.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 
@@ -123,9 +123,9 @@ using AutoTuneEvalFn = std::function<AutoTuneProbeMetrics(const AutoTuneCandidat
 [[nodiscard]] std::string format_auto_tune_report_text(const AutoTuneReport& report);
 [[nodiscard]] std::string auto_tune_report_to_json(const AutoTuneReport& report);
 
-// Creates a live zero-reload evaluator bound to an already-loaded MuseGlimmerRunner.
+// Creates a live zero-reload evaluator bound to an already-loaded GPU IModelRunner.
 [[nodiscard]] AutoTuneEvalFn make_live_runner_evaluator(
-    models::MuseGlimmerRunner& runner,
+    IModelRunner& runner,
     const vocab::Tokenizer* tokenizer,
     spec::SuffixDrafter* suffix_drafter,
     spec::CompositeDrafter* composite_drafter,
@@ -133,7 +133,7 @@ using AutoTuneEvalFn = std::function<AutoTuneProbeMetrics(const AutoTuneCandidat
 
 // Applies the winning AutoTuneCandidate live onto runner + drafters (0 disk reloads).
 void apply_candidate_live(
-    models::MuseGlimmerRunner& runner,
+    IModelRunner& runner,
     spec::SuffixDrafter* suffix_drafter,
     spec::CompositeDrafter* composite_drafter,
     const AutoTuneCandidate& cand);

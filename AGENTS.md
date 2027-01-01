@@ -1,8 +1,8 @@
 # Valinor Agent Guide & Index
 
-Repo: `chaples55/valinor-llm` (fork of `freriadoc/Avalon` / `llama.cpp`).
-Primary target: 1x or 2x AMD RDNA3 (`gfx1100`: RX 7900 XT 20 GiB / 7900 XTX 24 GiB) on Linux ROCm 10.2 / 7.2.
-Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:9931`; `valinor-launcher` defaults to `:18480`).
+Repo: `chaples55/valinor-llm` — transitioning from legacy `llama.cpp` / `freriadoc/Avalon` (**Valinor Classic**) to our clean-room C++20 + AMD HIP inference stack (**Valinor Native**, under `/valinor/`).
+Primary targets: AMD RDNA 3 (`gfx11-generic`, e.g., 1×/2× RX 7900 XT/XTX) and RDNA 4 (`gfx12-generic`, e.g., RX 9070 XT / RX 9060 XT) on Linux and Windows 11 with ROCm 10.2.
+Binaries: `valinor-server` / `valinor-engine` (Valinor Native, OpenAI-compatible API), `llama-server` (Valinor Classic legacy, default `:9931`), and `valinor-launcher` (desktop GUI + `--headless` web UI, default `:18480`).
 
 ---
 
@@ -10,7 +10,10 @@ Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:9931`; `valin
 
 | File | Contents |
 |---|---|
-| [README.md](README.md) | Overview, BetterBench overview card, pre-built GUI Releases Quick Start |
+| [README.md](README.md) | Overview, transition status, BetterBench card, pre-built GUI Releases Quick Start |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Welcoming AI-first contribution guide, Valinor Native guardrails, verification tiers |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting and safe local/LAN serving guidance |
+| [valinor/THIRD_PARTY_NOTICES.md](valinor/THIRD_PARTY_NOTICES.md) | Pinned third-party dependencies (`FetchContent` SHAs & licenses) for Valinor Native |
 | [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) | Cross-platform desktop Launcher GUI, `--headless` web UI, API keys, and CLI updater |
 | [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Source builds (Linux ROCm/CUDA, Windows HIP) & headless CLI-only setup |
 | [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | GPU/RAM fit matrix, mixed XT+XTX ordering, Linux host tuning, overrides |
@@ -18,13 +21,95 @@ Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:9931`; `valin
 | [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | TP, DFlash2/DFly2.1/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |
 | [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | Latest BetterBench `--quick`, multi-stream concurrency, and long-context tables by platform |
 | [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md) | Hardware performance report tables by model family (GPU, RAM, PCIe Gen, CPU, decode & prefill) |
-| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated fork changelog (append an entry on every feature/default change) |
+| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated changelog (append an entry on every feature/default change) |
 | [docs/vision.md](docs/vision.md) | Vision projector (`--mmproj`) usage |
-| [tools/server/README.md](tools/server/README.md) | Generic upstream `llama-server` HTTP API & flags |
+| [tools/server/README.md](tools/server/README.md) | Generic upstream `llama-server` HTTP API & flags (Classic) |
 
 ---
 
-## Build (Linux ROCm)
+## Part 1: Valinor Native (`/valinor/` + `tools/valinor-launcher/`)
+
+### Non-Negotiable Engineering Guardrails
+
+1. **Clean-Room Firewall (Zero Tolerance):**
+   - ZERO code copied or adapted from `ggml-org/llama.cpp`, `freriadoc/Avalon`, `Strata`, or any other engine inside `/valinor/`.
+   - Strict `amdhip64`-only, Wave32-only (`__AMDGCN_WAVEFRONT_SIZE == 32`) — no `rocBLAS`, `hipBLAS`, `MIOpen`, `rocRAND`, `RCCL`, or parent-directory (`../`) includes.
+   - Third-party deps (`doctest`, `nlohmann_json`, `cpp-httplib`, `minja`, `xgrammar`, `stb`) strictly via pinned 40-char Git SHA `FetchContent` recorded in `valinor/THIRD_PARTY_NOTICES.md`.
+2. **Equal-Citizenship Quant Parity (All 33 Active Tier-A Quants):**
+   - Ban unwaived single-quant speed hacks (`if (quant == QuantId::Q4_K)`). Every kernel fast path (`HasNonTemporalDecode`, universal `gfx12` OCP FP8 WMMA prefill, grouped multi-matrix QKVG, 2-pass split SwiGLU, fused `m_turn -> x_fp8`, BAR1 peer-push epilogues) must apply across all 33 active Tier-A quants (`check_quant_parity.py`). Only native float formats (`FP8`, `BF16`, `F16`) may skip dequant unpacking.
+   - Wire ID gotchas: `IQ4_KS = 48` (distinct from `IQ4_K = 45`), `FP8 = 49`, `IQ2_M = 50`, `IQ3_XS = 51`.
+3. **Profile-First & Anti-Benchmaxxing:**
+   - Profile before editing hot paths (`--bench-quick --profile-roofline`, `--bench-quants`, `dev_server_bench.py`, or `rocprofv3`).
+   - Use smooth, physically grounded thresholds — zero cliffs fitted to synthetic prompt lengths (`1656`/`6024`/`11984`/`23648`). Never regress `temp > 0`, `T=1`, `-np 8` concurrency, `32K+` long-context decode, or active-turn cache hygiene (`0 B` active-turn `.valkv` SSD writes, zero redundant RAM-to-VRAM re-uploads, compact deferred `learned-prefixes.json`).
+4. **Actionable Structured Diagnostics:**
+   - Emit engine/server errors and warnings via `valinor::core::log_diag_error` / `log_diag_warn` / `log_diag_info` (`valinor/core/include/valinor/core/diagnostics.hpp`) — single-line flushed `[valinor-<comp>] <LEVEL> [<subsystem>] <what> | <context> | Fix: <remediation>`.
+   - Zero unlogged HTTP 5xx, zero bare numeric `hipError_t` (`hipGetErrorName` + `hipGetErrorString`), zero silent `catch (...) {}`, and zero leaked API keys (`check_error_logging.py`).
+5. **Hardware Matrix, Portable Host Builds & Ecosystem Sync:**
+   - Keep `plan_autopilot()` accurate across RDNA 3/3.5/4 SKUs, multi-GPU topologies, OSes, `16–256 GiB` RAM, and `--ignore-busy` (`valinor-test-autopilot-matrix`).
+   - Compile base host targets strictly for portable `x86-64-v2` / SSE4.2 (`check_cpu_portability.py`); isolate AVX2/AVX-512 TUs behind runtime CPUID dispatch.
+   - Keep CLI flags, GGUF arch/quant tables, HTTP/JSON schemas, and Launcher/Monitor/Updater contracts locked together (`check_ecosystem_sync.py`). Web UI assets (`tools/valinor-launcher/web/`, `valinor/monitor/web/`) are zero-NPM vanilla HTML/CSS/JS styled with existing theme CSS variables (plus tooltips in `tools/valinor-launcher/web/tooltips.js`).
+6. **Kernel Safety, RAII & Zone 1 Testability:**
+   - Strict RAII, zero mid-loop `hipMalloc`, `0.000 MiB` Windows WDDM Shared spill, `0 B` VGPR spill (`check_zero_spill.py`), `0` unguarded transcendental inline ASM (`VALUTransUseHazard`, `check_isa_hazards.py`), HIP Graph == `--no-graphs` bit-identical, and Tier-1 kill switches (`--gfx12-native-wmma off`, `--tp-draft-shard off`, `--tp-q8-prefill-threshold 0`) for Tier-3/WMMA paths.
+   - Write Zone 1 unit tests alongside every change (`>= 95%` line / `>= 90%` branch, **`0` `LCOV_EXCL`**).
+7. **Git Hygiene & Provenance Firewall:**
+   - Do not commit or push without explicit human approval. Update `docs/VALINOR-CHANGES.md` on feature or default changes.
+   - Never present Tier 1 (`valinor-engine`) or Tier 2 (`dev_server_bench.py`) dev-proxy results as official `BetterBench --quick` numbers.
+
+### Build (Valinor Native)
+
+```bash
+# GPU build (Linux or Windows with ROCm 10.2; set VALINOR_GPU_TARGETS to your gfx arch)
+cmake -S valinor -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DVALINOR_ENABLE_HIP=ON -DVALINOR_GPU_TARGETS="gfx11-generic;gfx12-generic"
+cmake --build build-native --target valinor-server valinor-engine -j
+
+# Fast CPU-only Zone 1 unit-test build (no GPU required)
+cmake -S valinor -B build-native-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DVALINOR_ENABLE_HIP=OFF
+cmake --build build-native-cpu -j
+```
+
+*(Optional CMake switches: `-DVALINOR_ENABLE_COVERAGE=ON`, `-DVALINOR_SANITIZERS=ASAN_UBSAN|TSAN`, `-DVALINOR_QUANTS="Q4_K;Q8_0"` for fast single-trait iteration.)*
+
+### Verification Commands (Tier 0 → Tier 3)
+
+```bash
+# Tier 0 — Offline Fast Gate (< 2 min, works without a live server)
+ctest --test-dir build-native --output-on-failure
+python3 valinor/scripts/check_firewall.py --root valinor
+python3 valinor/scripts/check_isa_hazards.py --root valinor
+python3 valinor/scripts/check_cpu_portability.py --root valinor
+python3 valinor/scripts/check_ecosystem_sync.py --repo-root .
+python3 valinor/scripts/check_quant_parity.py --root valinor
+python3 valinor/scripts/check_error_logging.py --root valinor
+python3 valinor/scripts/test_dev_server_bench.py -v
+python3 valinor/scripts/check_roofline_gate.py --selftest
+
+# Tier 1 — Kernel & Quant A/B (18–34s/rig)
+./build-native/bin/valinor-engine -m <model.gguf> [-md <draft.gguf>] --bench-quick --profile-roofline --bench-json after.json
+./build-native/bin/valinor-engine --bench-quants --bench-quants-json bench_quants.json
+
+# Tier 2 — Live Server & Hardening Gate (run against valinor-server with default caches ON)
+python3 valinor/scripts/dev_server_bench.py --url http://127.0.0.1:8091 --server-bin ./build-native/bin/valinor-server \
+  --model <model.gguf> [--draft <draft.gguf>] --strict-hardening --out tier2.json
+python3 valinor/scripts/check_roofline_gate.py --preset muse-g1c --dev-proxy --hardening --tier2-win tier2.json
+# Launcher integration: valinor-launcher --self-test && valinor-launcher --self-test-live --server-bin <valinor-server>
+```
+
+### Valinor Native Key Source Map
+
+- Core (GGUF, Autopilot, Diagnostics, Config): `valinor/core/{include,src}/`
+- Engine (Model Registry, Runners, Composable Blocks, HIP Kernels & 33 Quant Traits): `valinor/engine/{include,src}/`
+- Server (HTTP/OpenAI API, Scheduler, Prefix/RAM/Disk KV Cache, XGrammar, `/dev/reconfigure`, `MonitorStore`): `valinor/server/{include,src}/`
+- Built-in Monitor WebUI: `valinor/monitor/`
+- Desktop Launcher, Headless Web UI, GGUF Scanner & Updater: `tools/valinor-launcher/`
+- Verification & Hardening Gates: `valinor/scripts/`, `valinor/tests/{unit,gpu,server,e2e,python}/`
+
+---
+
+## Part 2: Valinor Classic (Legacy `llama-server` — Transitioning Out)
+
+### Build (Linux ROCm)
 
 ```bash
 # ROCm 10.2 tarball (no root; gfx110X=RDNA3, gfx120X-all=RDNA4, gfx103X-all=RDNA2)

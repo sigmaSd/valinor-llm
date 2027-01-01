@@ -161,6 +161,33 @@ struct TraitQ3K {
         decode_16_q3_f16(ql_w, qh_16, ds, out);
     }
 
+    struct Raw16 {
+        uint32_t ql_w{};
+        uint32_t qh_w{};
+    };
+
+    __device__ static __forceinline__ Raw16 prefetch_raw_16(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const uint32_t idx      = sb * 32u + lane;
+        const auto* ql_u32      = reinterpret_cast<const uint32_t*>(tile_ptr + kQlOffset);
+        const auto* qh_u32      = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset);
+        return Raw16{ql_u32[idx * 2u + half_idx], qh_u32[idx]};
+    }
+
+    __device__ static __forceinline__ void decode_raw_16_f16(
+        const Raw16& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        _Float16 out[16]) {
+        const uint32_t qh_16 = raw.qh_w >> ((chunk16 & 1u) * 16u);
+        const float    ds    = get_sb16_scale(h, chunk16);
+        decode_16_q3_f16(raw.ql_w, qh_16, ds, out);
+    }
+
     __device__ static __forceinline__ void decode_16_f16(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,

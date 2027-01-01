@@ -304,6 +304,7 @@ std::mutex               g_dir_override_mu;
 std::string              g_data_dir_override;
 std::string              g_config_dir_override;
 std::vector<std::string> g_relaunch_args;
+std::string              g_allowed_update_repo_override;
 } // namespace
 
 void valinor_set_data_dir_override(const std::string & dir) {
@@ -342,6 +343,106 @@ bool valinor_is_valid_sha256_hex(const std::string & sha) {
     for (char c : s) {
         if (!std::isxdigit((unsigned char) c)) return false;
     }
+    return true;
+}
+
+bool valinor_is_valid_github_repo_slug(const std::string & repo) {
+    const std::string s = trim_ascii(repo);
+    const size_t slash = s.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) return false;
+    if (s.find('/', slash + 1) != std::string::npos) return false;
+    const std::string owner = s.substr(0, slash);
+    const std::string name  = s.substr(slash + 1);
+    auto valid_part = [](const std::string & part) -> bool {
+        if (part.empty() || part.size() > 100) return false;
+        if (part == "." || part == "..") return false;
+        for (char c : part) {
+            const unsigned char uc = (unsigned char) c;
+            if (!(std::isalnum(uc) || c == '.' || c == '_' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return valid_part(owner) && valid_part(name);
+}
+
+void valinor_set_allowed_update_repo_override(const std::string & repo) {
+    const std::string trimmed = trim_ascii(repo);
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    if (trimmed.empty()) {
+        g_allowed_update_repo_override.clear();
+    } else if (valinor_is_valid_github_repo_slug(trimmed)) {
+        g_allowed_update_repo_override = trimmed;
+    }
+}
+
+std::string valinor_get_allowed_update_repo_override() {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    return g_allowed_update_repo_override;
+}
+
+bool valinor_is_trusted_update_repo(const std::string & repo) {
+    const std::string trimmed = trim_ascii(repo);
+    if (!valinor_is_valid_github_repo_slug(trimmed)) return false;
+    const std::string low = to_lower_hex(trimmed);
+    if (low == "chaples55/valinor-llm") return true;
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    if (!g_allowed_update_repo_override.empty() &&
+        low == to_lower_hex(g_allowed_update_repo_override)) {
+        return true;
+    }
+    return false;
+}
+
+bool valinor_is_safe_asset_filename(const std::string & fname) {
+    if (fname.empty() || fname.size() > 255) return false;
+    if (fname == "." || fname == ".." || fname.find("..") != std::string::npos) return false;
+    if (fname.front() == '.' || fname.back() == '.') return false;
+    for (char c : fname) {
+        const unsigned char uc = (unsigned char) c;
+        if (!(std::isalnum(uc) || c == '.' || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    const fs::path p = fs::u8path(fname);
+    if (p.has_parent_path() || p.has_root_name() || p.has_root_directory()) return false;
+    return p.filename().u8string() == fname;
+}
+
+bool valinor_is_allowed_rocm_family(const std::string & gpu_family) {
+    return gpu_family == "gfx103X" || gpu_family == "gfx110X" || gpu_family == "gfx120X";
+}
+
+bool valinor_escape_ps_single_quoted(const std::string & in, std::string & out) {
+    out.clear();
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        if (c == '\0' || c == '\r' || c == '\n') {
+            out.clear();
+            return false;
+        }
+        if (c == '\'') {
+            out += "''";
+        } else {
+            out.push_back(c);
+        }
+    }
+    return true;
+}
+
+bool valinor_build_ps_expand_archive_script(
+    const std::string & archive_path,
+    const std::string & dest_dir,
+    std::string & script_out) {
+    script_out.clear();
+    if (archive_path.empty() || dest_dir.empty()) return false;
+    std::string esc_arch, esc_dest;
+    if (!valinor_escape_ps_single_quoted(archive_path, esc_arch) ||
+        !valinor_escape_ps_single_quoted(dest_dir, esc_dest)) {
+        return false;
+    }
+    script_out = "Expand-Archive -Force -LiteralPath '" + esc_arch + "' -DestinationPath '" + esc_dest + "'";
     return true;
 }
 
@@ -438,10 +539,17 @@ bool valinor_can_rollback() {
 ValinorUpdateInfo valinor_check_for_update(const std::string & repo) {
     ValinorUpdateInfo info;
     info.checked        = true;
-    info.repo           = repo.empty() ? "chaples55/valinor-llm" : repo;
+    const std::string trimmed_repo = trim_ascii(repo);
+    info.repo           = trimmed_repo.empty() ? "chaples55/valinor-llm" : trimmed_repo;
     info.current_commit = valinor_build_git_sha();
     info.current_date   = valinor_build_date();
     info.can_rollback   = valinor_can_rollback();
+
+    // Defense-in-depth: refuse to fetch release metadata from untrusted repositories.
+    if (!valinor_is_trusted_update_repo(info.repo)) {
+        info.error = "Refusing update check: untrusted repository '" + info.repo + "' is not in the allowlist";
+        return info;
+    }
 
     // Fetch manifest.json from the latest non-prerelease versioned release.
     // Primary path uses GitHub's /releases/latest/download/ redirect (no GitHub REST API rate limit).
@@ -533,6 +641,17 @@ ValinorUpdateInfo valinor_check_for_update(const std::string & repo) {
             info.asset_url      = a.value("url", "");
             info.asset_sha256   = to_lower_hex(a.value("sha256", ""));
             info.asset_size     = a.value("size", (uint64_t) 0);
+            if (!info.asset_filename.empty() && !valinor_is_safe_asset_filename(info.asset_filename)) {
+                info.asset_filename.clear();
+                info.asset_url.clear();
+                info.error = "Invalid manifest.json: unsafe asset filename";
+                return info;
+            }
+            if (!info.asset_url.empty() && info.asset_url.rfind("https://", 0) != 0) {
+                info.asset_url.clear();
+                info.error = "Invalid manifest.json: asset URL must use https://";
+                return info;
+            }
         } else {
             info.error = "Release manifest does not contain an asset for " + key;
             return info;
@@ -579,14 +698,59 @@ bool valinor_download_and_apply_update(
         return false;
     }
 
+    const std::string eff_repo = trim_ascii(info.repo).empty() ? "chaples55/valinor-llm" : trim_ascii(info.repo);
+    if (!valinor_is_trusted_update_repo(eff_repo)) {
+        err_out = "Refusing update: untrusted update repository '" + eff_repo + "'";
+        emit("error", err_out);
+        return false;
+    }
+
+    if (info.asset_url.rfind("https://", 0) != 0) {
+        err_out = "Refusing update: asset URL must use https://";
+        emit("error", err_out);
+        return false;
+    }
+
+    std::string fname;
+    if (!info.asset_filename.empty()) {
+        if (!valinor_is_safe_asset_filename(info.asset_filename)) {
+            err_out = "Refusing update: unsafe asset_filename (path traversal or disallowed characters)";
+            emit("error", err_out);
+            return false;
+        }
+        fname = info.asset_filename;
+    } else {
+        auto sanitize_part = [](const std::string & s) {
+            std::string out;
+            for (char c : s) {
+                const unsigned char uc = (unsigned char) c;
+                if (std::isalnum(uc) || c == '_' || c == '-' || c == '.') out.push_back(c);
+            }
+            while (!out.empty() && out.front() == '.') out.erase(out.begin());
+            while (!out.empty() && out.back() == '.') out.pop_back();
+            return out;
+        };
+        const std::string raw_id = !info.remote_tag.empty() ? info.remote_tag : info.remote_short_commit;
+        std::string safe_id = sanitize_part(raw_id);
+        if (safe_id.empty()) safe_id = "latest";
+        fname = valinor_platform_asset_key() + "-" + safe_id + ".archive";
+        if (!valinor_is_safe_asset_filename(fname)) {
+            err_out = "Refusing update: generated asset filename failed safety validation";
+            emit("error", err_out);
+            return false;
+        }
+    }
+
     std::error_code ec;
     fs::path updates_dir = fs::u8path(valinor_get_data_dir()) / "updates";
     fs::create_directories(updates_dir, ec);
 
-    std::string fname = info.asset_filename.empty()
-        ? (valinor_platform_asset_key() + "-" + (!info.remote_tag.empty() ? info.remote_tag : info.remote_short_commit) + ".archive")
-        : info.asset_filename;
     fs::path archive_path = updates_dir / fs::u8path(fname);
+    if (archive_path.parent_path() != updates_dir) {
+        err_out = "Refusing update: resolved archive path escapes updates directory";
+        emit("error", err_out);
+        return false;
+    }
 
     emit("downloading", "Downloading " + fname + "...", 0, info.asset_size, 0.0);
     bool dl_ok = valinor_http_download(
@@ -646,11 +810,11 @@ bool valinor_download_and_apply_update(
     }
 
     DWORD pid = GetCurrentProcessId();
-    std::wstring cmd = L"\"" + updater_run.wstring() + L"\" --apply"
+    std::wstring cmd = quote_win_arg(updater_run.wstring()) + L" --apply"
         + L" --wait-pid " + std::to_wstring(pid)
-        + L" --app-dir \"" + app_dir.wstring() + L"\""
-        + L" --archive \"" + archive_path.wstring() + L"\""
-        + L" --relaunch \"" + (app_dir / L"valinor-launcher.exe").wstring() + L"\"";
+        + L" --app-dir " + quote_win_arg(app_dir.wstring())
+        + L" --archive " + quote_win_arg(archive_path.wstring())
+        + L" --relaunch " + quote_win_arg((app_dir / L"valinor-launcher.exe").wstring());
     for (const auto & ra : valinor_get_relaunch_args()) {
         cmd += L" --relaunch-arg " + quote_win_arg(to_wide(ra));
     }
@@ -845,10 +1009,10 @@ bool valinor_trigger_rollback(
         return false;
     }
     DWORD pid = GetCurrentProcessId();
-    std::wstring cmd = L"\"" + updater_run.wstring() + L"\" --rollback"
+    std::wstring cmd = quote_win_arg(updater_run.wstring()) + L" --rollback"
         + L" --wait-pid " + std::to_wstring(pid)
-        + L" --app-dir \"" + app_dir.wstring() + L"\""
-        + L" --relaunch \"" + (app_dir / L"valinor-launcher.exe").wstring() + L"\"";
+        + L" --app-dir " + quote_win_arg(app_dir.wstring())
+        + L" --relaunch " + quote_win_arg((app_dir / L"valinor-launcher.exe").wstring());
     for (const auto & ra : valinor_get_relaunch_args()) {
         cmd += L" --relaunch-arg " + quote_win_arg(to_wide(ra));
     }
@@ -933,7 +1097,17 @@ bool valinor_download_and_extract_therock(
         if (on_state) on_state({ phase, msg, dl, tot, spd });
     };
 
-    const std::string url = valinor_therock_tarball_url(gpu_family);
+    if (!valinor_is_allowed_rocm_family(gpu_family)) {
+        err_out = "Refusing ROCm download: invalid gpu_family (expected gfx103X, gfx110X, or gfx120X)";
+        emit("error", err_out);
+        return false;
+    }
+    // Always construct URL and local tarball filename strictly from the canonical allowlisted token.
+    const std::string fam =
+        (gpu_family == "gfx103X") ? "gfx103X" :
+        (gpu_family == "gfx120X") ? "gfx120X" : "gfx110X";
+
+    const std::string url = valinor_therock_tarball_url(fam);
     std::error_code ec;
     fs::path dst_root = target_dir.empty()
         ? (fs::u8path(valinor_get_data_dir()) / "rocm-10.2")
@@ -942,14 +1116,14 @@ bool valinor_download_and_extract_therock(
     fs::create_directories(dl_dir, ec);
     fs::create_directories(dst_root, ec);
 
-    fs::path tarball = dl_dir / ("therock-" + gpu_family + "-10.2.0.tar.gz");
-    emit("downloading", "Downloading AMD ROCm 10.2 (" + gpu_family + ")...");
+    fs::path tarball = dl_dir / ("therock-" + fam + "-10.2.0.tar.gz");
+    emit("downloading", "Downloading AMD ROCm 10.2 (" + fam + ")...");
     bool ok = valinor_http_download(
         url,
         tarball.u8string(),
         {},
         [&](const ValinorDownloadProgress & p) {
-            emit("downloading", "Downloading AMD ROCm 10.2 (" + gpu_family + ")...", p.downloaded_bytes, p.total_bytes, p.speed_bps);
+            emit("downloading", "Downloading AMD ROCm 10.2 (" + fam + ")...", p.downloaded_bytes, p.total_bytes, p.speed_bps);
         },
         cancel_flag,
         err_out);
@@ -961,7 +1135,7 @@ bool valinor_download_and_extract_therock(
     emit("applying", "Extracting AMD ROCm 10.2 runtime (this may take 1-2 minutes)...");
 #if defined(_WIN32)
     // Windows 10/11 includes bsdtar (tar.exe) natively
-    std::wstring cmd = L"tar.exe -xzf \"" + tarball.wstring() + L"\" -C \"" + dst_root.wstring() + L"\"";
+    std::wstring cmd = L"tar.exe -xzf " + quote_win_arg(tarball.wstring()) + L" -C " + quote_win_arg(dst_root.wstring());
     int rc = run_hidden_command_win(cmd);
     if (rc != 0) {
         err_out = "tar.exe extraction failed (exit code " + std::to_string(rc) + ")";

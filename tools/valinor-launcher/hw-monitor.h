@@ -12,6 +12,8 @@ struct ValinorGpuTelemetry {
     uint32_t    luid_low       = 0;
     uint64_t    vram_used_mib  = 0;
     uint64_t    vram_total_mib = 0;
+    int64_t     server_vram_mib = 0;  // used by our own server process, -1 = this platform can't tell
+    uint64_t    other_vram_mib  = 0;  // used by everything else (filled in by the launcher core)
     double      vram_pct       = 0.0;
     double      gpu_util_pct   = 0.0;
     bool        is_discrete    = false;
@@ -54,6 +56,9 @@ public:
 
     // Optionally prefer a specific AMD discrete GPU index (0-based among discrete AMD GPUs).
     void set_preferred_amd_index(int idx);
+
+    // Process whose VRAM use is reported as server_vram_mib (0 = none).
+    void set_server_pid(uint32_t pid);
 
 private:
     struct Impl;

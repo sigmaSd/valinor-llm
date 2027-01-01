@@ -6,9 +6,11 @@
 #include "valinor/core/log.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/model_runner.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
@@ -216,6 +218,7 @@ struct ServerCliOptions {
     std::filesystem::path draft_path;
     std::filesystem::path mmproj_path;
     std::filesystem::path loop_adapter_path;
+    std::filesystem::path models_dir;
     std::string           host                  = "127.0.0.1";
     int                   port                  = 9931;
     std::optional<uint32_t> n_ctx;
@@ -235,6 +238,7 @@ struct ServerCliOptions {
     std::optional<bool>   suffix_draft_override;
     std::optional<uint32_t> suffix_depth_override;
     std::optional<uint32_t> spec_draft_n_max;
+    std::filesystem::path   spec_draft_vocab_path;
     std::string           reasoning             = "auto";
     std::string           reasoning_preserve    = "auto";
     std::string           reasoning_effort      = "high";
@@ -293,6 +297,10 @@ struct ServerCliOptions {
     uint32_t              prompt_learn_min_tokens = 256u;
     uint32_t              prompt_learn_min_hits   = 2u;
     uint32_t              prompt_learn_max_pinned = 8u;
+    std::vector<engine::hooks::LoraCliSpec>        lora_specs;
+    std::vector<engine::hooks::LoraDefaultCliSpec> lora_default_specs;
+    bool                  elastic_kv              = false;
+    uint32_t              elastic_kv_near_tokens  = 1024u;
 };
 
 void print_usage() {
@@ -312,6 +320,7 @@ void print_usage() {
         << "  --vision-cache-ram <MiB>   SHA-256 multi-turn vision embedding RAM cache cap (default: 512, 0=off)\n"
         << "  --no-initial-model         Start server in standby mode without loading a model\n"
         << "  --allow-unloaded           Allow starting without -m (standby mode for /api/models/load)\n"
+        << "  --models-dir <dir>         Restrict POST /api/models/load paths to files under <dir>\n"
         << "  --idle-unload-sec <N>      Auto-unload model after N idle seconds (0 = off)\n"
         << "  --no-auto-reload           Return 503 after idle unload instead of auto-reloading\n"
         << "  --host <addr>              Bind address (default: 127.0.0.1)\n"
@@ -319,6 +328,11 @@ void print_usage() {
         << "  -c, --ctx-size <N>         Context window size\n"
         << "  --kv-k, -ctk <dtype>       K cache dtype: f16|fp8|q8|q6|q5|q4\n"
         << "  --kv-v, -ctv <dtype>       V cache dtype: f16|fp8|q8|q6|q5|q4\n"
+        << "  --elastic-kv               Enable Elastic KV near-F16 / far-Q6/Q4 precision tiering under VRAM pressure\n"
+        << "  --no-elastic-kv            Disable Elastic KV precision tiering (default: off)\n"
+        << "  --elastic-kv-near <N>      Recent near-window tokens kept in high precision (multiple of 16, default: 1024)\n"
+        << "  --lora <[id=]path[:scale]> Register a GGUF LoRA adapter (bare path derives id from filename; repeatable)\n"
+        << "  --lora-default <spec>      Activate a registered LoRA by default: <id>, <id>:<scale>, or 'all' (repeatable)\n"
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
         << "  --ignore-busy              Treat busy GPUs as idle during --valinor-auto-dry-run estimation\n"
@@ -566,6 +580,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             opts.allow_unloaded   = true;
         } else if (arg == "--allow-unloaded") {
             opts.allow_unloaded = true;
+        } else if (arg == "--models-dir") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.models_dir = std::filesystem::path(*v);
         } else if (arg == "--idle-unload-sec") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -712,6 +730,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
                 return false;
             }
             opts.spec_draft_n_max = parsed;
+        } else if (arg == "--spec-draft-vocab") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_draft_vocab_path = std::filesystem::path(*v);
         } else if (arg == "--reasoning") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1022,12 +1044,82 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             if (!parse_u32(arg, *v, opts.prompt_learn_max_pinned)) return false;
+        } else if (arg == "--lora") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto parsed = engine::hooks::parse_lora_cli_spec(*v);
+            if (!parsed.ok()) {
+                err = parsed.status().message;
+                return false;
+            }
+            for (const auto& existing : opts.lora_specs) {
+                if (existing.id == parsed.value().id) {
+                    err = "duplicate --lora adapter id '" + parsed.value().id + "'";
+                    return false;
+                }
+            }
+            opts.lora_specs.push_back(std::move(parsed.value()));
+        } else if (arg == "--lora-default") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto parsed = engine::hooks::parse_lora_default_cli_spec(*v);
+            if (!parsed.ok()) {
+                err = parsed.status().message;
+                return false;
+            }
+            opts.lora_default_specs.push_back(std::move(parsed.value()));
+        } else if (arg == "--elastic-kv") {
+            opts.elastic_kv = true;
+        } else if (arg == "--no-elastic-kv") {
+            opts.elastic_kv = false;
+        } else if (arg == "--elastic-kv-near") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            uint32_t parsed = 0u;
+            if (!parse_u32(arg, *v, parsed) || parsed == 0u ||
+                (parsed % engine::kernels::kKvBlockSize) != 0u) {
+                err = "invalid --elastic-kv-near '" + std::string(*v) +
+                      "' (expected positive multiple of " + std::to_string(engine::kernels::kKvBlockSize) + ")";
+                return false;
+            }
+            opts.elastic_kv             = true;
+            opts.elastic_kv_near_tokens = parsed;
         } else {
             err = "unrecognized option: " + std::string(arg);
             return false;
         }
     }
     return true;
+}
+
+uint64_t compute_lora_vram_bytes_for_autopilot(
+    const std::vector<engine::hooks::LoraCliSpec>& specs,
+    uint32_t max_batch) {
+    if (specs.empty()) {
+        return 0u;
+    }
+    uint64_t total_bytes    = 0u;
+    size_t   valid_adapters = 0u;
+    for (const auto& ls : specs) {
+        auto est = engine::hooks::estimate_lora_gguf_vram_bytes(ls.path);
+        if (est.ok()) {
+            total_bytes += est.value();
+            ++valid_adapters;
+        } else {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Skipping unreadable LoRA GGUF during Autopilot VRAM estimation",
+                "adapter_id=" + ls.id + " path=" + ls.path.string() + " error=" + est.status().to_string(),
+                "Verify --lora <[id=]path[:scale]> points to a readable GGUF LoRA adapter file.");
+        }
+    }
+    if (valid_adapters > 0u) {
+        total_bytes +=
+            static_cast<uint64_t>(std::max<uint32_t>(max_batch, 32u)) *
+            engine::hooks::kMaxLoraRank * sizeof(float);
+    }
+    return total_bytes;
 }
 
 int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::string>& raw_args) {
@@ -1088,6 +1180,17 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
         inp.overrides.has_mmproj   = true;
         inp.overrides.mmproj_bytes = std::filesystem::file_size(opts.mmproj_path, ec);
     }
+    if (!opts.lora_specs.empty()) {
+        const uint32_t est_ub =
+            (opts.n_ubatch.has_value() && *opts.n_ubatch > 0u)
+                ? *opts.n_ubatch
+                : ((inp.overrides.n_ubatch.has_value() && *inp.overrides.n_ubatch > 0)
+                       ? static_cast<uint32_t>(*inp.overrides.n_ubatch)
+                       : ((inp.overrides.n_batch.has_value() && *inp.overrides.n_batch > 0)
+                              ? static_cast<uint32_t>(*inp.overrides.n_batch)
+                              : 2048u));
+        inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(opts.lora_specs, est_ub);
+    }
     inp.overrides.ignore_busy_gpus = inp.overrides.ignore_busy_gpus || opts.ignore_busy_gpus;
 
     auto plan = core::plan_autopilot(inp);
@@ -1097,7 +1200,8 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
             plan.planned_vision_extra_mib = 0u;
             plan.planned_total_vram_mib   =
                 plan.planned_static_weights_mib + plan.planned_state_kv_mib +
-                plan.planned_scratch_mib + plan.planned_dynamic_pool_mib;
+                plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
+                plan.planned_lora_mib;
         } else {
             auto vis_est        = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(opts.mmproj_path);
             auto vis_stream_est = engine::vision::MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes(opts.mmproj_path);
@@ -1113,7 +1217,7 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
                 const uint64_t existing_r0_dyn = plan.planned_dynamic_pool_mib * kMiB;
                 const uint64_t r0_pre_vision_bytes =
                     (plan.planned_static_weights_mib + plan.planned_state_kv_mib +
-                     plan.planned_scratch_mib) * kMiB + existing_r0_dyn;
+                     plan.planned_scratch_mib + plan.planned_lora_mib) * kMiB + existing_r0_dyn;
 
                 engine::vision::VisionPoolSizingInput vsin{};
                 vsin.full_vram_bytes         = vis_est.value();
@@ -1136,7 +1240,7 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
                 plan.planned_total_vram_mib   =
                     plan.planned_static_weights_mib + plan.planned_state_kv_mib +
                     plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
-                    plan.planned_vision_extra_mib;
+                    plan.planned_vision_extra_mib + plan.planned_lora_mib;
             }
         }
     }
@@ -1174,59 +1278,58 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     const server::ModelLoadSpec& spec,
     bool is_initial_load,
     LoadedBundleMeta* out_meta = nullptr) {
-    if (spec.model_path.empty()) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "model path is empty");
-    }
-    const std::filesystem::path model_path(spec.model_path);
-    std::error_code ec;
-    if (!std::filesystem::exists(model_path, ec)) {
-        const std::string detail = ec ? ec.message() : "file does not exist";
+    if (auto vst = server::validate_local_gguf_path(spec.model_path, base_opts.models_dir, "model"); !vst.ok()) {
         (void)core::log_diag_error(
             "server",
             "gguf",
-            "Model GGUF file not found",
-            "path=" + spec.model_path + " os_error=" + detail,
-            "Verify the -m / --model file path and permissions.");
-        return core::Status::Error(core::ErrorCode::NotFound, "model file not found: " + spec.model_path + " (" + detail + ")");
+            "Model GGUF path validation failed",
+            "path=" + spec.model_path + " error=" + vst.to_string(),
+            "Verify the -m / --model file path is a local regular GGUF file (within --models-dir if set).");
+        return vst;
     }
+    const std::filesystem::path model_path(spec.model_path);
+    std::error_code ec;
 
     std::filesystem::path draft_path =
         !spec.draft_model_path.empty() ? std::filesystem::path(spec.draft_model_path) : std::filesystem::path{};
-    if (!draft_path.empty() && !std::filesystem::exists(draft_path, ec)) {
-        const std::string detail = ec ? ec.message() : "file does not exist";
-        (void)core::log_diag_error(
-            "server",
-            "drafter",
-            "Draft model GGUF file not found",
-            "path=" + spec.draft_model_path + " os_error=" + detail,
-            "Verify the -md / --draft-model file path or omit -md to run without speculative drafting.");
-        return core::Status::Error(core::ErrorCode::NotFound, "draft model file not found: " + spec.draft_model_path + " (" + detail + ")");
+    if (!draft_path.empty()) {
+        if (auto vst = server::validate_local_gguf_path(spec.draft_model_path, base_opts.models_dir, "draft_model"); !vst.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "drafter",
+                "Draft model GGUF path validation failed",
+                "path=" + spec.draft_model_path + " error=" + vst.to_string(),
+                "Verify the -md / --draft-model file path or omit -md to run without speculative drafting.");
+            return vst;
+        }
     }
 
     std::filesystem::path mmproj_path =
         !spec.mmproj_path.empty() ? std::filesystem::path(spec.mmproj_path) : std::filesystem::path{};
-    if (!mmproj_path.empty() && !std::filesystem::exists(mmproj_path, ec)) {
-        const std::string detail = ec ? ec.message() : "file does not exist";
-        (void)core::log_diag_error(
-            "server",
-            "vision",
-            "Vision projector (--mmproj) GGUF file not found",
-            "path=" + spec.mmproj_path + " os_error=" + detail,
-            "Verify the --mmproj file path or omit --mmproj to run text-only.");
-        return core::Status::Error(core::ErrorCode::NotFound, "mmproj file not found: " + spec.mmproj_path + " (" + detail + ")");
+    if (!mmproj_path.empty()) {
+        if (auto vst = server::validate_local_gguf_path(spec.mmproj_path, base_opts.models_dir, "mmproj"); !vst.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "vision",
+                "Vision projector (--mmproj) GGUF path validation failed",
+                "path=" + spec.mmproj_path + " error=" + vst.to_string(),
+                "Verify the --mmproj file path or omit --mmproj to run text-only.");
+            return vst;
+        }
     }
 
     std::filesystem::path loop_adapter_path =
         !spec.loop_adapter_path.empty() ? std::filesystem::path(spec.loop_adapter_path) : std::filesystem::path{};
-    if (!loop_adapter_path.empty() && !std::filesystem::exists(loop_adapter_path, ec)) {
-        const std::string detail = ec ? ec.message() : "file does not exist";
-        (void)core::log_diag_error(
-            "server",
-            "gguf",
-            "Loop adapter GGUF file not found",
-            "path=" + spec.loop_adapter_path + " os_error=" + detail,
-            "Verify the --loop-adapter file path or omit --loop-adapter.");
-        return core::Status::Error(core::ErrorCode::NotFound, "loop adapter file not found: " + spec.loop_adapter_path + " (" + detail + ")");
+    if (!loop_adapter_path.empty()) {
+        if (auto vst = server::validate_local_gguf_path(spec.loop_adapter_path, base_opts.models_dir, "loop_adapter"); !vst.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "gguf",
+                "Loop adapter GGUF path validation failed",
+                "path=" + spec.loop_adapter_path + " error=" + vst.to_string(),
+                "Verify the --loop-adapter file path or omit --loop-adapter.");
+            return vst;
+        }
     }
 
     core::RealEnvProvider env;
@@ -1426,6 +1529,17 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 inp.overrides.has_mmproj   = true;
                 inp.overrides.mmproj_bytes = std::filesystem::file_size(mmproj_path, ec);
             }
+            if (!base_opts.lora_specs.empty()) {
+                const uint32_t est_ub =
+                    (base_opts.n_ubatch.has_value() && *base_opts.n_ubatch > 0u)
+                        ? *base_opts.n_ubatch
+                        : ((inp.overrides.n_ubatch.has_value() && *inp.overrides.n_ubatch > 0)
+                               ? static_cast<uint32_t>(*inp.overrides.n_ubatch)
+                               : ((inp.overrides.n_batch.has_value() && *inp.overrides.n_batch > 0)
+                                      ? static_cast<uint32_t>(*inp.overrides.n_batch)
+                                      : 2048u));
+                inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(base_opts.lora_specs, est_ub);
+            }
             const auto plan = core::plan_autopilot(inp);
             for (const auto& w : plan.warnings) {
                 (void)core::log_diag_warn(
@@ -1586,6 +1700,97 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.max_ctx                   = resolved_ctx;
     lcfg.max_prefill_chunk         = resolved_ubatch;
     lcfg.max_parallel_slots        = resolved_parallel;
+    if (base_opts.elastic_kv) {
+        server::ElasticKvBudgetInput ekin{};
+        ekin.kv_k_dtype            = resolved_kv_k;
+        ekin.kv_v_dtype            = resolved_kv_v;
+        ekin.has_explicit_kv_k     = has_explicit_kv_k;
+        ekin.has_explicit_kv_v     = has_explicit_kv_v;
+        ekin.requested_near_tokens = base_opts.elastic_kv_near_tokens;
+        ekin.max_ctx               = resolved_ctx;
+        ekin.max_prefill_chunk     = resolved_ubatch;
+        ekin.max_parallel_slots    = resolved_parallel;
+        if (active_plan.has_value() && !resolved_kv_host_sparse && model_summary_res.ok()) {
+            const auto& ms = model_summary_res.value();
+            const uint32_t ws = std::max<uint32_t>(
+                1u,
+                (resolved_tp > 0u) ? resolved_tp : static_cast<uint32_t>(std::max(1, active_plan->world_size)));
+            ekin.rank0_kv_heads = (ms.head_count_kv > 0u)
+                                      ? std::max<uint32_t>(1u, (ms.head_count_kv + ws - 1u) / ws)
+                                      : 0u;
+            ekin.head_dim = (ms.key_length > 0u)
+                                ? ms.key_length
+                                : ((ms.embedding_length > 0u && ms.head_count > 0u)
+                                       ? (ms.embedding_length / ms.head_count)
+                                       : 128u);
+            ekin.swa_window = ms.sliding_window;
+            if (ms.architecture == "nemotron_h_moe") {
+                // Nemotron-H hybrid: attention layers are the non-Mamba/non-MoE layers (6 full layers on Cascade-3).
+                ekin.n_full_layers = (ms.n_attn_layers > 0u)
+                                         ? ms.n_attn_layers
+                                         : ((ms.block_count > 0u) ? std::max<uint32_t>(1u, ms.block_count / 8u) : 0u);
+                ekin.n_swa_layers  = 0u;
+            } else if (ms.sliding_window > 0u && ms.architecture == "muse-glimmer") {
+                ekin.n_full_layers = (ms.block_count + 3u) / 4u;
+                ekin.n_swa_layers  = ms.block_count - ekin.n_full_layers;
+            } else if (ms.sliding_window > 0u) {
+                ekin.n_full_layers = 0u;
+                ekin.n_swa_layers  = ms.block_count;
+            } else {
+                ekin.n_full_layers = ms.block_count;
+                ekin.n_swa_layers  = 0u;
+            }
+            constexpr uint64_t kMiB = 1024ull * 1024ull;
+            if (active_plan->planned_vram_budget_mib > active_plan->planned_total_vram_mib + 256u) {
+                ekin.spare_vram_bytes =
+                    (active_plan->planned_vram_budget_mib - active_plan->planned_total_vram_mib - 256u) * kMiB;
+            }
+            ekin.enforce_budget = (ekin.n_full_layers > 0u && ekin.rank0_kv_heads > 0u);
+        }
+
+        auto ek_plan_res = server::plan_server_elastic_kv_under_budget(ekin);
+        if (!ek_plan_res.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "elastic-kv",
+                "Invalid Elastic KV near/far KV cache configuration",
+                "near_k=" + std::string(engine::kernels::kv_dtype_name(resolved_kv_k)) +
+                    " near_v=" + std::string(engine::kernels::kv_dtype_name(resolved_kv_v)) +
+                    " near_window_tokens=" + std::to_string(base_opts.elastic_kv_near_tokens) +
+                    " error=" + ek_plan_res.status().to_string(),
+                "Use higher-precision near KV dtypes (e.g. -ctk f16 -ctv f16 or -ctk q8 -ctv q8) with --elastic-kv, or pass --no-elastic-kv when forcing Q4 KV.");
+            return ek_plan_res.status();
+        }
+        const auto& ekp = ek_plan_res.value();
+        if (ekp.bypassed_for_budget) {
+            constexpr uint64_t kMiB = 1024ull * 1024ull;
+            (void)core::log_diag_warn(
+                "server",
+                "elastic-kv",
+                "Bypassed --elastic-kv to stay within Autopilot local VRAM budget",
+                "kv_k=" + std::string(engine::kernels::kv_dtype_name(ekp.resolved_kv_k)) +
+                    " kv_v=" + std::string(engine::kernels::kv_dtype_name(ekp.resolved_kv_v)) +
+                    " budget_kv_mib=" + std::to_string(ekp.budget_kv_bytes / kMiB) +
+                    " near_window_tokens=" + std::to_string(base_opts.elastic_kv_near_tokens),
+                "Lower --ctx-size, reduce --elastic-kv-near, or pass --valinor-auto off with explicit -ctk/-ctv.");
+        } else {
+            resolved_kv_k = ekp.resolved_kv_k;
+            resolved_kv_v = ekp.resolved_kv_v;
+            lcfg.elastic_kv = ekp.elastic_cfg;
+            if (ekp.promoted_k || ekp.promoted_v || ekp.shrunk_near_window) {
+                (void)core::log_diag_info(
+                    "server",
+                    "elastic-kv",
+                    "Configured Elastic KV within Autopilot KV VRAM budget",
+                    "near_k=" + std::string(engine::kernels::kv_dtype_name(ekp.elastic_cfg.near_k_dtype)) +
+                        " near_v=" + std::string(engine::kernels::kv_dtype_name(ekp.elastic_cfg.near_v_dtype)) +
+                        " far_k=" + std::string(engine::kernels::kv_dtype_name(ekp.elastic_cfg.far_k_dtype)) +
+                        " far_v=" + std::string(engine::kernels::kv_dtype_name(ekp.elastic_cfg.far_v_dtype)) +
+                        " near_window_tokens=" + std::to_string(ekp.elastic_cfg.near_window_tokens),
+                    "Pass explicit -ctk/-ctv and --elastic-kv-near to customize near/far KV tiers.");
+            }
+        }
+    }
     lcfg.kv_k_dtype                = resolved_kv_k;
     lcfg.kv_v_dtype                = resolved_kv_v;
     lcfg.kv_backing                = resolved_kv_host_sparse
@@ -1601,6 +1806,18 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.tp_q8_prefill_threshold   = resolved_tp_q8_threshold;
     lcfg.gfx12_native_wmma         = resolved_gfx12_native_wmma;
     lcfg.gfx12_tiled_act           = resolved_gfx12_tiled_act;
+    if (active_plan.has_value()) {
+        if (active_plan->host_arena_mode == core::HostArenaMode::AllVram) {
+            // CAT3-R5-H2: Explicit UINT64_MAX sentinel for unlimited ALL-VRAM placement so 0 bytes
+            // unambiguously means 0 MiB VRAM experts (100% host RAM placement on tight GPUs).
+            lcfg.moe_vram_expert_budget_bytes = std::numeric_limits<uint64_t>::max();
+        } else {
+            lcfg.moe_vram_expert_budget_bytes =
+                active_plan->moe_vram_expert_budget_mib * 1024ull * 1024ull;
+        }
+    } else {
+        lcfg.moe_vram_expert_budget_bytes = std::numeric_limits<uint64_t>::max();
+    }
     lcfg.loop_adapter_path         = loop_adapter_path;
     lcfg.loop_start_override       = spec.loop_start;
     lcfg.loop_end_override         = spec.loop_end;
@@ -1808,7 +2025,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             r0_pre_vision_bytes =
                 (active_plan->planned_static_weights_mib +
                  active_plan->planned_state_kv_mib +
-                 active_plan->planned_scratch_mib) * kMiB + existing_r0_dyn;
+                 active_plan->planned_scratch_mib +
+                 active_plan->planned_lora_mib) * kMiB + existing_r0_dyn;
         } else if (model_summary_res.ok()) {
             const auto& ms = model_summary_res.value();
             uint64_t dense_b = (ms.dense_bytes > 0u) ? ms.dense_bytes : ms.total_tensor_bytes;
@@ -1860,8 +2078,16 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 kv_est_b = (static_cast<uint64_t>(n_full) * full_blks +
                             static_cast<uint64_t>(n_swa) * swa_blks) * blk_b + 64ull * kMiB;
             }
+            const uint64_t lora_vram_b =
+                base_opts.lora_specs.empty()
+                    ? 0u
+                    : compute_lora_vram_bytes_for_autopilot(
+                          base_opts.lora_specs,
+                          std::max<uint32_t>(
+                              lcfg.max_prefill_chunk,
+                              std::max<uint32_t>(lcfg.max_parallel_slots, 32u)));
             const uint64_t scratch_est_b = 512ull * kMiB;
-            r0_pre_vision_bytes = rank0_static_b + kv_est_b + scratch_est_b + existing_r0_dyn;
+            r0_pre_vision_bytes = rank0_static_b + kv_est_b + scratch_est_b + lora_vram_b + existing_r0_dyn;
         }
 
         engine::vision::VisionPoolSizingInput vsin{};
@@ -1889,8 +2115,70 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
+    // 3a. Optional per-request LoRA adapter registry & host validation (--lora <id=path[:scale]>).
+    //     Host loading & architecture validation (M8) run fail-fast BEFORE reading model weights;
+    //     GPU upload runs right AFTER runner->load() so multi-GPU TP shard plans (C1, including
+    //     row-parallel A-column slicing and Mamba-2 5-span gathered SsmIn) match the loaded runner!
+    //     When no --lora flags are supplied, lcfg.lora_hook stays nullptr (0% hot-path overhead).
+    std::shared_ptr<engine::hooks::LoraHook> lora_hook;
+    const std::string expected_model_arch =
+        model_summary_res.ok() ? model_summary_res.value().architecture : std::string{};
+    if (!base_opts.lora_specs.empty()) {
+        auto lh = std::make_shared<engine::hooks::LoraHook>();
+        for (const auto& ls : base_opts.lora_specs) {
+            if (auto lst = lh->registry().load_from_gguf(
+                    ls.path, ls.id, ls.scale, nullptr, expected_model_arch); !lst.ok()) {
+                (void)core::log_diag_error(
+                    "server",
+                    "lora",
+                    "Failed loading LoRA adapter GGUF",
+                    "adapter_id=" + ls.id + " path=" + ls.path.string() + " error=" + lst.to_string(),
+                    "Verify --lora <id=path[:scale]> points to a valid GGUF LoRA adapter matching the model architecture.");
+                return lst;
+            }
+        }
+        lcfg.lora_hook = lh.get();
+        lora_hook      = std::move(lh);
+    }
+
     if (auto st = runner->load(lcfg); !st.ok()) {
         return st;
+    }
+
+    // 3a-post. Finalize LoRA architecture check against loaded runner spec (M8) and upload
+    //          per-rank TP-sharded LoRA weights using the runner's exact shard layout (C1).
+    if (lora_hook != nullptr) {
+        if (auto ast = lora_hook->validate_against_model_arch(runner->spec().architecture); !ast.ok()) {
+            return ast;
+        }
+        std::vector<int> rank_devs;
+        if (!lcfg.world.ranks.empty()) {
+            rank_devs.reserve(lcfg.world.ranks.size());
+            for (const auto& r : lcfg.world.ranks) {
+                rank_devs.push_back(r.device_id);
+            }
+        } else {
+            rank_devs.push_back(rank0_device_id);
+        }
+        const uint32_t max_lora_T = std::max<uint32_t>(
+            lcfg.max_prefill_chunk,
+            std::max<uint32_t>(lcfg.max_parallel_slots, 32u));
+        const auto shard_plan = runner->build_lora_tp_shard_plan();
+        const engine::LoraTpShardPlan* plan_ptr =
+            (!shard_plan.empty() && shard_plan.world_size() == static_cast<uint32_t>(rank_devs.size()))
+                ? &shard_plan
+                : nullptr;
+        if (auto ist = lora_hook->init_gpu_ranks(rank_devs, max_lora_T, 0u, plan_ptr); !ist.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "lora",
+                "Failed uploading LoRA adapters to GPU",
+                "adapters=" + std::to_string(base_opts.lora_specs.size()) +
+                    " world_size=" + std::to_string(rank_devs.size()) +
+                    " error=" + ist.to_string(),
+                "Verify GPU VRAM headroom, TP shard layout, and ROCm device availability, then retry.");
+            return ist;
+        }
     }
 
     // 3b. Optional clean-room Muse Vision Encoder (--mmproj, --mmproj-lazy-gpu, --mmproj-gpu-ttl)
@@ -1921,12 +2209,12 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     std::unique_ptr<engine::IDrafter> active_drafter;
     std::shared_ptr<DrafterAuxOwners> aux_owners;
 
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
+    if (runner->is_gpu_runner()) {
         if (resolved_split_k > 0u) {
-            muse->set_gemm_split_k_override(resolved_split_k);
+            runner->set_gemm_split_k_override(resolved_split_k);
         }
         if (base_opts.profile_roofline) {
-            muse->set_profile_roofline(true);
+            runner->set_profile_roofline(true);
         }
         std::unique_ptr<engine::spec::DFlash2Drafter> dflash_owner;
         std::unique_ptr<engine::spec::SuffixDrafter>  suffix_owner;
@@ -1935,33 +2223,46 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             engine::spec::DFlash2LoadConfig dcfg{};
             dcfg.draft_path                = draft_path;
             dcfg.device_id                 = rank0_device_id;
-            dcfg.vram_arena                = &muse->rank_arena(0u);
-            dcfg.shared_token_embd         = muse->shared_token_embd(0u);
-            dcfg.shared_lm_head            = muse->shared_lm_head(0u);
-            if (muse->world_size() >= 2u) {
-                dcfg.tp_lm_head_ranks.reserve(muse->world_size());
-                dcfg.tp_ranks.reserve(muse->world_size());
-                for (uint32_t r = 0u; r < muse->world_size(); ++r) {
+            dcfg.vram_arena                = runner->rank_arena_ptr(0u);
+            dcfg.shared_token_embd         = runner->shared_token_embd_tensor(0u);
+            dcfg.shared_lm_head            = runner->shared_lm_head_tensor(0u);
+            if (!base_opts.spec_draft_vocab_path.empty()) {
+                auto dv_res = engine::spec::load_draft_vocab_file(base_opts.spec_draft_vocab_path);
+                if (!dv_res.ok()) {
+                    (void)core::log_diag_error(
+                        "server",
+                        "drafter",
+                        "Failed loading --spec-draft-vocab file",
+                        "path=" + base_opts.spec_draft_vocab_path.string() + " error=" + dv_res.status().to_string(),
+                        "Verify --spec-draft-vocab points to a valid binary int32 token ID table.");
+                    return dv_res.status();
+                }
+                dcfg.draft_to_target_vocab = std::move(dv_res.value());
+            }
+            if (runner->world_size() >= 2u) {
+                dcfg.tp_lm_head_ranks.reserve(runner->world_size());
+                dcfg.tp_ranks.reserve(runner->world_size());
+                for (uint32_t r = 0u; r < runner->world_size(); ++r) {
                     engine::spec::DFlash2TpLmHeadRank tr{};
-                    tr.device_id    = muse->rank_device_id(r);
-                    tr.W_lm_head    = muse->shared_lm_head(r);
-                    tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
-                    tr.stream       = &muse->rank_stream(r);
+                    tr.device_id    = runner->rank_device_id(r);
+                    tr.W_lm_head    = runner->shared_lm_head_tensor(r);
+                    tr.vocab_offset = runner->shared_lm_head_vocab_offset(r);
+                    tr.stream       = runner->rank_stream_ptr(r);
                     dcfg.tp_lm_head_ranks.push_back(tr);
 
                     engine::spec::DFlash2TpRankConfig rk{};
                     rk.rank                = r;
-                    rk.device_id           = muse->rank_device_id(r);
-                    rk.vram_arena          = &muse->rank_arena(r);
-                    rk.shared_token_embd   = muse->shared_token_embd(r);
-                    rk.shared_lm_head      = muse->shared_lm_head(r);
-                    rk.vocab_offset        = muse->shared_lm_head_vocab_offset(r);
-                    rk.stream              = &muse->rank_stream(r);
-                    rk.tap_bufs_dev        = muse->tap_buffers_dev(r);
-                    rk.header_tap_bufs_dev = muse->header_tap_buffers_dev(r);
+                    rk.device_id           = runner->rank_device_id(r);
+                    rk.vram_arena          = runner->rank_arena_ptr(r);
+                    rk.shared_token_embd   = runner->shared_token_embd_tensor(r);
+                    rk.shared_lm_head      = runner->shared_lm_head_tensor(r);
+                    rk.vocab_offset        = runner->shared_lm_head_vocab_offset(r);
+                    rk.stream              = runner->rank_stream_ptr(r);
+                    rk.tap_bufs_dev        = runner->tap_buffers_dev(r);
+                    rk.header_tap_bufs_dev = runner->header_tap_buffers_dev(r);
                     dcfg.tp_ranks.push_back(std::move(rk));
                 }
-                dcfg.tp_world      = &muse->tp_world();
+                dcfg.tp_world      = runner->tp_world_ptr();
                 dcfg.tp_shard_body = use_tp_draft_shard;
             }
             dcfg.lm_logit_scale            = 1.0f;
@@ -1970,9 +2271,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             dcfg.enable_graphs             = !base_opts.no_graphs;
             dcfg.host_fc_weight            = eff_host_drafter_fc;
             dcfg.max_ingest_tokens         = draft_max_ingest;
-            if (eff_host_drafter_fc && muse->decode_staging_slab_dev(0u) != nullptr) {
-                dcfg.fc_stage_vram_ptr   = muse->decode_staging_slab_dev(0u);
-                dcfg.fc_stage_vram_bytes = muse->decode_staging_slab_bytes(0u);
+            if (eff_host_drafter_fc && runner->decode_staging_slab_dev(0u) != nullptr) {
+                dcfg.fc_stage_vram_ptr   = runner->decode_staging_slab_dev(0u);
+                dcfg.fc_stage_vram_bytes = runner->decode_staging_slab_bytes(0u);
             }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && !defined(_WIN32)
             // Promote selector codebooks (~395 MiB) into VRAM ONLY when the target fits natively
@@ -1997,8 +2298,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     "Verify the drafter GGUF matches the target model and VRAM budget, or omit -md.");
                 return st;
             }
-            if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
-                const auto& vt = muse->rank_arena(0u).telemetry();
+            if ((lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) && runner->rank_arena_ptr(0u) != nullptr) {
+                const auto& vt = runner->rank_arena_ptr(0u)->telemetry();
                 const auto  ds = df->stats();
                 const double m = 1.0 / (1024.0 * 1024.0);
                 std::cerr << "[valinor-server] DENSE_HOST_STREAM: K=" << lcfg.overflow_ffn_layers
@@ -2042,8 +2343,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         // Eager vision GPU lease (only when --no-mmproj-lazy-gpu fits VRAM) runs AFTER drafter loads
         // so DFlash2 always claims its DynamicPool first without load-order contention.
         if (vision_encoder && !resolved_lazy_effective && base_opts.mmproj_offload &&
-            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-            if (auto lst = vision_encoder->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
+            runner->world_size() >= 1u && runner->rank_arena_ptr(0u) != nullptr &&
+            runner->rank_arena_ptr(0u)->device_id() >= 0) {
+            if (auto lst = vision_encoder->acquire_gpu_lease(*runner->rank_arena_ptr(0u)); !lst.ok()) {
                 (void)core::log_diag_warn(
                     "server",
                     "vision",
@@ -2072,6 +2374,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     bundle.mmproj_path       = mmproj_path.string();
     bundle.loop_adapter_path = loop_adapter_path.string();
     bundle.load_options      = spec;
+    bundle.lora_hook         = std::move(lora_hook);
     bundle.runner            = std::move(runner);
     bundle.vision_encoder    = std::move(vision_encoder);
     bundle.aux_owner         = std::move(aux_owners);
@@ -2119,6 +2422,31 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     const ScopedWinTimerPeriod win_timer_guard(1u);
 #endif
+
+    if (opts.elastic_kv) {
+        const auto near_k = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+        const auto near_v = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+        auto ek_res = engine::kv::make_elastic_kv_config(near_k, near_v, opts.elastic_kv_near_tokens);
+        if (!ek_res.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "elastic-kv",
+                "Invalid Elastic KV configuration",
+                "near_k=" + std::string(engine::kernels::kv_dtype_name(near_k)) +
+                    " near_v=" + std::string(engine::kernels::kv_dtype_name(near_v)) +
+                    " near_window_tokens=" + std::to_string(opts.elastic_kv_near_tokens) +
+                    " error=" + ek_res.status().to_string(),
+                "Use higher-precision near KV dtypes (e.g. -ctk f16 -ctv f16 or -ctk q8 -ctv q8) with --elastic-kv, and ensure --elastic-kv-near is a positive multiple of 16.");
+            return 2;
+        }
+    }
+
+    if (!opts.lora_default_specs.empty()) {
+        auto def_check = engine::hooks::resolve_default_lora_cli_specs(opts.lora_specs, opts.lora_default_specs);
+        if (!def_check.ok()) {
+            return 2;
+        }
+    }
 
     const bool standby_start = opts.no_initial_model || (opts.allow_unloaded && opts.model_path.empty());
     if (!standby_start && opts.model_path.empty()) {
@@ -2301,6 +2629,12 @@ int main(int argc, char** argv) {
     server::ModelLoaderFn model_loader = [opts, raw_args, resolved_parallel](
                                              const server::ModelLoadSpec& req_spec) -> core::Result<server::LoadedModelBundle> {
         ServerCliOptions loader_opts = opts;
+        auto pre = server::preflight_model_load_spec(
+            req_spec, opts.lora_specs, opts.models_dir, /*emit_cleared_warnings=*/true);
+        if (!pre.ok()) {
+            return pre.status();
+        }
+        loader_opts.lora_specs = std::move(pre.value().effective_loras);
         if (!req_spec.parallel.has_value()) {
             loader_opts.parallel_slots = resolved_parallel;
         }
@@ -2319,6 +2653,22 @@ int main(int argc, char** argv) {
     scfg.enable_prompt_cache    = opts.cache_prompt;
     scfg.idle_unload_sec        = opts.idle_unload_sec;
     scfg.auto_reload_on_request = opts.auto_reload_on_request;
+    scfg.model_preflight = [opts](const server::ModelLoadSpec& req_spec) -> core::Status {
+        auto pre = server::preflight_model_load_spec(
+            req_spec, opts.lora_specs, opts.models_dir, /*emit_cleared_warnings=*/false);
+        return pre.ok() ? core::Status::Ok() : pre.status();
+    };
+    if (!opts.lora_default_specs.empty()) {
+        auto resolved_defaults = init_bundle.lora_hook
+                                     ? engine::hooks::resolve_default_lora_specs(
+                                           init_bundle.lora_hook->registry(), opts.lora_default_specs)
+                                     : engine::hooks::resolve_default_lora_cli_specs(
+                                           opts.lora_specs, opts.lora_default_specs);
+        if (!resolved_defaults.ok()) {
+            return 1;
+        }
+        scfg.default_lora_adapters = std::move(resolved_defaults.value());
+    }
 
     // Classic Monitor Telemetry & Request History Store (shared by scheduler & HTTP server)
     // CAT4-06: Honor --monitor-data-dir, VALINOR_MONITOR_DATA_DIR, AND --config-dir isolation
@@ -2362,7 +2712,9 @@ int main(int argc, char** argv) {
         std::move(model_loader),
         std::move(init_bundle.aux_owner),
         std::move(init_bundle.vision_encoder),
-        &monitor_store);
+        &monitor_store,
+        nullptr,
+        std::move(init_bundle.lora_hook));
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
@@ -2410,6 +2762,19 @@ int main(int argc, char** argv) {
               << " decode_deadline_ms=" << resolved_decode_deadline_ms
               << " suffix_draft=" << (init_meta.resolved_suffix_draft ? "on" : "off")
               << " kv_backing=" << (init_meta.resolved_kv_host_sparse ? "host_sparse" : "vram")
+              << " elastic_kv=" << (opts.elastic_kv ? ("on(near=" + std::to_string(opts.elastic_kv_near_tokens) + ")") : "off")
+              << " lora_adapters=" << opts.lora_specs.size()
+              << " lora_defaults=" << [&]() {
+                     if (scfg.default_lora_adapters.empty()) {
+                         return std::string("none");
+                     }
+                     std::string s;
+                     for (size_t i = 0u; i < scfg.default_lora_adapters.size(); ++i) {
+                         if (i > 0u) s.push_back(',');
+                         s += scfg.default_lora_adapters[i].adapter_id;
+                     }
+                     return s;
+                 }()
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
               << " cache_prompt=" << (opts.cache_prompt ? "on" : "off")

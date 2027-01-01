@@ -1434,8 +1434,10 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 128u, req, true, false));   // gfx11 device
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 127u, req, true, true));    // T < 128
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 0u,   256u, 128u, req, true, true));    // N == 0
-    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 128u, 128u, req, true, true));    // K < 256
-    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 384u, 128u, req, true, true));    // K % 256 != 0
+    CHECK(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 128u, 128u, req, true, true));                                     // K = 128 (% 64 == 0)
+    CHECK(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 2688u, 128u, gfx12_act_fp8_required_bytes(128u, 2688u), true, true)); // Cascade-3 H = 2688
+    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 32u,  128u, req, true, true));    // K < 64
+    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 96u,  128u, req, true, true));    // K % 64 != 0
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Unknown, 256u, 256u, 128u, req, true, true)); // Unknown quant
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 128u, req - 1u, true, true)); // Scratch too small
 

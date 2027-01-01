@@ -73,6 +73,11 @@ set(LAUNCHER_SOURCES
 )
 
 if (WIN32)
+    # Ensure Ninja/MSBuild always recompiles valinor-launcher.rc when valinor.ico changes
+    # (rc.exe depfiles do not track binary ICON resource references).
+    set_source_files_properties(valinor-launcher.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/valinor.ico"
+    )
     list(APPEND LAUNCHER_SOURCES hw-monitor.cpp webview-host-win.cpp valinor-launcher.rc)
     add_executable(${TARGET} WIN32 ${LAUNCHER_SOURCES})
 else()

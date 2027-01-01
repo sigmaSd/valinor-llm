@@ -33,7 +33,7 @@ window.VALINOR_TOOLTIPS = {
   engine_mode: {
     title: "Inference Engine (Classic vs Valinor Native)",
     eli5: "Lets you opt into Valinor Native (Developer Preview) — Valinor's clean-room C++20 + AMD RDNA 3/4 HIP engine built from scratch for maximum memory-bandwidth efficiency. Automatically locks to Valinor Classic for unsupported models, legacy quants, or RDNA 2 GPUs.",
-    good: "Muse-Glimmer-1.5 (incl. Vision --mmproj & DFlash2), Llama, Qwen2, Qwen3, and Mistral (all 33 active GGUF quants — incl. IQ1_S/IQ1_M, Q4_1/Q5_1, IQ2_*, IQ3_*, IQ4_*, Q*_K, MXFP4, NVFP4, FP8) on AMD RX 7000 (RDNA 3) or RX 9000 (RDNA 4) GPUs."
+    good: "Muse-Glimmer-1.5 (incl. Vision --mmproj & DFlash2), Nemotron-H / Cascade-3 (nemotron_h_moe, incl. DFlash2), Llama, Qwen2, Qwen3, and Mistral (all 33 active GGUF quants — incl. IQ1_S/IQ1_M, Q4_1/Q5_1, IQ2_*, IQ3_*, IQ4_*, Q*_K, MXFP4, NVFP4, FP8) on AMD RX 7000 (RDNA 3) or RX 9000 (RDNA 4) GPUs."
   },
   ple_ram: {
     title: "PLE Table in RAM (LLAMA_PLE_RAM)",
@@ -52,7 +52,7 @@ window.VALINOR_TOOLTIPS = {
   },
   vram_estimate: {
     title: "Pre-Load Estimated VRAM",
-    eli5: "Calculates how much graphics memory (weights, KV cache, compute scratch, drafter/pool, and vision projector) your selected configuration will reserve on GPU 0 before you click Start Server.",
+    eli5: "Calculates how much graphics memory (weights, KV cache, compute scratch, drafter/pool, vision projector, and LoRA adapters) your selected configuration will reserve on GPU 0 before you click Start Server.",
     good: "Spotting tight 16 GiB fits, host-streamed FFN layers, or oversized context windows before loading a model."
   },
   cache_ram: {
@@ -354,5 +354,25 @@ window.VALINOR_TOOLTIPS = {
     eli5: "Starting number for the random dice roll. Using the same seed and prompt gives repeatable outputs; -1 picks a fresh random seed every time.",
     good: "Leave blank (-1) for normal use; set a fixed number like 42 when benchmarking or reproducing a bug. Hot-reloadable live!",
     hot: true
+  },
+  loras: {
+    title: "LoRA Adapters (--lora)",
+    eli5: "Small plug-in weight patches (.gguf) that steer a model's style, coding habits, or domain knowledge without swapping the whole base model. Enabled adapters upload FP16 weights to each GPU (shown in violet on the VRAM stack) and register via --lora <id=path[:scale]>.",
+    good: "Attaching one or more GGUF LoRA adapters on Valinor Native (per-request or always-on) or Valinor Classic (always-on). Zero compute overhead when inactive."
+  },
+  lora_default_on: {
+    title: "Always-On Default (--lora-default)",
+    eli5: "Applies this adapter automatically to every request that omits the \"lora\" field. Individual API requests can still opt out by sending \"lora\": [] or \"lora\": \"none\".",
+    good: "Leaving ON for your primary style/domain adapter, or turning OFF to keep an adapter registered on standby for explicit per-request API activation."
+  },
+  lora_scale: {
+    title: "LoRA Strength Scale (:scale)",
+    eli5: "Multiplies how strongly this LoRA adapter nudges the base model's weights. 1.0 uses the trained strength, 0.5 blends it halfway, 0.0 mutes it, and values above 1.0 amplify the effect.",
+    good: "1.0 (default) to start; 0.5–0.8 when stacking multiple adapters together or toning down an overfit LoRA (slider 0.0–2.0, numeric input up to 10.0)."
+  },
+  lora_id: {
+    title: "LoRA Adapter ID",
+    eli5: "Short unique identifier registered via --lora <id>=<path> so OpenAI API clients can activate or combine this adapter per request with \"lora\": \"<id>\". Duplicate IDs are automatically numbered (-2, -3).",
+    good: "Short memorable names like coding, creative, or sql-helper."
   }
 };

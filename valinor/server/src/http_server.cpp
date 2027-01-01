@@ -30,7 +30,10 @@ int64_t current_epoch_sec(const core::IClock* clk) {
 
 void set_json_response(httplib::Response& res, int status, const nlohmann::json& j) {
     res.status = status;
-    res.set_content(j.dump(), "application/json; charset=utf-8");
+    // logprobs list raw token bytes, and one token can be part of a character: replace it, don't throw.
+    res.set_content(
+        j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+        "application/json; charset=utf-8");
 }
 
 void set_sse_headers(httplib::Response& res) {
@@ -344,6 +347,12 @@ bool is_mutating_control_path(std::string_view path) noexcept {
            path == "/dev/reconfigure";
 }
 
+bool is_restricted_cors_path(std::string_view path) noexcept {
+    return path == "/metrics" ||
+           path == "/api" || path.starts_with("/api/") ||
+           path == "/dev" || path.starts_with("/dev/");
+}
+
 void attach_client_info(
     const MonitorStore* monitor_store,
     const httplib::Request& req,
@@ -468,6 +477,12 @@ ValinorHttpServer::ValinorHttpServer(
                     }
                 }
             }
+        } else if (is_restricted_cors_path(req.path)) {
+            if (!origin.empty() &&
+                (is_loopback_origin(origin) || is_same_host_origin(origin, req.get_header_value("Host")))) {
+                res.set_header("Access-Control-Allow-Origin", origin);
+                res.set_header("Vary", "Origin");
+            }
         } else {
             res.set_header("Access-Control-Allow-Origin", "*");
         }
@@ -496,6 +511,12 @@ void ValinorHttpServer::register_routes() {
             srv.Get(path, [getter, ctype](const httplib::Request&, httplib::Response& res) {
                 const auto body = getter();
                 res.status      = 200;
+                res.set_header("X-Content-Type-Options", "nosniff");
+                res.set_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
+                    "base-uri 'self'; frame-ancestors 'self'");
                 res.set_content(body.data(), body.size(), ctype);
             });
         };
@@ -612,9 +633,13 @@ void ValinorHttpServer::register_routes() {
     });
 
     // -----------------------------------------------------------------------
-    // Control Plane: GET /metrics (Prometheus text exposition)
+    // Control Plane: GET /metrics (Prometheus text exposition — auth-checked!)
     // -----------------------------------------------------------------------
-    srv.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+    srv.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
         const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
         res.status      = 200;
         res.set_content(format_prometheus_metrics(snap), "text/plain; version=0.0.4; charset=utf-8");

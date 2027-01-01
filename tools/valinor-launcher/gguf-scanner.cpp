@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -31,6 +33,7 @@ struct BinReader {
     std::vector<char> buf;
     size_t pos = 0;
     size_t end = 0;
+    uint64_t offset = 0; // bytes consumed since the start of the file
     bool ok = true;
 
     explicit BinReader(const fs::path & p) : ifs(p, std::ios::binary), buf(256 * 1024) {
@@ -57,6 +60,7 @@ struct BinReader {
             pos += take;
             dst += take;
             n   -= take;
+            offset += take;
         }
         return true;
     }
@@ -68,6 +72,7 @@ struct BinReader {
 
     bool skip(uint64_t n) {
         if (!ok) return false;
+        offset += n;
         uint64_t avail = (uint64_t) (end - pos);
         if (n <= avail) {
             pos += (size_t) n;
@@ -135,10 +140,12 @@ static std::string classify_family_label(const std::string & arch, const std::st
     const std::string a = to_lower_copy(arch);
     const std::string n = to_lower_copy(name);
 
+    if (kind == "lora") return "LoRA Adapter";
     if (kind == "mmproj" || a == "clip") return "Vision Projector";
     if (a == "dflash") return dflash_causal ? "DSpine Drafter" : "DFlash2 Drafter";
     if (a == "dspine2") return "DSpine2 Drafter";
     if (a == "qwen4exp" || a == "qwen4") return "Qwen4 MoE";
+    if (a == "nemotron_h_moe" || a == "nemotron_h" || n.find("cascade-3") != std::string::npos) return "Cascade-3 / Nemotron-H";
     if (a == "nemochonk" || n.find("nemochonk") != std::string::npos) return "NemoChonk";
     if (a == "muse_glimmer" || a == "muse-glimmer" || n.find("muse") != std::string::npos || n.find("glimmer") != std::string::npos) return "Muse-Glimmer";
     if (a == "qwen3moe" || a == "qwen3next" || a == "qwen35moe") return "Qwen3 MoE";
@@ -300,6 +307,7 @@ static std::string extract_gen_tag(const std::string & raw) {
     const std::string t = normalize_tag_text(raw);
     auto has = [&](const char * pat) { return t.find(pat) != std::string::npos; };
     if (has("nemochonk")) return "nemochonk";
+    if (has("cascade 3") || has("cascade3") || has("nemotron")) return "nemotron_h";
     if (has("muse glimmer") || has("glimmer")) return "muse_glimmer";
     if (has("qwen4") || has("qwen 4")) return "qwen4";
     if (has("qwen3.8") || has("qwen 3.8") || has("q38")) return "qwen3.8";
@@ -335,6 +343,7 @@ static bool gen_tags_compatible(const std::string & model_tag, const std::string
     std::string mtag = model_tag;
     if (mtag.empty()) {
         if (model_arch == "nemochonk") mtag = "nemochonk";
+        else if (model_arch == "nemotron_h_moe" || model_arch == "nemotron_h") mtag = "nemotron_h";
         else if (model_arch == "qwen4exp") mtag = "qwen4";
         else if (model_arch == "qwen35" || model_arch == "qwen35moe") mtag = "qwen3.5";
         else if (model_arch == "qwen3" || model_arch == "qwen3moe" || model_arch == "qwen3next") mtag = "qwen3";
@@ -521,6 +530,242 @@ static std::string gguf_quant_type_label(uint32_t ttype) {
     }
 }
 
+// Weights per tensor type, over all parts of a model
+struct QuantTally {
+    struct Share { double elements = 0.0, bytes = 0.0; };
+    std::map<uint32_t, Share> blocks; // the layers, which decide what a model is called
+    std::map<uint32_t, Share> all;    // plus embeddings and output, for the average and the size
+};
+
+static bool ends_with_str(const std::string & s, const char * suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+// Reads the tensor table that follows the metadata. Sizes come from the offsets, so new tensor types need no table here.
+static bool tally_tensors(BinReader & r, uint64_t n_tensors, uint64_t file_size, uint64_t alignment, QuantTally & tally, std::set<std::string> * unsupported, uint32_t * lora_tensor_count = nullptr) {
+    struct Item { uint64_t offset; double elements; uint32_t type; bool block; bool counts; };
+    std::vector<Item> items;
+    if (n_tensors == 0 || n_tensors > 100000ULL) {
+        return false;
+    }
+    items.reserve((size_t) n_tensors);
+    for (uint64_t ti = 0; ti < n_tensors; ++ti) {
+        std::string name;
+        uint32_t n_dims = 0;
+        if (!r.read_str(name, 1024) || !r.read_pod(n_dims) || n_dims > 8) {
+            return false;
+        }
+        if (lora_tensor_count && (ends_with_str(name, ".lora_a") || ends_with_str(name, ".lora_b"))) {
+            ++(*lora_tensor_count);
+        }
+        Item it{ 0, 1.0, 0, false, false };
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            uint64_t dim = 0;
+            if (!r.read_pod(dim)) return false;
+            it.elements *= (double) dim;
+        }
+        if (!r.read_pod(it.type) || !r.read_pod(it.offset)) {
+            return false;
+        }
+        if (unsupported && !is_native_tier_a_weight_quant(it.type, n_dims)) {
+            unsupported->insert(gguf_quant_type_label(it.type));
+        }
+        it.block  = name.find("blk.") != std::string::npos;
+        it.counts = n_dims >= 2 && name.find("per_layer") == std::string::npos; // lookup tables are not what the size in a name counts
+        items.push_back(it);
+    }
+    if (alignment == 0) alignment = 32;
+    const uint64_t data = (r.offset + alignment - 1) / alignment * alignment;
+    std::sort(items.begin(), items.end(), [](const Item & a, const Item & b) { return a.offset < b.offset; });
+    for (size_t i = 0; i < items.size(); ++i) {
+        const uint64_t stop = i + 1 < items.size() ? items[i + 1].offset : (file_size > data ? file_size - data : 0);
+        if (!items[i].counts || stop <= items[i].offset) continue;
+        const double bytes = (double) (stop - items[i].offset);
+        for (auto * m : { &tally.all, items[i].block ? &tally.blocks : nullptr }) {
+            if (!m) continue;
+            (*m)[items[i].type].elements += items[i].elements;
+            (*m)[items[i].type].bytes    += bytes;
+        }
+    }
+    return true;
+}
+
+// Another part of a split model: only its tensor table matters
+static void tally_part(const fs::path & p, QuantTally & tally) {
+    std::error_code ec;
+    BinReader r(p);
+    char magic[4] = {};
+    uint32_t version = 0;
+    uint64_t n_tensors = 0, n_kv = 0, alignment = 32;
+    if (!r.ok || !r.read_pod(magic) || std::memcmp(magic, "GGUF", 4) != 0 || !r.read_pod(version) || version < 2 || version > 3 ||
+        !r.read_pod(n_tensors) || !r.read_pod(n_kv) || n_kv > 100000ULL) {
+        return;
+    }
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0, v = 0;
+        if (!r.read_str(key, 4096) || !r.read_pod(vtype)) return;
+        if (key == "general.alignment" && vtype == 4) {
+            if (!r.read_pod(v)) return;
+            alignment = v;
+        } else if (!r.skip_val(vtype)) {
+            return;
+        }
+    }
+    tally_tensors(r, n_tensors, (uint64_t) fs::file_size(p, ec), alignment, tally, nullptr);
+}
+
+// general.file_type (llama_ftype) -> the tensor type it stands for, and the size suffix people know it by
+static bool declared_quant(uint32_t ftype, uint32_t & ttype, std::string & suffix) {
+    static const std::map<uint32_t, std::pair<uint32_t, const char *>> known = {
+        { 0, { 0, "" } },   { 1, { 1, "" } },    { 2, { 2, "" } },    { 3, { 3, "" } },    { 7, { 8, "" } },    { 8, { 6, "" } },
+        { 9, { 7, "" } },   { 10, { 10, "" } },  { 11, { 11, "" } },  { 12, { 11, "_M" } }, { 13, { 11, "_L" } }, { 14, { 12, "" } },
+        { 15, { 12, "_M" } }, { 16, { 13, "" } }, { 17, { 13, "_M" } }, { 18, { 14, "" } }, { 19, { 16, "" } },  { 20, { 17, "" } },
+        { 21, { 10, "" } }, { 23, { 18, "" } },  { 24, { 19, "" } },  { 25, { 20, "" } },  { 26, { 21, "" } },  { 28, { 22, "" } },
+        { 30, { 23, "" } }, { 31, { 29, "" } },  { 32, { 30, "" } },  { 36, { 34, "" } },  { 37, { 35, "" } },  { 38, { 39, "" } },
+        { 39, { 40, "" } }, { 40, { 41, "" } },  { 41, { 42, "" } },
+    };
+    const auto it = known.find(ftype);
+    if (it == known.end()) return false;
+    ttype  = it->second.first;
+    suffix = it->second.second;
+    return true;
+}
+
+// "x-00001-of-00003.gguf", 2 -> "x-00002-of-00003.gguf"; empty when the name is not that of a part
+static std::string model_part_name(const std::string & name, int no) {
+    static const std::regex re(R"((.+[-_.])(\d{4,5})(-of-)(\d{4,5})(\.gguf)$)", std::regex::icase);
+    std::smatch m;
+    if (!std::regex_match(name, m, re) || no > std::atoi(m[4].str().c_str())) {
+        return "";
+    }
+    std::string digits = std::to_string(no);
+    if (digits.size() < m[2].str().size()) digits.insert(0, m[2].str().size() - digits.size(), '0');
+    return m[1].str() + digits + m[3].str() + m[4].str() + m[5].str();
+}
+
+static std::string one_decimal(double v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f", v);
+    return buf;
+}
+
+static void detect_quant(const QuantTally & tally, bool has_ftype, uint32_t ftype, ValinorModelCaps & caps) {
+    const auto & use = tally.blocks.empty() ? tally.all : tally.blocks;
+    double n = 0.0, bytes = 0.0, all_n = 0.0, all_bytes = 0.0;
+    for (const auto & kv : use)       { n += kv.second.elements; bytes += kv.second.bytes; }
+    for (const auto & kv : tally.all) { all_n += kv.second.elements; all_bytes += kv.second.bytes; }
+    if (n <= 0.0 || all_n <= 0.0) {
+        return;
+    }
+    std::vector<std::pair<double, uint32_t>> top;
+    for (const auto & kv : use) top.push_back({ kv.second.elements / n, kv.first });
+    std::sort(top.rbegin(), top.rend());
+
+    const double bpw = all_bytes * 8.0 / all_n, block_bpw = bytes * 8.0 / n;
+    const uint32_t main_type = top[0].second;
+    const auto & main_share  = use.at(main_type);
+    const double main_bpw    = main_share.bytes * 8.0 / main_share.elements;
+
+    // The declared type is often wrong for mixes, so it only adds detail to what the tensors show.
+    uint32_t said = 0;
+    std::string suffix;
+    const bool agrees = has_ftype && declared_quant(ftype, said, suffix) && said == main_type;
+    if (top[0].first >= 0.70) {
+        caps.quant_label = gguf_quant_type_label(main_type) + (agrees ? suffix : "");
+    } else if (agrees && std::abs(block_bpw - main_bpw) <= 0.15 * main_bpw) {
+        caps.quant_label = gguf_quant_type_label(main_type) + (suffix.empty() ? " mix" : suffix);
+    } else {
+        caps.quant_label = one_decimal(bpw) + " bpw";
+    }
+    for (size_t i = 0; i < top.size() && i < 3; ++i) {
+        const int pct = (int) std::lround(top[i].first * 100.0);
+        if (pct > 0) caps.quant_detail += gguf_quant_type_label(top[i].second) + " " + std::to_string(pct) + "%, ";
+    }
+    caps.quant_detail += one_decimal(bpw) + " bits per weight";
+}
+
+// Splits a metadata name into words, without tensor type names: those describe the file it was converted from as often as this one.
+static std::vector<std::string> name_words(std::string s) {
+    static const std::regex quant(R"((?:[IT]?Q\d+(?:_[A-Z0-9]+)*|BF16|F16|F32|(?:NV|MX)?FP\d+|INT\d+|\d+(?:\.\d+)?bpw|GGUF|GPTQ|AWQ))", std::regex::icase);
+    static const std::set<std::string> junk = { "n/a", "na", "none", "null", "unknown", "untitled", "model", "hf", "weights", "output", "merged", "checkpoint" };
+    static const std::regex hash(R"([0-9a-f]{12,})", std::regex::icase);
+    if (junk.count(to_lower_copy(s))) return {};
+    const size_t slash = s.find_last_of("/\\");
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+
+    std::vector<std::string> words;
+    std::string cur;
+    const auto flush = [&]() {
+        if (!cur.empty() && !std::regex_match(cur, quant)) {
+            std::replace(cur.begin(), cur.end(), '_', ' ');
+            words.push_back(cur);
+        }
+        cur.clear();
+    };
+    for (const char ch : s) {
+        if (std::isspace((unsigned char) ch) || ch == '-' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == ',') flush();
+        else cur += ch;
+    }
+    flush();
+    if (words.size() == 1 && (std::regex_match(words[0], hash) || junk.count(to_lower_copy(words[0])))) return {};
+    return words;
+}
+
+static bool is_size_word(const std::string & w)   { static const std::regex re(R"(\d+(?:\.\d+)?[BMT])", std::regex::icase); return std::regex_match(w, re); }
+static bool is_active_word(const std::string & w) { static const std::regex re(R"(A\d+(?:\.\d+)?B)", std::regex::icase); return std::regex_match(w, re); }
+
+// "30B" "A3B" -> "30B-A3B", everything else separated by spaces
+static std::string join_words(const std::vector<std::string> & words) {
+    std::string out;
+    for (size_t i = 0; i < words.size(); ++i) {
+        if (i) out += is_active_word(words[i]) && is_size_word(words[i - 1]) ? "-" : " ";
+        out += words[i];
+    }
+    return out;
+}
+
+static std::string detect_type_name(const std::string & basename, const std::string & size_label, const std::string & finetune,
+                                    const std::string & name, const std::string & arch, const std::string & family, double elements) {
+    const auto size_of = [](const std::vector<std::string> & words) {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < words.size() && out.empty(); ++i) {
+            if (!is_size_word(words[i])) continue;
+            out.push_back(words[i]);
+            if (i + 1 < words.size() && is_active_word(words[i + 1])) out.push_back(words[i + 1]);
+        }
+        return out;
+    };
+    const std::vector<std::string> full = name_words(name);
+    std::vector<std::string> words = name_words(basename);
+    if (words.empty() && !full.empty()) {
+        return join_words(full);
+    }
+    std::vector<std::string> tail;
+    if (words.empty()) {
+        if (arch.empty()) return "";
+        words = name_words(family);
+    } else {
+        tail = name_words(finetune);
+    }
+    if (size_of(words).empty()) {
+        std::vector<std::string> size = size_of(full);
+        if (size.empty() && !size_label.empty()) {
+            // "28B", "95B-A7B" and "Mini" say how big it is; "128x2.4B" counts experts
+            const std::vector<std::string> label = name_words(size_label);
+            if (!label.empty() && (is_size_word(label[0]) || std::all_of(label[0].begin(), label[0].end(), [](unsigned char c) { return std::isalpha(c) != 0; }))) size = label;
+        }
+        if (size.empty() && elements >= 1e6) {
+            const double b = elements / 1e9;
+            size.push_back(b >= 9.95 ? std::to_string(std::lround(b)) + "B" : b >= 1.0 ? one_decimal(b) + "B" : std::to_string(std::lround(elements / 1e6)) + "M");
+        }
+        words.insert(words.end(), size.begin(), size.end());
+    }
+    words.insert(words.end(), tail.begin(), tail.end());
+    return join_words(words);
+}
+
 } // namespace
 
 ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
@@ -579,11 +824,15 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     if (!r.read_pod(n_tensors) || !r.read_pod(n_kv) || n_kv > 100000ULL) {
         return caps;
     }
+    caps.tensor_count = (uint32_t) std::min<uint64_t>(n_tensors, 0xFFFFFFFFULL);
 
     std::string chat_tmpl;
     bool has_clip_vision = false;
     uint32_t nextn_predict_layers = 0;
     uint32_t vision_blocks = 0;
+    std::string basename, size_label, finetune;
+    uint32_t alignment = 32, ftype = 0;
+    bool has_ftype = false;
 
     for (uint64_t i = 0; i < n_kv && r.ok; ++i) {
         std::string key;
@@ -594,8 +843,36 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
 
         if (key == "general.architecture" && vtype == 8) {
             r.read_str(caps.arch, 256);
+        } else if (key == "general.type" && vtype == 8) {
+            r.read_str(caps.general_type, 128);
+        } else if (key == "adapter.type" && vtype == 8) {
+            r.read_str(caps.adapter_type, 128);
+        } else if (key == "adapter.lora.alpha" && (vtype == 6 || vtype == 12 || vtype == 4 || vtype == 5)) {
+            if (vtype == 6) {
+                float v = 0.0f;
+                if (r.read_pod(v) && std::isfinite(v)) { caps.lora_alpha = v; caps.has_lora_alpha = true; }
+            } else if (vtype == 12) {
+                double v = 0.0;
+                if (r.read_pod(v) && std::isfinite(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            } else if (vtype == 4) {
+                uint32_t v = 0;
+                if (r.read_pod(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            } else {
+                int32_t v = 0;
+                if (r.read_pod(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            }
         } else if (key == "general.name" && vtype == 8) {
             r.read_str(caps.model_name, 512);
+        } else if (key == "general.basename" && vtype == 8) {
+            r.read_str(basename, 512);
+        } else if (key == "general.size_label" && vtype == 8) {
+            r.read_str(size_label, 512);
+        } else if (key == "general.finetune" && vtype == 8) {
+            r.read_str(finetune, 512);
+        } else if (key == "general.file_type" && vtype == 4) {
+            has_ftype = r.read_pod(ftype);
+        } else if (key == "general.alignment" && vtype == 4) {
+            r.read_pod(alignment);
         } else if (key == "tokenizer.chat_template" && vtype == 8) {
             r.read_str(chat_tmpl, 512 * 1024);
         } else if (key == "tokenizer.ggml.model" && vtype == 8) {
@@ -681,48 +958,45 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
 
     // Inspect GGUF tensor info table right after KV section (< 0.2 ms) to verify
     // Valinor Native complete 33-quant Active Tier-A eligibility (ADR-0008).
-    if (r.ok && n_tensors > 0 && n_tensors <= 100000ULL) {
+    QuantTally tally;
+    if (r.ok) {
         std::set<std::string> unsupported_set;
-        bool table_ok = true;
-        for (uint64_t ti = 0; ti < n_tensors && r.ok; ++ti) {
-            std::string tname;
-            uint32_t n_dims = 0;
-            if (!r.read_str(tname, 1024) || !r.read_pod(n_dims) || n_dims > 8) {
-                table_ok = false;
-                break;
-            }
-            if (!r.skip((uint64_t) n_dims * sizeof(uint64_t))) {
-                table_ok = false;
-                break;
-            }
-            uint32_t ttype = 0;
-            uint64_t toffset = 0;
-            if (!r.read_pod(ttype) || !r.read_pod(toffset)) {
-                table_ok = false;
-                break;
-            }
-            if (!is_native_tier_a_weight_quant(ttype, n_dims)) {
-                unsupported_set.insert(gguf_quant_type_label(ttype));
-            }
-        }
-        if (table_ok) {
+        if (tally_tensors(r, n_tensors, (uint64_t) fs::file_size(p, ec), alignment, tally, &unsupported_set, &caps.lora_tensor_count)) {
             caps.tensor_quants_checked = true;
             caps.native_unsupported_quants.assign(unsupported_set.begin(), unsupported_set.end());
             caps.native_m1_quants_ok = caps.native_unsupported_quants.empty();
+            for (uint32_t i = 2; i <= std::min<uint32_t>(caps.split_count, 1000) && caps.split_no == 0; ++i) {
+                const std::string part = model_part_name(fname, (int) i);
+                if (!part.empty()) tally_part(p.parent_path() / fs::u8path(part), tally);
+            }
+            detect_quant(tally, has_ftype, ftype, caps);
         }
     }
 
+    const std::string arch_low     = to_lower_copy(caps.arch);
+    const std::string gen_type_low = to_lower_copy(caps.general_type);
+    const std::string adp_type_low = to_lower_copy(caps.adapter_type);
+    const bool has_lora_tensors    = (caps.lora_tensor_count > 0);
+    const bool fname_hints_lora    = (fname_low.find("lora") != std::string::npos);
+    const bool arch_hints_lora     = (arch_low.find("lora") != std::string::npos);
+    const bool is_lora =
+        (gen_type_low == "adapter" && (adp_type_low == "lora" || caps.has_lora_alpha || has_lora_tensors)) ||
+        (adp_type_low == "lora" && gen_type_low != "model") ||
+        (has_lora_tensors && (arch_hints_lora || fname_hints_lora || caps.has_lora_alpha));
+
     // Skip standalone tokenizer-only GGUF stubs (e.g. *-vocab.gguf with 1 dummy layer)
-    if (fname_low.find("-vocab.gguf") != std::string::npos ||
-        fname_low.find("_vocab.gguf") != std::string::npos ||
-        (caps.block_count <= 1 && contains_ci(caps.model_name, "vocabulary"))) {
+    if (!is_lora &&
+        (fname_low.find("-vocab.gguf") != std::string::npos ||
+         fname_low.find("_vocab.gguf") != std::string::npos ||
+         (caps.block_count <= 1 && contains_ci(caps.model_name, "vocabulary")))) {
         return caps;
     }
 
     caps.probed = true;
-    const std::string arch_low = to_lower_copy(caps.arch);
 
-    if (arch_low == "clip" || (has_clip_vision && caps.block_count == 0) || fname_low.find("mmproj") != std::string::npos) {
+    if (is_lora) {
+        caps.kind = "lora";
+    } else if (arch_low == "clip" || (has_clip_vision && caps.block_count == 0) || fname_low.find("mmproj") != std::string::npos) {
         caps.kind = "mmproj";
     } else if (arch_low == "dflash" || arch_low == "dspine2" ||
                fname_low.find("dflash") != std::string::npos ||
@@ -753,6 +1027,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
         }
     }
 
+    const std::string stored_name = caps.model_name;
     if (caps.model_name.empty()) {
         caps.model_name = fname;
     }
@@ -761,8 +1036,28 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     }
 
     caps.family_label = classify_family_label(caps.arch, caps.model_name, caps.dflash_causal, caps.kind);
+    double elements = 0.0;
+    for (const auto & kv : tally.all) elements += kv.second.elements;
+    caps.type_name = detect_type_name(basename, size_label, finetune, stored_name, caps.arch, caps.family_label, elements);
     detect_reasoning_capabilities(caps, chat_tmpl);
     return caps;
+}
+
+std::string valinor_missing_model_part(const std::string & path) {
+    const fs::path p = fs::u8path(path);
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) {
+        return p.filename().u8string();
+    }
+    const std::string name = p.filename().u8string();
+    for (int i = 1; i <= 1000; ++i) {
+        const std::string part = model_part_name(name, i);
+        if (part.empty()) break;
+        if (!fs::is_regular_file(p.parent_path() / fs::u8path(part), ec)) {
+            return part;
+        }
+    }
+    return "";
 }
 
 std::vector<std::string> valinor_default_scan_dirs() {
@@ -887,11 +1182,11 @@ std::vector<ValinorLocalFileEntry> valinor_scan_local_models(
             }
 
             uint64_t fsz = (uint64_t) fs::file_size(fp, ec);
-            if (ext == ".gguf" && fsz < 1024 * 1024) {
-                continue; // skip tiny corrupt/placeholder files
+            if (ext == ".gguf" && fsz < 64) {
+                continue; // skip empty/corrupt placeholder files
             }
 
-            if (ext == ".gguf") {
+            if (ext == ".gguf" && fsz >= 1024 * 1024) {
                 ShardMatch sm = parse_shard_suffix(fname);
                 if (sm.is_shard && sm.total > 1) {
                     std::string group_key = to_lower_copy((fp.parent_path() / sm.base_key).u8string());
@@ -917,6 +1212,10 @@ std::vector<ValinorLocalFileEntry> valinor_scan_local_models(
             entry.shard_count  = 1;
             entry.caps         = valinor_inspect_gguf_file(full_str);
             entry.kind         = entry.caps.kind.empty() ? (ext == ".bin" ? "vocab" : "model") : entry.caps.kind;
+            // Small (< 1 MiB) GGUF files are only accepted when verified as LoRA adapters
+            if (ext == ".gguf" && fsz < 1024 * 1024 && entry.kind != "lora") {
+                continue;
+            }
             if (entry.caps.probed) {
                 results.push_back(std::move(entry));
             }
@@ -1104,4 +1403,78 @@ bool valinor_is_vocab_compatible(
         }
     }
     return true;
+}
+
+std::string valinor_sanitize_lora_id(const std::string & raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_dash = false;
+    for (unsigned char c : raw) {
+        if (std::isalnum(c)) {
+            out.push_back((char) std::tolower(c));
+            prev_dash = false;
+        } else if (c == '_' || c == '-') {
+            if (!out.empty() && !(c == '-' && prev_dash)) {
+                out.push_back((char) c);
+                prev_dash = (c == '-');
+            }
+        } else {
+            if (!out.empty() && !prev_dash) {
+                out.push_back('-');
+                prev_dash = true;
+            }
+        }
+        if (out.size() >= 64) {
+            break;
+        }
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        return "lora";
+    }
+    return out;
+}
+
+ScannedLora valinor_extract_scanned_lora(const ValinorLocalFileEntry & entry) {
+    ScannedLora sl;
+    const fs::path p = fs::u8path(entry.path);
+    const std::string fname = p.filename().u8string();
+    const std::string stem  = !entry.display_name.empty() ? entry.display_name : p.stem().u8string();
+    sl.path              = entry.path;
+    sl.filename          = fname;
+    sl.id                = valinor_sanitize_lora_id(stem);
+    sl.name              = (!entry.caps.model_name.empty() && entry.caps.model_name != fname) ? entry.caps.model_name : stem;
+    sl.arch              = entry.caps.arch;
+    sl.size_bytes        = entry.total_bytes;
+    sl.alpha             = entry.caps.lora_alpha;
+    sl.has_alpha         = entry.caps.has_lora_alpha;
+    sl.tensor_count      = entry.caps.tensor_count;
+    sl.lora_tensor_count = entry.caps.lora_tensor_count;
+    return sl;
+}
+
+bool valinor_is_lora_compatible(
+    const ValinorModelCaps & model,
+    const std::string & model_path,
+    const ValinorModelCaps & lora,
+    const std::string & /*lora_path*/) {
+    if (!lora.probed) {
+        return false;
+    }
+    if (!model.probed || model_path.empty()) {
+        return true;
+    }
+    auto canon = [](const std::string & s) {
+        std::string a = to_lower_copy(s);
+        if (a == "muse_glimmer") return std::string("muse-glimmer");
+        return a;
+    };
+    const std::string ma = canon(model.arch);
+    const std::string la = canon(lora.arch);
+    if (ma.empty() || la.empty()) {
+        return true;
+    }
+    return ma == la;
 }

@@ -529,13 +529,20 @@ bool is_o200k_lower_group(O200kCat c) noexcept {
     return c == O200kCat::Lower || c == O200kCat::OtherLetter || c == O200kCat::Mark;
 }
 
-std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
+std::vector<std::string_view> pretokenize_o200k_family_dfa(
+    std::string_view text,
+    bool match_contractions,
+    size_t max_num_digits) {
     std::vector<std::string_view> pieces;
     pieces.reserve(text.size() / 4u + 4u);
 
     const size_t n = text.size();
 
-    // Branch 1: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    auto trailing_contraction = [&](size_t pos) noexcept -> size_t {
+        return match_contractions ? match_contraction_len(text, pos, true) : 0u;
+    };
+
+    // Branch 1: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+ (optional contraction suffix for O200k)
     auto try_rule1 = [&](size_t start) noexcept -> size_t {
         size_t i               = start;
         size_t last_shared_end = start;
@@ -562,16 +569,16 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
                     }
                     j += dj.length;
                 }
-                return j + match_contraction_len(text, j, true);
+                return j + trailing_contraction(j);
             }
         }
         if (last_shared_end > start) {
-            return last_shared_end + match_contraction_len(text, last_shared_end, true);
+            return last_shared_end + trailing_contraction(last_shared_end);
         }
         return 0u;
     };
 
-    // Branch 2: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // Branch 2: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]* (optional contraction suffix for O200k)
     // Invoked only when Branch 1 did not match at either (pos+len) or pos, so any match is Upper+.
     auto try_rule2 = [&](size_t start) noexcept -> size_t {
         const auto d0 = decode_utf8_at(text, start);
@@ -586,7 +593,7 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
             }
             i += di.length;
         }
-        return i + match_contraction_len(text, i, true);
+        return i + trailing_contraction(i);
     };
 
     size_t pos = 0u;
@@ -596,7 +603,7 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
         const bool pref   = is_o200k_word_prefix(c0);
         const size_t p1   = pos + d0.length;
 
-        // 1 & 2. Case-aware words with optional leading non-letter/non-number prefix and trailing contraction
+        // 1 & 2. Case-aware words with optional leading non-letter/non-number prefix
         size_t word_end = 0u;
         if (pref && p1 < n) {
             word_end = try_rule1(p1);
@@ -616,11 +623,11 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
             continue;
         }
 
-        // 3. Numbers: \p{N}{1,3}
+        // 3. Numbers: \p{N}{1,3} (O200k) or \p{N} (Tekken)
         if (c0 == O200kCat::Number) {
             size_t end   = p1;
             size_t count = 1u;
-            while (end < n && count < 3u) {
+            while (end < n && count < max_num_digits) {
                 const auto dn = decode_utf8_at(text, end);
                 if (classify_o200k_cp(dn.codepoint, dn.valid) != O200kCat::Number) {
                     break;
@@ -646,8 +653,9 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
         if (punct_start < n) {
             size_t end = punct_start;
             while (end < n) {
-                const auto dn = decode_utf8_at(text, end);
-                if (classify_o200k_cp(dn.codepoint, dn.valid) != O200kCat::Other) {
+                const auto dn     = decode_utf8_at(text, end);
+                const O200kCat cn = classify_o200k_cp(dn.codepoint, dn.valid);
+                if (cn != O200kCat::Other && cn != O200kCat::Mark) {
                     break;
                 }
                 end += dn.length;
@@ -695,6 +703,9 @@ std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
 
 PreTokenizerKind parse_pre_kind(std::string_view name) noexcept {
     const std::string low = to_lower_ascii(name);
+    if (low == "tekken") {
+        return PreTokenizerKind::Tekken;
+    }
     if (low == "llama4" || low == "gpt-4o" || low == "gpt4o" ||
         low == "o200k" || low == "o200k_base" || low == "inkling2") {
         return PreTokenizerKind::O200k;
@@ -889,7 +900,10 @@ std::vector<std::string_view> pretokenize_dfa(
         return {};
     }
     if (kind == PreTokenizerKind::O200k || kind == PreTokenizerKind::Inkling2) {
-        return pretokenize_o200k_dfa(text);
+        return pretokenize_o200k_family_dfa(text, true, 3u);
+    }
+    if (kind == PreTokenizerKind::Tekken) {
+        return pretokenize_o200k_family_dfa(text, false, 1u);
     }
 
     std::vector<std::string_view> pieces;
@@ -1273,6 +1287,7 @@ core::Result<Tokenizer> Tokenizer::from_gguf_file(const core::GgufFile& gguf) {
                (spec.pre_tokenizer == PreTokenizerKind::Llama3 ||
                 spec.pre_tokenizer == PreTokenizerKind::O200k ||
                 spec.pre_tokenizer == PreTokenizerKind::Inkling2 ||
+                spec.pre_tokenizer == PreTokenizerKind::Tekken ||
                 spec.model == TokenizerModel::SentencePiece)) {
         spec.add_bos_token = true;
     }
@@ -1312,6 +1327,7 @@ void Tokenizer::build_special_trie() {
     special_trie_.clear();
     special_trie_.push_back(TrieNode{});
     special_first_byte_.fill(0u);
+    has_user_defined_tokens_ = false;
 
     for (size_t i = 0u; i < tokens_.size(); ++i) {
         const TokenType tt = token_types_[i];
@@ -1321,6 +1337,9 @@ void Tokenizer::build_special_trie() {
         const std::string& s = tokens_[i];
         if (s.empty()) {
             continue;
+        }
+        if (tt == TokenType::UserDefined) {
+            has_user_defined_tokens_ = true;
         }
         special_first_byte_[static_cast<uint8_t>(s[0])] = 1u;
         uint32_t cur = 0u;
@@ -1589,7 +1608,8 @@ core::Result<std::vector<int32_t>> Tokenizer::encode(
         }
     };
 
-    if (!opts.parse_special || special_trie_.size() <= 1u) {
+    const bool scan_trie = (special_trie_.size() > 1u) && (opts.parse_special || has_user_defined_tokens_);
+    if (!scan_trie) {
         encode_plain_span(text);
     } else {
         size_t plain_start = 0u;
@@ -1622,8 +1642,11 @@ core::Result<std::vector<int32_t>> Tokenizer::encode(
                 cur = next;
                 ++scan;
                 if (special_trie_[cur].token_id >= 0) {
-                    best_id  = special_trie_[cur].token_id;
-                    best_end = scan;
+                    const int32_t cand_id = special_trie_[cur].token_id;
+                    if (opts.parse_special || token_types_[static_cast<size_t>(cand_id)] == TokenType::UserDefined) {
+                        best_id  = cand_id;
+                        best_end = scan;
+                    }
                 }
             }
             if (best_id >= 0) {
@@ -1675,6 +1698,9 @@ std::string Tokenizer::decode_token_bytes(int32_t token_id, bool skip_special) c
 
     if (tt == TokenType::Control || tt == TokenType::Unused) {
         return skip_special ? std::string{} : raw;
+    }
+    if (tt == TokenType::UserDefined) {
+        return raw;
     }
 
     uint8_t byte_val = 0u;

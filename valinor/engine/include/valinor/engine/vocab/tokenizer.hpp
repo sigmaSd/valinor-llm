@@ -38,6 +38,7 @@ enum class PreTokenizerKind : uint8_t {
     Qwen2       = 2, // qwen2 / deepseek-r1-qwen
     DefaultGpt2 = 3, // default / gpt2
     O200k       = 4, // llama4 / gpt-4o / o200k / o200k_base / inkling2
+    Tekken      = 5, // Mistral Tekken V7 / Nemotron-H Cascade-3 (single-digit \p{N}, no contraction suffix)
 };
 
 enum class TokenType : int32_t {
@@ -174,6 +175,7 @@ private:
     std::array<int32_t, 256>                    gpt2_byte_tid_{};
     std::array<uint8_t, 256>                    special_first_byte_{};
     std::vector<TrieNode>                       special_trie_;
+    bool                                        has_user_defined_tokens_ = false;
     std::unordered_set<int32_t>                 eog_ids_;
     std::string                                 chat_template_;
 

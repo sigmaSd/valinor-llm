@@ -161,6 +161,31 @@ struct TraitIQ4NL {
         iq_dev::decode_iq4nl_u32_8_f16(w1, c.d, lut_bits, out + 8u);
     }
 
+    struct Raw16 {
+        uint2 q{};
+    };
+
+    __device__ static __forceinline__ Raw16 prefetch_raw_16(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
+        return Raw16{payload_u2[(sb * 32u + lane) * 2u + half_idx]};
+    }
+
+    __device__ static __forceinline__ void decode_raw_16_f16(
+        const Raw16& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        _Float16 out[16]) {
+        const float    d        = get_sb_scale(h, chunk16 >> 1u);
+        const uint32_t lut_bits = iq_dev::iq4nl_lane_f16_bits();
+        iq_dev::decode_iq4nl_u32_8_f16(raw.q.x, d, lut_bits, out);
+        iq_dev::decode_iq4nl_u32_8_f16(raw.q.y, d, lut_bits, out + 8u);
+    }
+
     __device__ static __forceinline__ void decode_16_f16(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -206,6 +231,9 @@ struct TraitIQ4NL {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const uint4 qs = payload[sb * 32u + lane];
             const float d  = get_sb_scale(h, sb);
             const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};

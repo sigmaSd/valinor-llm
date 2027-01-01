@@ -99,6 +99,8 @@ struct ValinorHwMonitor::Impl {
     PDH_HCOUNTER pdh_gpu_cnt     = nullptr;
     PDH_HCOUNTER pdh_disk_rd_cnt = nullptr;
     PDH_HCOUNTER pdh_disk_wr_cnt = nullptr;
+    PDH_HCOUNTER pdh_vram_cnt    = nullptr; // dedicated GPU memory per process
+    uint32_t     server_pid      = 0;
     bool         pdh_primed      = false;
     bool         pdh_collected   = false;
 
@@ -243,6 +245,11 @@ struct ValinorHwMonitor::Impl {
         } else {
             pdh_disk_wr_cnt = nullptr;
         }
+        if (PdhAddEnglishCounterW(pdh_query, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &pdh_vram_cnt) == ERROR_SUCCESS) {
+            any_cnt = true;
+        } else {
+            pdh_vram_cnt = nullptr;
+        }
         if (!any_cnt) {
             PdhCloseQuery(pdh_query);
             pdh_query = nullptr;
@@ -367,6 +374,39 @@ struct ValinorHwMonitor::Impl {
         return true;
     }
 
+    // MiB per adapter (lowercase luid tag) that server_pid holds. False when Windows does not report it.
+    bool query_server_vram_by_luid(std::map<std::wstring, uint64_t> & out) const {
+        out.clear();
+        if (!pdh_collected || !pdh_vram_cnt) {
+            return false;
+        }
+        DWORD buf_size = 0;
+        DWORD item_cnt = 0;
+        PDH_STATUS st = PdhGetFormattedCounterArrayW(pdh_vram_cnt, PDH_FMT_LARGE, &buf_size, &item_cnt, nullptr);
+        if (st != (PDH_STATUS) PDH_MORE_DATA || buf_size == 0) {
+            return false;
+        }
+        std::vector<uint8_t> raw(buf_size);
+        auto * items = (PDH_FMT_COUNTERVALUE_ITEM_W *) raw.data();
+        if (PdhGetFormattedCounterArrayW(pdh_vram_cnt, PDH_FMT_LARGE, &buf_size, &item_cnt, items) != ERROR_SUCCESS) {
+            return false;
+        }
+        // "pid_62312_luid_0x00000000_0x0000eba4_phys_0"
+        const std::wstring want = L"pid_" + std::to_wstring(server_pid) + L"_";
+        for (DWORD i = 0; i < item_cnt; ++i) {
+            if (!items[i].szName || (items[i].FmtValue.CStatus != ERROR_SUCCESS && items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA)) {
+                continue;
+            }
+            const std::wstring name = to_lower_w(items[i].szName);
+            const size_t lp = name.find(L"luid_0x");
+            if (name.rfind(want, 0) != 0 || lp == std::wstring::npos || lp + 26 > name.size() || items[i].FmtValue.largeValue < 0) {
+                continue;
+            }
+            out[name.substr(lp, 26)] += (uint64_t) items[i].FmtValue.largeValue / MIB_BYTES;
+        }
+        return true;
+    }
+
     // Returns map: lowercase luid tag -> max utilization across 3D/Compute engines (0..100)
     std::map<std::wstring, double> query_gpu_util_by_luid() {
         std::map<std::wstring, double> result;
@@ -482,6 +522,10 @@ void ValinorHwMonitor::set_preferred_amd_index(int idx) {
     impl_->preferred_amd_index = idx;
 }
 
+void ValinorHwMonitor::set_server_pid(uint32_t pid) {
+    impl_->server_pid = pid;
+}
+
 ValinorHwTelemetry ValinorHwMonitor::sample() {
     ValinorHwTelemetry out;
 
@@ -509,6 +553,8 @@ ValinorHwTelemetry ValinorHwMonitor::sample() {
 
     // 4. GPU VRAM & Utilization
     const auto gpu_utils = impl_->query_gpu_util_by_luid();
+    std::map<std::wstring, uint64_t> server_vram;
+    const bool knows_server = impl_->server_pid == 0 || impl_->query_server_vram_by_luid(server_vram);
 
     int best_idx = -1;
     int discrete_amd_seen = 0;
@@ -535,6 +581,9 @@ ValinorHwTelemetry ValinorHwMonitor::sample() {
         if (gt.vram_total_mib > 0) {
             gt.vram_pct = std::min(100.0, 100.0 * (double) gt.vram_used_mib / (double) gt.vram_total_mib);
         }
+
+        const auto sit = server_vram.find(adp.luid_tag_low);
+        gt.server_vram_mib = !knows_server ? -1 : sit != server_vram.end() ? (int64_t) sit->second : 0;
 
         auto uit = gpu_utils.find(adp.luid_tag_low);
         if (uit != gpu_utils.end()) {

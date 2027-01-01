@@ -7,6 +7,7 @@
 #include "valinor-autopilot.h"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -18,6 +19,23 @@
 #include <thread>
 #include <vector>
 
+struct LoraEntry {
+    std::string id;                // Unique adapter id (derived from filename stem if blank)
+    std::string path;              // Absolute path to LoRA .gguf
+    double      scale      = 1.0;  // Finite scale in [0.0, 100.0]
+    bool        enabled    = true; // Register with server (--lora)
+    bool        default_on = true; // Active by default on requests omitting "lora" (--lora-default)
+
+    bool operator==(const LoraEntry & o) const {
+        return id == o.id &&
+               path == o.path &&
+               std::fabs(scale - o.scale) < 1e-6 &&
+               enabled == o.enabled &&
+               default_on == o.default_on;
+    }
+    bool operator!=(const LoraEntry & o) const { return !(*this == o); }
+};
+
 struct LauncherConfig {
     // Files
     std::string model_path;
@@ -25,6 +43,7 @@ struct LauncherConfig {
     std::string vocab_path;
     std::string mmproj_path;
     std::string loop_adapter_path;
+    std::vector<LoraEntry> loras;
 
     // Core settings (main panel)
     bool        autopilot   = true;
@@ -127,11 +146,15 @@ struct ValinorVramEstimate {
     uint64_t    total_vram_mib         = 0;
     uint64_t    budget_vram_mib        = 0;
     uint64_t    gpu_total_mib          = 0;
+    uint64_t    idle_budget_mib        = 0;    // budget_vram_mib if no other app used the GPU
+    uint64_t    other_vram_mib         = 0;    // used by other apps when this was estimated
     uint64_t    weights_mib            = 0;
     uint64_t    kv_mib                 = 0;
+    uint64_t    kv_host_mib            = 0;    // KV kept in system RAM, all GPUs together (0 = none or not reported)
     uint64_t    scratch_mib            = 0;
     uint64_t    dynamic_mib            = 0;
     uint64_t    vision_mib             = 0;
+    uint64_t    lora_mib               = 0;
     int         world_size             = 1;
     int         host_stream_ffn_layers = 0;
     bool        host_embed             = false;
@@ -185,8 +208,9 @@ public:
     nlohmann::json get_cli_preview_json();
     nlohmann::json get_vram_estimate_json();
 
-    // Testability & override hooks (used by --self-test-live and CI)
+    // Testability & override hooks (used by --self-test-live, CLI --update-repo, and CI)
     void           set_native_server_override(const std::string & path);
+    void           set_update_repo_override(const std::string & repo);
     void           force_refresh_vram_estimate();
     uint32_t       last_server_pid() const;
 
@@ -222,6 +246,7 @@ public:
         std::mutex & payloads_mu,
         std::string & report_out);
     static bool run_legacy_migration_self_test(std::string & report_out);
+    static bool run_native_routing_self_test(std::string & report_out);
 
     // Local GGUF auto-discovery
     nlohmann::json rescan_local_models();
@@ -262,6 +287,7 @@ private:
     valinor_hw_snapshot hw_snap_;
     valinor_plan        current_plan_;
     ValinorModelCaps    current_model_caps_;
+    std::map<std::string, std::string> missing_files_; // config key -> name of the file that is not there
 
     // Config, settings, profiles
     LauncherConfig             cfg_;
@@ -291,6 +317,12 @@ private:
     // Pre-load estimated VRAM state (computed asynchronously for Native dry-run)
     ValinorVramEstimate         vram_estimate_;
     std::string                 vram_estimate_target_fp_;
+    ValinorVramEstimate         launched_estimate_;             // as the running server was started
+    bool                        showing_launched_estimate_ = false;
+    std::map<int, uint64_t>     vram_budget_seen_;              // kfd_index -> highest budget Windows reported
+    std::vector<uint64_t>       plan_other_vram_;               // other apps' VRAM per GPU, when the plan was made
+    std::vector<uint64_t>       prev_other_vram_;               // the same, one second ago
+    std::chrono::steady_clock::time_point last_vram_replan_{};
     uint64_t                    vram_estimate_request_seq_ = 0;
     uint64_t                    vram_estimate_revision_    = 0;
     std::condition_variable     vram_cv_;
@@ -356,6 +388,7 @@ private:
     void refresh_profile_list_locked();
     bool probe_rocm_locked(const std::string & manual_dir = "");
     void recompute_plan_locked(bool overwrite_fields);
+    bool refresh_missing_files_locked(); // true if missing_files_ changed
     NativeEngineEligibility evaluate_native_eligibility_locked(const LauncherConfig & c) const;
     std::string effective_engine_locked(const LauncherConfig & c) const;
     LaunchSpec build_launch_spec_locked(const LauncherConfig & c) const;
@@ -365,6 +398,11 @@ private:
     std::string compute_vram_estimate_fingerprint_locked() const;
     ValinorVramEstimate compute_classic_vram_estimate_locked() const;
     void schedule_vram_estimate_locked();
+    void track_other_vram_locked(ValinorHwTelemetry & sample) const;
+    void apply_other_vram_locked();
+    bool other_vram_moved_locked();
+    void apply_usable_limit_locked(ValinorVramEstimate & est) const;
+    const valinor_gpu_info * main_gpu_locked() const;
     void vram_estimate_loop();
     nlohmann::json get_full_state_json_unlocked() const;
     nlohmann::json get_models_json_unlocked() const;
@@ -397,6 +435,19 @@ bool        valinor_apply_snapshot_json(
 bool        valinor_apply_requests_json(
     const nlohmann::json & reqs_arr,
     ValinorLogState & log_state);
+// Puts what other apps use into a GPU snapshot: free memory, and how much of it a server started now can have.
+// budget_seen holds the highest budget Windows reported for this GPU: that number jumps around, and the lowest value is not
+// about free memory. It is only used for the part Windows always keeps for itself.
+void        valinor_apply_other_vram(
+    valinor_gpu_info & g,
+    uint64_t other_mib,
+    uint64_t & budget_seen);
+// Classic: the request list comes from the log, which does not say who sent a request. Fills in the sender from
+// /api/requests, matching rows of this server process by task id. Returns true if any request gained a sender.
+bool        valinor_apply_request_senders_json(
+    const nlohmann::json & reqs_arr,
+    uint32_t server_pid,
+    ValinorLogState & log_state);
 
 // Pure Valinor Native architecture eligibility, CLI builder & dry-run VRAM estimate parser (unit-tested in --self-test)
 bool        valinor_is_native_supported_arch(const std::string & arch);
@@ -415,3 +466,25 @@ bool        valinor_parse_native_dry_run_vram_estimate(
     bool has_mmproj,
     ValinorVramEstimate & out);
 nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est);
+
+// KV cache part of the Classic pre-load estimate (pure, unit-tested in --self-test)
+struct ValinorKvEstimate {
+    uint64_t vram_mib = 0;    // per GPU
+    uint64_t host_mib = 0;    // all GPUs together
+};
+struct ValinorKvQuery {
+    std::string arch;
+    uint32_t    expert_count     = 0;
+    uint32_t    block_count      = 0;
+    uint32_t    embedding_length = 0;
+    int         n_ctx            = 0;
+    int         world            = 1;
+    int         parallel         = 1;
+    std::string kv_type_k        = "q8_0";
+    std::string kv_type_v        = "q4_0";
+    bool        auto_v_is_q8     = false;    // Autopilot picked q8_0 / q8_0 for "auto"
+    bool        native_engine    = false;    // Classic has no q6 KV and uses q8_0 instead
+    bool        host_sparse      = false;    // the plan keeps sparse-attention KV in system RAM
+    bool        host_all         = false;    // dense model told to keep its KV in system RAM
+};
+ValinorKvEstimate valinor_estimate_kv(const ValinorKvQuery & q);

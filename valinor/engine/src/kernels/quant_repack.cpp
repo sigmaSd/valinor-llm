@@ -3352,4 +3352,72 @@ float compute_tile32x256_fp8_w_scale(
     return std::ldexp(1.0f, clamped_exp);
 }
 
+core::Status repack_gguf_rows_compact(
+    QuantId quant,
+    std::span<const uint8_t> src_raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    std::span<uint8_t> dst_bytes,
+    float* out_fp8_w_scale) {
+    if (row_end < row_start || cols == 0u || !is_valid_quant_id(quant)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "repack_gguf_rows_compact: invalid quant or matrix dimensions");
+    }
+    const uint32_t rows = row_end - row_start;
+    if (rows == 0u) {
+        if (out_fp8_w_scale != nullptr) {
+            *out_fp8_w_scale = 1.0f;
+        }
+        return core::Status::Ok();
+    }
+    const uint64_t full_bytes    = repacked_matrix_bytes(quant, rows, cols);
+    const uint64_t compact_bytes = repacked_compact_matrix_bytes(quant, rows, cols);
+    if (compact_bytes == 0u || dst_bytes.size() < compact_bytes) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "repack_gguf_rows_compact: destination buffer too small");
+    }
+    if (compact_bytes == full_bytes) {
+        if (auto st = repack_gguf_rows_to_tile32x256(
+                quant, src_raw_bytes, row_start, row_end, cols, dst_bytes); !st.ok()) {
+            return st;
+        }
+        if (out_fp8_w_scale != nullptr) {
+            *out_fp8_w_scale = compute_tile32x256_fp8_w_scale(quant, dst_bytes, rows, cols);
+        }
+        return core::Status::Ok();
+    }
+
+    const uint64_t full_rt_bytes    = repacked_matrix_bytes(quant, kTileRows, cols);
+    const uint64_t compact_rt_bytes = repacked_row_tile_bytes(quant, cols);
+    const uint32_t n_row_tiles      = static_cast<uint32_t>(align_up_32(rows) / kTileRows);
+    std::vector<uint8_t> rt_tmp(static_cast<size_t>(full_rt_bytes), 0u);
+    float min_w_scale = std::numeric_limits<float>::infinity();
+
+    for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+        const uint32_t r0 = row_start + rt * kTileRows;
+        const uint32_t r1 = std::min(row_end, r0 + kTileRows);
+        if (auto st = repack_gguf_rows_to_tile32x256(
+                quant, src_raw_bytes, r0, r1, cols, rt_tmp); !st.ok()) {
+            return st;
+        }
+        if (out_fp8_w_scale != nullptr) {
+            const float s = compute_tile32x256_fp8_w_scale(quant, rt_tmp, r1 - r0, cols);
+            if (std::isfinite(s) && s > 0.0f) {
+                min_w_scale = std::min(min_w_scale, s);
+            }
+        }
+        std::memcpy(
+            dst_bytes.data() + static_cast<size_t>(rt) * static_cast<size_t>(compact_rt_bytes),
+            rt_tmp.data(),
+            static_cast<size_t>(compact_rt_bytes));
+    }
+    if (out_fp8_w_scale != nullptr) {
+        *out_fp8_w_scale = (std::isfinite(min_w_scale) && min_w_scale > 0.0f) ? min_w_scale : 1.0f;
+    }
+    return core::Status::Ok();
+}
+
 } // namespace valinor::engine::kernels

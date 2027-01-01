@@ -655,6 +655,43 @@ class HttpClient:
                 except Exception:
                     pass
 
+    def post_json(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        timeout: Optional[float] = None,
+    ) -> Tuple[int, Optional[Dict[str, Any]], str]:
+        full_path = f"{self.base_path}{path}"
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = self._headers(
+            {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body_bytes)),
+            }
+        )
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = self._open_conn(timeout=timeout)
+            conn.request("POST", full_path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+            if not raw.strip():
+                return status, None, ""
+            try:
+                parsed = json.loads(raw)
+                return status, parsed if isinstance(parsed, dict) else {"data": parsed}, ""
+            except json.JSONDecodeError as exc:
+                return status, None, f"invalid JSON from POST {path}: {exc}"
+        except Exception as exc:
+            return 0, None, f"POST {path} failed: {exc}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def post_chat_stream(
         self,
         payload: Dict[str, Any],
@@ -2701,8 +2738,31 @@ def _run_multiturn_chat_pass(
     reasoning_effort: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], int, List[str]]:
     """Execute a sequential multi-turn dialogue (Turn 1 cold nonce, Turns 2..N warm prefix reuse)."""
+    # Isolate Pass 1+ from any residual in-VRAM KV blocks or immutable pre-system template preamble
+    # left by earlier passes (best-effort POST /dev/reconfigure {"clear_kv": true}; gracefully
+    # tolerates HTTP 403/404 when targeting an external server without --enable-dev-reconfigure).
+    kv_clear_attempted = False
+    kv_clear_http_status: Optional[int] = None
+    kv_clear_ok = False
+    if p_idx >= 1:
+        post_json_fn = getattr(client, "post_json", None)
+        if callable(post_json_fn):
+            kv_clear_attempted = True
+            rc_st, _rc_body, _rc_err = post_json_fn(
+                "/dev/reconfigure",
+                {"clear_kv": True},
+                timeout=10.0,
+            )
+            kv_clear_http_status = int(rc_st)
+            kv_clear_ok = (kv_clear_http_status == 200)
+
     nonce = make_nonce()
-    messages: List[Dict[str, Any]] = []
+    # Prepend a pass-unique system prompt so chat templates that inject a long default system
+    # header when no system message is present (e.g. Muse ATEM) never cross-hit Pass 1's KV prefix
+    # on Pass 2 Turn 1 cold-cache verification.
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": f"Session {nonce[:8]}: concise, accurate technical assistant."}
+    ]
     turn_recs: List[Dict[str, Any]] = []
     pass_errors: List[str] = []
     cold_cache_violations = 0
@@ -2733,13 +2793,23 @@ def _run_multiturn_chat_pass(
             pass_errors.append(f"Phase 1 {cat}[{p_idx}] turn {turn_idx + 1} failed: {t_rec.get('error')}")
             break
 
-        # Turn 1 must be strictly cold (cached_tokens == 0); Turns 2..N expect warm KV prefix reuse.
+        # Turn 1 must be strictly cold (cached_tokens == 0) on EVERY pass (p_idx >= 0), matching
+        # check_roofline_gate.py's zero-tolerance cold_cache_hygiene audit. Turns 2..N expect warm
+        # KV prefix reuse within the pass.
         if turn_idx == 0:
             t1_cached = int(t_rec.get("cached_tokens") or 0)
-            if t1_cached > 0:
+            max_allowed_preamble = 0
+            if t1_cached > max_allowed_preamble:
                 cold_cache_violations += 1
+                reconf_hint = ""
+                if p_idx >= 1 and kv_clear_attempted and not kv_clear_ok:
+                    reconf_hint = (
+                        f" (POST /dev/reconfigure clear_kv returned HTTP {kv_clear_http_status}; "
+                        "start valinor-server with --enable-dev-reconfigure for cross-pass KV isolation)"
+                    )
                 pass_errors.append(
-                    f"Phase 1 cold-cache violation in {cat}[{p_idx}] turn 1: cached_tokens={t1_cached} > 0"
+                    f"Phase 1 cold-cache violation in {cat}[{p_idx}] turn 1: "
+                    f"cached_tokens={t1_cached} > {max_allowed_preamble}{reconf_hint}"
                 )
 
         reply_clean = content_txt.strip()
@@ -2847,6 +2917,9 @@ def _run_multiturn_chat_pass(
         "total_prompt_tokens": total_ptok,
         "completion_tokens": total_ctok,
         "cached_tokens": cold_cached,
+        "kv_clear_attempted": kv_clear_attempted,
+        "kv_clear_http_status": kv_clear_http_status,
+        "kv_clear_ok": kv_clear_ok,
         "finish_reason": finish_reasons[-1] if finish_reasons else None,
         "finish_reasons": finish_reasons,
         "delta_chunks": sum(int(t.get("delta_chunks") or 0) for t in ok_turns),

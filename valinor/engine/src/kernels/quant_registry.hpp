@@ -40,6 +40,17 @@ struct QkvgLaunchPack {
     uint32_t    fp8_straggler_ways  = 2;       // Number of K splits per straggler tile (2 on gfx12 FP8, 2..4 on gfx11 FP16)
 };
 
+struct MoeGroupedSchedule {
+    const uint32_t* tile_count_dev        = nullptr; // [1] active tile count <= max_m_tiles
+    const uint32_t* tile_expert_id        = nullptr; // [max_m_tiles]
+    const uint32_t* tile_m_start          = nullptr; // [max_m_tiles]
+    const uint32_t* tile_m_count          = nullptr; // [max_m_tiles]
+    const uint32_t* sorted_pair_idx       = nullptr; // Optional [M] pair index for gather-free decode UP (T <= 16)
+    uint32_t        max_m_tiles           = 0u;      // Static grid.y bound (100% HIP Graph capturable)
+    uint32_t        row_tile_stride_bytes = 0u;      // 0 => default n_col_tiles * kTileBytes; else compact row-tile stride
+    uint32_t        tile_bm               = 64u;     // Active M-tile height (16 decode/verify, 64/128 prefill)
+};
+
 // Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).
 struct QuantKernelOps {
     QuantId quant = QuantId::Unknown;
@@ -138,6 +149,56 @@ struct QuantKernelOps {
         const uint8_t* x_fp8,
         const float* sx_tok) = nullptr;
 
+    // Equal-citizenship All-33-Quant MoE routed expert kernels (decode T=1, grouped T=2..16,
+    // grouped FP16 prefill T>=17, and RDNA 4 gfx12 native OCP FP8 grouped prefill).
+    core::Status (*moe_up_relu2_f16)(
+        const runtime::HipStream& stream,
+        const void* const* expert_ptrs_dev,
+        const int32_t* topk_ids_dev,
+        const MoeGroupedSchedule& sched,
+        const void* x_f16,
+        void* inter_f16,
+        uint32_t T,
+        uint32_t top_k,
+        uint32_t N_local,
+        uint32_t K) = nullptr;
+
+    core::Status (*moe_down_f32)(
+        const runtime::HipStream& stream,
+        const void* const* expert_ptrs_dev,
+        const int32_t* topk_ids_dev,
+        const MoeGroupedSchedule& sched,
+        const void* inter_f16,
+        float* down_f32,
+        uint32_t T,
+        uint32_t top_k,
+        uint32_t N_out,
+        uint32_t K_local) = nullptr;
+
+    core::Status (*moe_up_relu2_f16_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const void* const* expert_ptrs_dev,
+        const float* fp8_scales_dev,
+        const MoeGroupedSchedule& sched,
+        const uint8_t* x_fp8,
+        const float* sx_sorted,
+        void* inter_f16,
+        uint32_t N_local,
+        uint32_t K,
+        uint32_t K_pad32) = nullptr;
+
+    core::Status (*moe_down_f32_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const void* const* expert_ptrs_dev,
+        const float* fp8_scales_dev,
+        const MoeGroupedSchedule& sched,
+        const uint8_t* inter_fp8,
+        const float* sx_inter,
+        float* down_f32,
+        uint32_t N_out,
+        uint32_t K_local,
+        uint32_t K_local_pad32) = nullptr;
+
     core::Status (*preload_module)(const runtime::HipStream& stream) = nullptr;
 };
 
@@ -193,6 +254,115 @@ struct QuantKernelOps {
     bool tiled_layout = false);
 
 [[nodiscard]] core::Status hip_preload_splitk_reduce_module(const runtime::HipStream& stream);
+
+// Auxiliary zero-atomic MoE kernels (implemented in moe_kernels.hip).
+[[nodiscard]] core::Status hip_launch_moe_router_topk(
+    const runtime::HipStream& stream,
+    const void* x_norm_f16,
+    const float* router_w_f32,
+    const float* router_bias_f32,
+    uint32_t T,
+    uint32_t H,
+    uint32_t E,
+    uint32_t K,
+    uint32_t activation_kind,
+    bool normalize_weights,
+    float weight_scale,
+    float* logits_scratch_f32,
+    int32_t* topk_ids_out,
+    float* topk_weights_out,
+    int32_t* mirror_ids_out = nullptr);
+
+[[nodiscard]] core::Status hip_launch_moe_router_topk_and_bucket(
+    const runtime::HipStream& stream,
+    const void* x_norm_f16,
+    const float* router_w_f32,
+    const float* router_bias_f32,
+    uint32_t T,
+    uint32_t H,
+    uint32_t E,
+    uint32_t K,
+    uint32_t tile_bm,
+    uint32_t activation_kind,
+    bool normalize_weights,
+    float weight_scale,
+    float* logits_scratch_f32,
+    int32_t* topk_ids_out,
+    float* topk_weights_out,
+    int32_t* mirror_ids_out,
+    uint32_t* expert_counts_dev,
+    uint32_t* expert_offsets_dev,
+    uint32_t* sorted_pair_idx_dev,
+    uint32_t* pair_to_sorted_dev,
+    uint32_t* tile_count_dev,
+    uint32_t* tile_expert_id_dev,
+    uint32_t* tile_m_start_dev,
+    uint32_t* tile_m_count_dev);
+
+[[nodiscard]] core::Status hip_launch_moe_bucket_tokens(
+    const runtime::HipStream& stream,
+    const int32_t* topk_ids_dev,
+    uint32_t M,
+    uint32_t E,
+    uint32_t tile_bm,
+    uint32_t n_bucket_blocks,
+    uint32_t* block_hist_dev,
+    uint32_t* expert_counts_dev,
+    uint32_t* expert_offsets_dev,
+    uint32_t* sorted_pair_idx_dev,
+    uint32_t* pair_to_sorted_dev,
+    uint32_t* tile_count_dev,
+    uint32_t* tile_expert_id_dev,
+    uint32_t* tile_m_start_dev,
+    uint32_t* tile_m_count_dev);
+
+[[nodiscard]] core::Status hip_launch_moe_gather_f16(
+    const runtime::HipStream& stream,
+    const void* x_norm_f16,
+    const uint32_t* sorted_pair_idx_dev,
+    void* x_sorted_f16,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t H);
+
+[[nodiscard]] core::Status hip_launch_moe_gather_quantize_fp8(
+    const runtime::HipStream& stream,
+    const void* x_norm_f16,
+    const uint32_t* sorted_pair_idx_dev,
+    uint8_t* x_sorted_fp8,
+    float* sx_sorted_f32,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t H,
+    uint32_t H_pad32);
+
+[[nodiscard]] core::Status hip_launch_moe_quantize_f16_to_fp8(
+    const runtime::HipStream& stream,
+    const void* src_f16,
+    uint8_t* dst_fp8,
+    float* sx_out_f32,
+    uint32_t M,
+    uint32_t K,
+    uint32_t K_pad32);
+
+[[nodiscard]] core::Status hip_launch_moe_scatter_weighted_reduce(
+    const runtime::HipStream& stream,
+    const float* down_sorted_f32,
+    const uint32_t* pair_to_sorted_dev,
+    const float* topk_weights_dev,
+    float* out_partial_f32,
+    uint32_t T,
+    uint32_t top_k,
+    uint32_t H,
+    bool accumulate_out,
+    const GemmPeerPushF16* peer_push_f16 = nullptr);
+
+[[nodiscard]] core::Status hip_launch_relu2_inplace_f16(
+    const runtime::HipStream& stream,
+    void* data_f16,
+    uint64_t count);
+
+[[nodiscard]] core::Status hip_preload_moe_kernels_module(const runtime::HipStream& stream);
 
 // Explicit per-TU getters (prevents static-library dead-stripping on Windows & Linux).
 #if defined(VALINOR_QUANT_ENABLE_Q4_K) && VALINOR_QUANT_ENABLE_Q4_K

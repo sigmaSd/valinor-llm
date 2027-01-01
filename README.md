@@ -1,8 +1,13 @@
 # Valinor
 
+> [!IMPORTANT]
+> **Transitioning Away from `llama.cpp` → Valinor Native (`/valinor/`):** Valinor is actively migrating from its legacy `llama.cpp` / `Avalon` fork (**Valinor Classic**) to **Valinor Native**, our clean-room C++20 + direct AMD HIP (`amdhip64` Wave32) inference engine built from scratch for AMD RDNA 3 & RDNA 4 GPUs.
+>
+> **Valinor Native** is available today as an opt-in **Developer Preview** in `v1.3.0` (selectable in **Valinor Launcher** or via `VALINOR_ENGINE=native`) supporting **`Nemotron-Labs-Cascade-3-30B-A3B`** (`nemotron_h_moe` Hybrid Mamba-2 + 128-expert MoE + DFlash2), **`Muse-Glimmer-1.5-30B`** (+ Vision & DFlash2), and generic dense models across all 33 active Tier-A quantization formats — now with full LoRA support (always-on defaults, per-request prompt reuse, `token_embd`/`FfnGate`/`FfnUp`, TP=2 sharded, and Launcher LoRA UI), `--elastic-kv` DualTierPool, and the redesigned Valinor Launcher UI. Legacy `llama-server` (**Valinor Classic**) remains bundled during the transition until every flagship model family is migrated and verified against our zero-regression gates.
+
 **Valinor** (`chaples55/valinor-llm`) lets you run large local AI models fast on **AMD Radeon GPUs** (Windows and Linux) — with a point-and-click desktop app and automatic setup, no manual tuning required.
 
-Built on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [freriadoc/Avalon](https://github.com/freriadoc/Avalon), Valinor adds automatic **1-GPU and 2-GPU Tensor Parallel** support, smart GPU+RAM caching for giant Mixture-of-Experts (MoE) models, fast GPU speculative decoding, and vision support while keeping the standard OpenAI-compatible `llama-server` API.
+Valinor pairs a clean-room AMD HIP engine (**Valinor Native**, `/valinor/`) alongside our legacy [llama.cpp](https://github.com/ggml-org/llama.cpp) / [freriadoc/Avalon](https://github.com/freriadoc/Avalon) backend (**Valinor Classic**), delivering automatic **1-GPU and 2-GPU Tensor Parallel**, smart GPU+RAM+Disk caching for giant models, fast GPU speculative decoding, vision support, and a standard OpenAI-compatible HTTP API.
 
 <p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode, 32k Prefill &amp; Max Concurrent Decode Overview (1× vs 2× GPU TP)" width="100%"></p>
 
@@ -40,7 +45,7 @@ Once the server is running:
 - **Built-in Chat & Monitor:** Open the link shown in Valinor Launcher (default `http://127.0.0.1:18480`).
 - **Any OpenAI-compatible app** (Open WebUI, Cursor, Continue, Cline, OpenCode, etc.): Set the Base URL to `http://127.0.0.1:18480/v1` (or `:9931/v1` if running `llama-server` directly from the CLI).
 
-> **Headless servers or building from source:** Every release already includes the standalone `llama-server` CLI (`valinor-server` on Linux, `llama-server.exe` on Windows) and `valinor-launcher --headless`. To compile from source or build with NVIDIA CUDA, see [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md).
+> **Headless servers or building from source:** Every release already includes the standalone server CLIs (`valinor-server` / `llama-server`) and `valinor-launcher --headless`. To compile **Valinor Native** (`/valinor/`) or **Valinor Classic** from source, see [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) and [AGENTS.md](AGENTS.md).
 
 ---
 
@@ -85,6 +90,22 @@ Valinor automatically detects and tunes six model families (other GGUF models al
 | [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | Deep-dive architecture notes, manual launch recipes, and `IQ4_KS` details |
 | [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | Complete CLI flags and environment variables reference |
 | [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated changelog of features, default changes, and fixes |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Welcoming, AI-first contributor guide, Valinor Native guardrails & verification tiers |
+| [AGENTS.md](AGENTS.md) | Human & AI coding agent index for Valinor Native and Classic |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting and safe local/LAN serving guidance |
+
+---
+
+## Community & Contributing
+
+Valinor is an **open, welcoming, AI-first community**—human-written and AI-assisted issues, benchmarks, ideas, and pull requests are all welcome.
+
+- **Questions & Setup Help:** [Discussions → Q&A](https://github.com/chaples55/valinor-llm/discussions/categories/q-a)
+- **Ideas & Roadmap:** [Discussions → Ideas](https://github.com/chaples55/valinor-llm/discussions/categories/ideas)
+- **Hardware Reports & Setups:** [Discussions → Show and tell](https://github.com/chaples55/valinor-llm/discussions/categories/show-and-tell) (or PR directly to [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md))
+- **Free-Form Chat:** [Discussions → General](https://github.com/chaples55/valinor-llm/discussions/categories/general)
+- **Bugs, Build Issues, Optimizations & Feature Requests:** [Open an Issue](https://github.com/chaples55/valinor-llm/issues/new/choose) (structured forms + free-form blank issue option)
+- **Contributing Code or Docs:** Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) (including the clean-room firewall and Tier 0–3 verification gates for `/valinor/`).
 
 ---
 
@@ -102,4 +123,4 @@ Valinor automatically detects and tunes six model families (other GGUF models al
 
 ## License
 
-MIT, as `llama.cpp`. Model weights remain subject to their respective licenses (e.g., Qwen Community License, Mistral license).
+MIT — see [LICENSE](LICENSE) and [valinor/LICENSE](valinor/LICENSE) (third-party notices for Valinor Native live in [valinor/THIRD_PARTY_NOTICES.md](valinor/THIRD_PARTY_NOTICES.md)). Model weights remain subject to their respective licenses (e.g., Qwen Community License, Mistral license).

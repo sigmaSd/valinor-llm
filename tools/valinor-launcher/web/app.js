@@ -1,1960 +1,1751 @@
-/* Valinor Launcher Frontend Controller */
+/* Valinor Launcher UI. Plain JS, no dependencies, talks only to /api/*. */
 (() => {
+  'use strict';
   const $ = id => document.getElementById(id);
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const base = p => String(p || '').split(/[\\/]/).pop();
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const num = v => (Number(v) || 0).toLocaleString('en-US');
+  const gib = (mib, d = 1) => ((Number(mib) || 0) / 1024).toFixed(d);
+  const trim0 = s => String(s).replace(/\.0$/, '');
+  const ico = n => '<svg class="i" aria-hidden="true"><use href="#i-' + n + '"/></svg>';
+  const setText = (el, t) => { if (el && el.textContent !== t) el.textContent = t; };
   const fmtBytes = b => {
     if (!b || b <= 0) return '0 B';
     const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
     let i = 0, v = b;
     while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + u[i];
+    return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' ' + u[i];
   };
-  const fmtTps = v => (typeof v === 'number' && v > 0) ? v.toFixed(1) + ' t/s' : '—';
-  const fmtTpsHtml = v => (typeof v === 'number' && v > 0)
-    ? esc(v.toFixed(1)) + '<span class="k-unit">t/s</span>'
-    : '—';
-  const DISK_WRITE_WARN_BPS = 20e6;
-  const DISK_WRITE_HIGH_BPS = 50e6;
-  const fmtMbs = bps => {
-    if (typeof bps !== 'number' || !isFinite(bps) || bps < 0) return '—';
-    const mb = bps / 1e6;
-    return (mb < 10 ? mb.toFixed(1) : mb.toFixed(0)) + ' MB/s';
-  };
-  const VISION_ICO_SVG =
-    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<rect x="2" y="3" width="12" height="10" rx="2"/>' +
-    '<circle cx="5.7" cy="6.6" r="1" fill="currentColor" stroke="none"/>' +
-    '<path d="M2.5 11.5l3.2-3.1 2.4 2.3 2-1.9 3.4 2.7"/></svg>';
-  const visionTag = (hasVision, imgCount) => {
-    const n = (typeof imgCount === 'number' && imgCount > 0) ? imgCount : (hasVision ? 1 : 0);
-    if (!n) return '';
-    const tip = n > 1 ? 'Vision request (' + n + ' images)' : 'Vision request (1 image)';
-    return '<span class="tag vision" title="' + esc(tip) + '">' + VISION_ICO_SVG + 'Vision' + (n > 1 ? ' ×' + n : '') + '</span>';
-  };
+  const fmtMbs = bps => { const m = (bps || 0) / 1e6; return (m < 10 ? m.toFixed(1) : num(Math.round(m))) + ' MB/s'; };
+  const list = a => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]);
+  const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const THEMES = [
-    { id:'classic',         name:'Valinor Classic',         desc:'Obsidian forest · emerald · antique gold', swatches:['#060d09','#0b1a12','#34d399','#5eead4','#f3d27a'] },
-    { id:'soft-dark',       name:'Valinor Soft Dark',       desc:'Velvet evergreen · moss · soft sage',      swatches:['#344c3d','#738a6e','#8ea58c','#bfcfbb','#d9e5d7'] },
-    { id:'soft-light',      name:'Valinor Soft Light',      desc:'Sage mist · mint · deep evergreen',        swatches:['#d9e5d7','#bfcfbb','#8ea58c','#738a6e','#344c3d'] },
-    { id:'soft-blue-dark',  name:'Valinor Soft Blue Dark',  desc:'Deep marine · harbor · soft sky',          swatches:['#1e3f66','#2e5984','#528aae','#91bad6','#bcd2e8'] },
-    { id:'soft-blue-light', name:'Valinor Soft Blue Light', desc:'Powder mist · sky · deep marine',          swatches:['#bcd2e8','#91bad6','#528aae','#2e5984','#1e3f66'] },
-    { id:'dark-purple',     name:'Valinor Dark Purple',     desc:'Midnight indigo · twilight · lavender',    swatches:['#061429','#182f55','#4c5c8a','#b8a6e3','#f6f3ff'] }
-  ];
-
-  const BRAND_SVG =
-    '<svg viewBox="0 0 64 64" aria-hidden="true">' +
-    '<defs><linearGradient id="vmGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" style="stop-color:var(--mark-ring-1)"/><stop offset="50%" style="stop-color:var(--mark-ring-2)"/><stop offset="100%" style="stop-color:var(--mark-ring-3)"/></linearGradient>' +
-    '<linearGradient id="vmEm" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" style="stop-color:var(--mark-star-1)"/><stop offset="55%" style="stop-color:var(--mark-star-2)"/><stop offset="100%" style="stop-color:var(--mark-star-3)"/></linearGradient></defs>' +
-    '<circle cx="32" cy="32" r="29.5" style="fill:var(--mark-bg)" stroke="url(#vmGold)" stroke-width="2.6"/>' +
-    '<path d="M32 10 L35.8 25.5 L48 16 L38.5 28.2 L54 32 L38.5 35.8 L48 48 L35.8 38.5 L32 54 L28.2 38.5 L16 48 L25.5 35.8 L10 32 L25.5 28.2 L16 16 L28.2 25.5 Z" fill="url(#vmEm)"/>' +
-    '<circle cx="32" cy="32" r="4.2" style="fill:var(--mark-bg);stroke:var(--mark-core-stroke)" stroke-width="1.8"/><circle cx="32" cy="32" r="1.7" style="fill:var(--mark-core-dot)"/></svg>';
-
-  let STATE = null;
-  let MODELS = { models:[], drafters:[], mmprojs:[], vocabs:[] };
-  let SETTINGS = null;
-  let UPDATE = null;
-  let API_KEYS = { require_auth:false, auth_active:false, active_count:0, total_count:0, active_file_path:'', keys:[] };
-  let editingKeyId = null;
-  let pendingDeleteKey = null;
-  let lastLogSeq = 0;
-  let totalLogLines = 0;
-  let lastModelsRev = -1;
-  let lastVramEstRev = -1;
-  let vramPollTimer = null;
-  let vramPollAttempts = 0;
-  let bannerDismissed = false;
-  let toastTimer = null;
-  let serverTransition = '';
-  let peakDiskReadMbs = 200;
-  let peakDiskWriteMbs = 100;
-  const REQ_PAGE_SIZE = 16;
-  const REQ_MAX_PAGES = 5;
-  const REQ_MAX_TOTAL = REQ_PAGE_SIZE * REQ_MAX_PAGES;
-  let reqPage = 1;
-  let lastActiveReqs = [];
-  let lastRecentReqs = [];
-
-  const HAS_BASE_SELECT = !!(window.CSS && CSS.supports && CSS.supports('appearance', 'base-select'));
-  const SELECT_BTN_HTML = HAS_BASE_SELECT ? '<button type="button"><selectedcontent></selectedcontent></button>' : '';
-
-  function initCustomSelectButtons() {
-    if (!HAS_BASE_SELECT) return;
-    document.querySelectorAll('select').forEach(sel => {
-      if (!sel.querySelector(':scope > button')) {
-        sel.insertAdjacentHTML('afterbegin', SELECT_BTN_HTML);
+  const UI_TOKEN_STORE = 'valinor-ui-token';
+  function readInitialUiToken() {
+    const meta = document.querySelector('meta[name="valinor-ui-token"]');
+    if (meta && meta.content) return meta.content.trim();
+    try { return (sessionStorage.getItem(UI_TOKEN_STORE) || '').trim(); } catch (_) { return ''; }
+  }
+  let uiToken = readInitialUiToken();
+  function setUiToken(tok) {
+    uiToken = String(tok || '').trim();
+    try {
+      if (uiToken) sessionStorage.setItem(UI_TOKEN_STORE, uiToken);
+      else sessionStorage.removeItem(UI_TOKEN_STORE);
+    } catch (_) {}
+  }
+  let uiAuthPromise = null;
+  function promptUiToken(message) {
+    if (uiAuthPromise) return uiAuthPromise;
+    uiAuthPromise = new Promise(resolve => {
+      document.documentElement.removeAttribute('data-boot');
+      let dlg = $('dlg-ui-token');
+      if (!dlg) {
+        dlg = document.createElement('dialog');
+        dlg.className = 'dialog';
+        dlg.id = 'dlg-ui-token';
+        dlg.setAttribute('aria-labelledby', 'dlg-ui-token-t');
+        dlg.innerHTML =
+          '<form method="dialog" id="dlg-ui-token-f">' +
+            '<h2 id="dlg-ui-token-t">Valinor Launcher Authentication</h2>' +
+            '<p id="dlg-ui-token-m"></p>' +
+            '<div class="stackf" style="margin:12px 0"><label for="dlg-ui-token-in">UI Access Token</label>' +
+            '<input type="password" class="txt mono" id="dlg-ui-token-in" autocomplete="off" spellcheck="false" required></div>' +
+            '<div class="acts"><button type="submit" class="btn big solid" value="ok">Unlock</button></div>' +
+          '</form>';
+        document.body.appendChild(dlg);
       }
+      setText($('dlg-ui-token-m'), message || 'Enter the UI access token printed by valinor-launcher on startup (or set via --ui-token).');
+      const inp = $('dlg-ui-token-in');
+      inp.value = '';
+      const onClose = () => {
+        dlg.removeEventListener('close', onClose);
+        const val = dlg.returnValue === 'ok' ? inp.value.trim() : '';
+        if (val) setUiToken(val);
+        uiAuthPromise = null;
+        resolve(!!val);
+      };
+      dlg.addEventListener('close', onClose);
+      dlg.returnValue = '';
+      if (!dlg.open) dlg.showModal();
+      inp.focus();
     });
+    return uiAuthPromise;
   }
 
   async function api(url, method = 'GET', body = null) {
-    const opts = { method, headers: {} };
-    if (body !== null) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
-    const r = await fetch(url, opts);
-    return await r.json();
-  }
-
-  function showPopoverSafe(el) {
-    if (el && typeof el.showPopover === 'function') {
-      try { if (!el.matches(':popover-open')) el.showPopover(); } catch (_) {}
-    }
-  }
-  function hidePopoverSafe(el) {
-    if (el && typeof el.hidePopover === 'function') {
-      try { if (el.matches(':popover-open')) el.hidePopover(); } catch (_) {}
-    }
-  }
-
-  function showToast(msg, isErr = false) {
-    const el = $('toast');
-    el.textContent = msg;
-    el.className = 'toast show' + (isErr ? ' err' : '');
-    showPopoverSafe(el);
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      el.classList.remove('show');
-      hidePopoverSafe(el);
-    }, 3600);
-  }
-
-  /* ---- Brand & 6-Theme Picker ---- */
-  function applyTheme(id, save = false) {
-    const t = THEMES.find(x => x.id === id) || THEMES[0];
-    document.documentElement.dataset.theme = t.id;
-    try { localStorage.setItem('valinor-theme', t.id); } catch (_) {}
-    renderThemeWidgets(t.id);
-    if (save) {
-      api('/api/settings', 'POST', { theme: t.id }).catch(() => {});
-    }
-  }
-
-  function renderThemeWidgets(activeId) {
-    const cur = THEMES.find(x => x.id === activeId) || THEMES[0];
-    const tp = $('theme-picker');
-    if (tp && !tp.dataset.init) {
-      tp.dataset.init = '1';
-      tp.innerHTML =
-        '<button type="button" class="theme-btn" id="theme-btn" aria-expanded="false">' +
-          '<span class="swatches" id="theme-dots"></span><span id="theme-name"></span>' +
-        '</button>' +
-        '<div class="theme-menu" id="theme-menu">' +
-          THEMES.map(t =>
-            '<button type="button" class="theme-opt" data-theme="' + t.id + '">' +
-              '<div><div style="font-weight:700;font-size:12.5px">' + esc(t.name) + '</div><div style="font-size:11px;color:var(--mute)">' + esc(t.desc) + '</div></div>' +
-              '<span class="tag theme-chk">✓</span>' +
-              '<div class="theme-bar">' + t.swatches.map(h => '<span style="background:' + h + '"></span>').join('') + '</div>' +
-            '</button>'
-          ).join('') +
-        '</div>';
-      $('theme-btn').addEventListener('click', e => {
-        e.stopPropagation();
-        const open = !$('theme-menu').classList.contains('open');
-        $('theme-menu').classList.toggle('open', open);
-        $('theme-btn').setAttribute('aria-expanded', String(open));
-      });
-      $('theme-menu').addEventListener('click', e => {
-        const opt = e.target.closest('.theme-opt');
-        if (!opt) return;
-        applyTheme(opt.dataset.theme, true);
-        $('theme-menu').classList.remove('open');
-      });
-      document.addEventListener('click', e => {
-        if (!tp.contains(e.target)) $('theme-menu').classList.remove('open');
-      });
-    }
-    if ($('theme-name')) $('theme-name').textContent = cur.name.replace('Valinor ', '');
-    if ($('theme-dots')) $('theme-dots').innerHTML = [cur.swatches[0], cur.swatches[2], cur.swatches[4]].map(h => '<i style="background:' + h + '"></i>').join('');
-    document.querySelectorAll('.theme-opt').forEach(o => {
-      const on = o.dataset.theme === cur.id;
-      o.setAttribute('aria-checked', String(on));
-      o.querySelector('.theme-chk').style.visibility = on ? 'visible' : 'hidden';
-    });
-
-    const cards = $('settings-theme-cards');
-    if (cards) {
-      cards.innerHTML = THEMES.map(t => {
-        const on = t.id === cur.id;
-        return '<button type="button" class="theme-card" data-theme="' + t.id + '" aria-pressed="' + String(on) + '">' +
-          '<div style="display:flex;justify-content:space-between;width:100%"><strong>' + esc(t.name) + '</strong>' +
-          '<span class="tag ' + (on ? 'dec' : '') + '">' + (on ? 'Active' : 'Select') + '</span></div>' +
-          '<div style="font-size:11.5px;color:var(--mute)">' + esc(t.desc) + '</div>' +
-          '<div class="theme-card-pills" style="--n:' + t.swatches.length + '">' + t.swatches.map(h => '<i style="background:' + h + '"></i>').join('') + '</div>' +
-        '</button>';
-      }).join('');
-      if (!cards.dataset.bound) {
-        cards.dataset.bound = '1';
-        cards.addEventListener('click', e => {
-          const c = e.target.closest('.theme-card');
-          if (c) applyTheme(c.dataset.theme, true);
-        });
+    const send = () => {
+      const o = { method, headers: {} };
+      if (uiToken) o.headers['X-Valinor-Ui-Token'] = uiToken;
+      if (method !== 'GET' && method !== 'HEAD') {
+        o.headers['Content-Type'] = 'application/json';
+        o.body = JSON.stringify(body !== null ? body : {});
       }
-    }
-  }
-
-  /* ---- ELI5 Smart Tooltip Engine ---- */
-  function initTooltips() {
-    const tip = $('valinor-tooltip');
-    let activeTarget = null;
-    function showTip(el) {
-      const key = el.dataset.tip;
-      const d = window.VALINOR_TOOLTIPS && window.VALINOR_TOOLTIPS[key];
-      if (!d) return;
-      activeTarget = el;
-      tip.innerHTML =
-        '<div class="tt-title">' + esc(d.title) + (d.hot ? ' <span class="tag hot-tag">⚡ Hot Reload</span>' : '') + '</div>' +
-        '<div class="tt-eli5">' + esc(d.eli5) + '</div>' +
-        '<div class="tt-good"><b>Good for:</b> ' + esc(d.good) + '</div>';
-      showPopoverSafe(tip);
-      tip.classList.add('show');
-      const r = el.getBoundingClientRect();
-      const tw = tip.offsetWidth, th = tip.offsetHeight;
-      let left = r.left + r.width / 2 - tw / 2;
-      let top = r.bottom + 8;
-      if (left + tw > window.innerWidth - 12) left = window.innerWidth - tw - 12;
-      if (left < 12) left = 12;
-      if (top + th > window.innerHeight - 12) top = r.top - th - 8;
-      if (top < 12) top = 12;
-      tip.style.left = left + 'px';
-      tip.style.top = top + 'px';
-    }
-    function hideTip() { activeTarget = null; tip.classList.remove('show'); hidePopoverSafe(tip); }
-    document.addEventListener('mouseover', e => {
-      const q = e.target.closest('.tip-q');
-      if (q) showTip(q);
-      else if (activeTarget && !activeTarget.contains(e.target)) hideTip();
-    });
-    document.addEventListener('focusin', e => {
-      const q = e.target.closest('.tip-q');
-      if (q) showTip(q);
-    });
-    document.addEventListener('focusout', e => {
-      if (e.target.closest('.tip-q')) hideTip();
-    });
-  }
-
-  /* ---- Populate Local GGUF Dropdowns (with Model Default option when built-in) ---- */
-  function populateFileDropdown(selId, hintId, items, currentPath, placeholder, modelDefaultLabel, modelDefaultHint) {
-    const sel = $(selId);
-    let html = '';
-    let foundCurrent = !currentPath;
-
-    if (modelDefaultLabel) {
-      const isDef = currentPath === '__model_default__';
-      if (isDef) foundCurrent = true;
-      html += '<option value="__model_default__"' + (isDef ? ' selected' : '') + '>★ Model Default (' + esc(modelDefaultLabel) + ')</option>';
-    }
-    html += '<option value=""' + (!currentPath ? ' selected' : '') + '>' + esc(placeholder) + '</option>';
-
-    for (const it of items) {
-      const selAttr = it.path === currentPath ? ' selected' : '';
-      if (selAttr) foundCurrent = true;
-      const fam = it.caps && it.caps.family_label ? '[' + it.caps.family_label + '] ' : '';
-      const shards = it.shard_count > 1 ? ' · ' + it.shard_count + ' parts' : '';
-      const label = fam + it.display_name + ' (' + fmtBytes(it.total_bytes) + shards + ')';
-      html += '<option value="' + esc(it.path) + '"' + selAttr + '>' + esc(label) + '</option>';
-    }
-    if (!foundCurrent && currentPath && currentPath !== '__model_default__') {
-      const base = currentPath.split(/[\\/]/).pop();
-      html += '<option value="' + esc(currentPath) + '" selected>Custom: ' + esc(base) + '</option>';
-    }
-    sel.innerHTML = SELECT_BTN_HTML + html;
-
-    const hintText = (currentPath === '__model_default__')
-      ? (modelDefaultHint || ('Using ' + (modelDefaultLabel || 'Model Default')))
-      : (currentPath || '');
-    $(hintId).textContent = hintText;
-    $(hintId).title = hintText;
-  }
-
-  function setFileRowDisabled(rowId, selId, disabled) {
-    const row = $(rowId);
-    const sel = $(selId);
-    if (sel) sel.disabled = disabled;
-    if (row) {
-      row.classList.toggle('row-disabled', disabled);
-      row.querySelectorAll('button').forEach(b => { b.disabled = disabled; });
-    }
-  }
-
-  function renderLocalModels() {
-    const cfg  = STATE ? STATE.config : {};
-    const caps = (STATE && STATE.model_caps) || {};
-    const hasModel = !!(cfg.model_path && cfg.model_path.trim());
-    const defVocabPath = (STATE && STATE.default_vocab_path) || '';
-    const defVocabName = defVocabPath ? defVocabPath.split(/[\\/]/).pop() : '';
-
-    populateFileDropdown('sel-model', 'hint-model', MODELS.models || [], cfg.model_path || '',
-      '— Select a local GGUF model —', '', '');
-
-    setFileRowDisabled('row-draft',  'sel-draft',  !hasModel);
-    setFileRowDisabled('row-vocab',  'sel-vocab',  !hasModel);
-    setFileRowDisabled('row-mmproj', 'sel-mmproj', !hasModel);
-
-    if (!hasModel) {
-      populateFileDropdown('sel-draft',  'hint-draft',  [], '', '— Select a model first —', '', '');
-      populateFileDropdown('sel-vocab',  'hint-vocab',  [], '', '— Select a model first —', '', '');
-      populateFileDropdown('sel-mmproj', 'hint-mmproj', [], '', '— Select a model first —', '', '');
-    } else {
-      const compatDrafters = (MODELS.drafters || []).filter(x => x.compatible !== false);
-      const compatVocabs   = (MODELS.vocabs   || []).filter(x => x.compatible !== false);
-      const compatMmprojs  = (MODELS.mmprojs  || []).filter(x => x.compatible !== false);
-
-      const draftPlaceholder = caps.has_builtin_drafter
-        ? '— None (Disable Drafter) —'
-        : (compatDrafters.length === 0 ? '— None (no compatible drafters found) —' : '— None (no speculative drafter) —');
-      populateFileDropdown('sel-draft', 'hint-draft', compatDrafters, cfg.draft_path || '',
-        draftPlaceholder,
-        caps.has_builtin_drafter ? (caps.builtin_drafter_label || 'Built-in Drafter') : '',
-        caps.has_builtin_drafter ? 'Using model\'s built-in speculative drafter (--spec-type draft-mtp)' : '');
-
-      const vocabPlaceholder = (!defVocabName && compatVocabs.length === 0)
-        ? '— None (no compatible vocabs found) —' : '— None —';
-      populateFileDropdown('sel-vocab', 'hint-vocab', compatVocabs, cfg.vocab_path || '',
-        vocabPlaceholder,
-        defVocabName ? defVocabName : '',
-        defVocabPath ? ('Auto-discovered: ' + defVocabPath) : '');
-
-      const mmprojPlaceholder = (!caps.has_builtin_vision && compatMmprojs.length === 0)
-        ? '— None (no compatible vision projector found) —' : '— None (text-only) —';
-      populateFileDropdown('sel-mmproj', 'hint-mmproj', compatMmprojs, cfg.mmproj_path || '',
-        mmprojPlaceholder,
-        caps.has_builtin_vision ? (caps.builtin_vision_label || 'Built-in Vision') : '',
-        caps.has_builtin_vision ? 'Using model\'s built-in vision encoder' : '');
-    }
-
-    const total = (MODELS.models||[]).length + (MODELS.drafters||[]).length + (MODELS.mmprojs||[]).length;
-    $('scan-count').textContent = total + ' local GGUFs found';
-  }
-
-  function setSelectValue(id, val) {
-    const el = $(id);
-    if (!el) return;
-    const s = String(val);
-    let exists = false;
-    for (const o of el.options) { if (o.value === s) { exists = true; break; } }
-    if (!exists && s !== '') {
-      const opt = document.createElement('option');
-      opt.value = s; opt.textContent = s;
-      el.appendChild(opt);
-    }
-    el.value = s;
-  }
-
-  function updateStartStopButton(running, rocmOk) {
-    const btnSS = $('btn-start-stop');
-    if (!btnSS) return;
-    if (serverTransition === 'stopping') {
-      btnSS.textContent = '■ Stopping…';
-      btnSS.className = 'danger';
-      btnSS.disabled = true;
-    } else if (serverTransition === 'starting') {
-      btnSS.textContent = '▶ Starting…';
-      btnSS.className = 'primary';
-      btnSS.disabled = true;
-    } else if (running) {
-      btnSS.textContent = '■ Stop Server';
-      btnSS.className = 'danger';
-      btnSS.disabled = false;
-    } else {
-      btnSS.textContent = '▶ Start Server';
-      btnSS.className = 'primary';
-      btnSS.disabled = !rocmOk;
-    }
-  }
-
-  function renderEngineUi(src) {
-    const st = src || STATE || {};
-    const elig = st.native_eligibility || (STATE && STATE.native_eligibility) || {};
-    const eligible = !!elig.eligible;
-    const lockReason = elig.lock_reason || '';
-    const prefMode = (st.engine_mode || (SETTINGS && SETTINGS.engine_mode) || 'classic') === 'native' ? 'native' : 'classic';
-    const activeEngine = st.active_engine || st.effective_engine || 'llama-classic';
-    const running = !!st.server_running;
-
-    const badge = $('engine-badge');
-    if (badge) {
-      const showNative = (activeEngine === 'valinor-native') && (running || (eligible && prefMode === 'native'));
-      badge.hidden = !showNative;
-      badge.textContent = running ? 'Native (Preview)' : 'Native Ready';
-      badge.title = running
-        ? 'Connected to Valinor Native clean-room RDNA 3/4 server (engine=valinor-native)'
-        : 'Valinor Native (Developer Preview) selected for next server start';
-    }
-
-    const syncSelect = (selId, hintId) => {
-      const sel = $(selId);
-      if (sel) {
-        const natOpt = sel.querySelector('option[value="native"]');
-        if (natOpt) {
-          natOpt.disabled = !eligible;
-          natOpt.title = eligible ? 'Clean-room C++20 + AMD RDNA 3/4 HIP engine' : lockReason;
-        }
-        sel.value = (eligible && prefMode === 'native') ? 'native' : 'classic';
-        sel.title = eligible
-          ? 'Switch between Valinor Classic (llama.cpp) and Valinor Native (Developer Preview)'
-          : lockReason;
-      }
-      const hint = $(hintId);
-      if (hint) {
-        if (!eligible) {
-          hint.textContent = lockReason || 'Locked to Valinor Classic for current model/GPU.';
-          hint.title = lockReason;
-        } else if (prefMode === 'native') {
-          hint.textContent = 'Using clean-room Valinor Native (Developer Preview) on RDNA 3/4.';
-          hint.title = '';
-        } else {
-          hint.textContent = 'Model & GPU are eligible for Valinor Native (Developer Preview).';
-          hint.title = '';
-        }
-      }
+      return fetch(url, o);
     };
-    syncSelect('cfg-engine-mode', 'cfg-engine-hint');
-    syncSelect('set-engine-mode', 'set-engine-status');
+    let res = await send();
+    if (res.status === 401) {
+      const ok = await promptUiToken('Enter the UI access token printed by valinor-launcher on startup (or set via --ui-token).');
+      if (!ok) throw new Error('Authentication required');
+      res = await send();
+      if (res.status === 401) {
+        setUiToken('');
+        const ok2 = await promptUiToken('Invalid UI access token. Please check the token and try again.');
+        if (!ok2) throw new Error('Authentication failed');
+        res = await send();
+      }
+    }
+    const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+    if (!res.ok && data && typeof data === 'object' && data.ok === undefined) {
+      data.ok = false;
+    }
+    return data;
   }
 
-  const isPhaseReady = p => (p === 'Ready (Idle)' || p === 'Ready' || p === 'Prefilling' || p === 'Decoding');
-  const normalizeLoopbackUrl = u => String(u || '').replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\]|::):/i, '$1127.0.0.1:');
+  /* ================================================================ Data */
+  let STATE = null, TELE = null, SETTINGS = null, UPDATE = null;
+  let MODELS = { models: [], drafters: [], mmprojs: [], vocabs: [], loras: [] };
+  let KEYS = { keys: [] };
+  let LOGS = [];
+  let trans = '';            // 'starting' | 'stopping' | 'restarting' while a request is in flight
+  let view = 'overview';
+  const other = {};          // MiB used by other apps, per GPU, as the launcher measures it
+  const loadHist = {};       // compute load history per GPU, collected here (the API only keeps GPU 0)
+  let oom = false;           // the last crash was the GPU running out of memory
+  let runTitle = null;       // name of the model that is actually running
+  let later = false, lastRun = '', lastSeq = 0, lastModelsRev = -1, patchNo = 0, editKey = null, dropKey = null;
 
-  function parseCtxInput(raw, fallback) {
-    const s = String(raw ?? '').trim().toLowerCase().replace(/[,_\s]+/g, '');
-    if (!s) return fallback;
-    const m = /^(\d+(?:\.\d+)?)(k|ki|kib|m|mi|mib)?$/.exec(s);
-    if (!m) return fallback;
-    const num = Number(m[1]);
-    if (!isFinite(num) || num <= 0) return fallback;
-    const unit = m[2] || '';
-    const mult = unit.startsWith('m') ? 1048576 : (unit.startsWith('k') ? 1024 : 1);
-    return Math.max(512, Math.min(2097152, Math.round(num * mult)));
+  const AOO = [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']];
+  const A10 = [['auto', 'Auto'], ['1', 'On'], ['0', 'Off']];
+  const isNative = () => !!STATE && STATE.effective_engine === 'valinor-native';
+  const kv = () => [['auto', 'Auto'], ['f16', 'f16'], ['q8_0', 'q8'], ['q6_0', isNative() ? 'q6' : 'q6, Native only', !isNative()], ['q4_0', 'q4']];
+  const caps = () => (STATE && STATE.model_caps) || {};
+  const samp = (l, flag, ph, step, min, max) => ({ l, flag, t: 'text', ph, step, min, max, samp: true, rc: false });
+
+  /* Every setting in the app, once. l: name, flag: CLI flag, t: control, rc: does it change the memory plan */
+  const FIELDS = {
+    model_path: { l: 'Model file', flag: '-m', t: 'file', kind: 'model' },
+    autopilot: { l: 'Autopilot', t: 'bool', say: 'Pick safe settings for this hardware' },
+    engine_mode: { l: 'Engine', t: 'engine' },
+    topology: { l: 'GPUs', t: 'sel', n: true, o: [['0', 'Auto'], ['1', 'One GPU'], ['2', 'Two GPUs, split evenly'], ['3', 'One GPU as two (diagnostic)']] },
+    n_gpu_layers: { l: 'Layers on GPU', flag: '-ngl', t: 'num', min: 0, max: 999 },
+    ple_ram: { l: 'PLE lookup table', t: 'seg', n: true, o: [['0', 'Auto'], ['1', 'In RAM'], ['2', 'On disk']], show: () => !!STATE.plan_has_ple },
+    mlock: { l: 'Lock in memory', flag: '--mlock', t: 'bool', rc: false },
+    no_mmap: { l: 'Read whole file up front', flag: '--no-mmap', t: 'bool', rc: false },
+
+    draft_path: { l: 'Drafter file', flag: '-md', t: 'file', kind: 'draft' },
+    draft_nmax: { l: 'Draft length', flag: '--spec-draft-n-max', t: 'sel', tip: 'draft_nmax', o: [['Auto', 'Auto'], ['7', '7'], ['6', '6'], ['5', '5'], ['4', '4'], ['2', '2'], ['0', '0, drafting paused']] },
+    vocab_path: { l: 'Draft vocabulary', flag: '--spec-draft-vocab', t: 'file', kind: 'vocab' },
+    spec_prefill_evict: { l: 'Move drafter out on long prompts', flag: '--spec-prefill-evict', t: 'sel', n: true, o: [['-1', 'Auto'], ['0', 'Never'], ['8192', 'From 8,192 tokens'], ['16384', 'From 16,384 tokens'], ['32768', 'From 32,768 tokens']] },
+    spec_skip_taps: { l: 'Skip prefill taps', flag: '--spec-skip-prefill-taps', t: 'seg', o: AOO },
+
+    moe_cache: { l: 'Expert cache', flag: '--moe-cache', t: 'seg', o: AOO },
+    moe_tail_skip: { l: 'Tail skip', flag: '--moe-tail-skip', t: 'sel', n: true, o: [['-1', 'Auto'], ['0', 'Off, exact output'], ['5', 'Rank 5'], ['6', 'Rank 6'], ['7', 'Rank 7']] },
+    cpu_moe: { l: 'Experts in system RAM', flag: '-cmoe', t: 'seg', o: AOO },
+
+    n_ctx: { l: 'Context length', flag: '-c', t: 'ctx', why: () => (!caps().context_length ? '' : STATE.config.n_ctx > ctxMax() ? 'Past the ' + num(ctxMax()) + ' tokens this model supports.' : 'This model supports up to ' + num(ctxMax()) + ' tokens.') },
+    kv_type_k: { l: 'KV cache keys', flag: '-ctk', t: 'sel', o: kv },
+    kv_type_v: { l: 'KV cache values', flag: '-ctv', t: 'sel', o: kv },
+    kv_host_sparse: { l: 'Sparse KV in system RAM', flag: '--kv-host-sparse', t: 'seg', o: AOO },
+    cache_ram: { l: 'Prompt cache in RAM', flag: '--cache-ram', t: 'mib' },
+    cache_disk_mib: { l: 'KV cache on disk', flag: '--cache-disk', tip: 'cache_disk', t: 'mib', why: () => (isNative() ? '' : 'Only the Native engine uses this.') },
+
+    n_batch: { l: 'Batch', flag: '-b', t: 'sel', n: true, o: ['1024', '2048', '4096', '8192', '16384', '32768'].map(v => [v, num(v)]) },
+    n_ubatch: { l: 'Micro-batch', flag: '-ub', t: 'sel', n: true, o: ['512', '1024', '2048', '4096', '8192', '16384'].map(v => [v, num(v)]) },
+    ubatch_fit_nkv: { l: 'Size to the conversation', flag: '--ubatch-fit-nkv', t: 'seg', o: AOO },
+    flash_attn: { l: 'Flash attention', flag: '-fa', t: 'seg', o: AOO },
+    threads: { l: 'CPU threads', flag: '-t', t: 'num', min: 0, max: 256, unit: '0 = auto', rc: false },
+
+    mmproj_path: { l: 'Vision file', flag: '--mmproj', t: 'file', kind: 'mmproj' },
+    mmproj_lazy_gpu: { l: 'Load only when needed', flag: '--mmproj-lazy-gpu', t: 'seg', o: AOO },
+
+    loras: { l: 'LoRA adapters', flag: '--lora', t: 'loras' },
+
+    reasoning: { l: 'Thinking', flag: '--reasoning', t: 'seg', o: AOO, rc: false, show: () => !!caps().supports_thinking },
+    reasoning_effort: { l: 'Reasoning level', flag: '--reasoning-effort', t: 'sel', rc: false, show: () => !!caps().supports_reasoning_effort,
+      o: () => [['default', 'Model default']].concat(((caps().reasoning_effort_levels || []).length ? caps().reasoning_effort_levels : ['low', 'medium', 'high']).map(v => [v, v[0].toUpperCase() + v.slice(1)])) },
+    reasoning_budget: { l: 'Thinking token limit', flag: '--reasoning-budget', t: 'sel', n: true, rc: false, show: () => !!caps().supports_thinking, o: [['-1', 'No limit'], ['0', '0, stop at once'], ['1024', '1,024'], ['4096', '4,096'], ['8192', '8,192'], ['16384', '16,384']] },
+    reasoning_preserve: { l: 'Keep earlier thinking', t: 'seg', o: AOO, rc: false, show: () => !!caps().supports_reasoning_preserve },
+
+    samp_temp: samp('Temperature', '--temp', '0.70', .05, 0, 5),
+    samp_top_p: samp('Top-P', '--top-p', '0.90', .01, 0, 1),
+    samp_top_k: samp('Top-K', '--top-k', '40', 1, 0),
+    samp_min_p: samp('Min-P', '--min-p', '0.05', .01, 0, 1),
+    samp_repeat_penalty: samp('Repeat penalty', '--repeat-penalty', '1.00, off', .05, .01, 5),
+    samp_repeat_last_n: samp('Repeat window', '--repeat-last-n', '64', 1, -1),
+    samp_presence_penalty: samp('Presence penalty', '--presence-penalty', '0.00', .05, -2, 2),
+    samp_frequency_penalty: samp('Frequency penalty', '--frequency-penalty', '0.00', .05, -2, 2),
+    samp_dry_multiplier: samp('DRY multiplier', '--dry-multiplier', '0.00, off', .05, 0, 5),
+    samp_xtc_probability: samp('XTC probability', '--xtc-probability', '0.00, off', .05, 0, 1),
+    samp_typical_p: samp('Typical-P', '--typical', '1.00, off', .05, 0, 1),
+    samp_seed: samp('Seed', '--seed', '-1, random', 1, -1),
+
+    host: { l: 'Listen address', flag: '--host', t: 'text', mono: true, rc: false },
+    port: { l: 'Port', flag: '--port', t: 'num', min: 1, max: 65535, rc: false, fb: 18480 },
+    parallel: { l: 'Requests at once', flag: '-np', t: 'seg', n: true, o: [['0', 'Auto'], ['1', '1'], ['2', '2'], ['4', '4'], ['8', '8']] },
+    decode_deadline_ms: { l: 'Pause long prompts every', flag: '--decode-deadline-ms', t: 'sel', n: true, rc: false, o: [['-1', 'Auto'], ['0', 'Never'], ['100', '100 ms'], ['200', '200 ms'], ['500', '500 ms']] },
+    idle_unload_sec: { l: 'Unload when idle', flag: '--idle-unload-sec', t: 'num', min: 0, max: 86400, unit: 'seconds, 0 = never', rc: false },
+
+    loop_adapter_path: { l: 'Loop adapter', flag: '--loop-adapter', t: 'text', mono: true, ph: 'Path to a .gguf file', rc: false },
+    loop_count: { l: 'Loop count', flag: '--loop-count', t: 'num', min: 0, max: 16, unit: '0 = model default', rc: false },
+    loop_start: { l: 'First looped layer', flag: '--loop-start', t: 'num', min: -1, max: 256, unit: '-1 = model default', rc: false },
+    loop_end: { l: 'Last looped layer', flag: '--loop-end', t: 'num', min: -1, max: 256, unit: '-1 = model default', rc: false },
+    loop_kv_mode: { l: 'Loop KV cache', flag: '--loop-kv-mode', t: 'seg', o: [['auto', 'Auto'], ['shared', 'Shared'], ['per_iter', 'Per loop']], rc: false },
+
+    env_disable_graphs: { l: 'HIP graphs', flag: 'GGML_CUDA_DISABLE_GRAPHS', t: 'seg', o: [['auto', 'Auto'], ['0', 'On'], ['1', 'Off']], rc: false },
+    env_disable_fusion: { l: 'Kernel fusion', flag: 'GGML_CUDA_DISABLE_FUSION', t: 'seg', o: [['auto', 'Auto'], ['0', 'On'], ['1', 'Off']], rc: false },
+    env_dense_f16: { l: 'Dense FP16', flag: 'GGML_CUDA_DENSE_F16', t: 'seg', o: A10, rc: false },
+    env_wres_fuse: { l: 'Activation fusion', flag: 'GGML_CUDA_WRES_FUSE', t: 'seg', o: A10, rc: false },
+    env_moe_shadow_patch: { l: 'MoE shadow patch', flag: 'GGML_CUDA_MOE_SHADOW_PATCH', t: 'seg', o: A10, rc: false },
+    extra_args: { l: 'Extra arguments', t: 'text', mono: true, ph: '--metrics --slots', rc: false }
+  };
+
+  /* Tuning follows the stack from the bottom up, then everything that takes no GPU memory. */
+  const SECTIONS = [
+    { id: 'model', part: 'weights', t: 'Model', k: ['model_path', 'autopilot', 'engine_mode', 'topology', 'n_gpu_layers', 'ple_ram', 'mlock', 'no_mmap'] },
+    { id: 'drafter', part: 'pool', t: 'Drafter', k: ['draft_path', 'draft_nmax', 'vocab_path', 'spec_prefill_evict', 'spec_skip_taps'] },
+    { id: 'experts', part: 'pool', t: 'Experts', k: ['moe_cache', 'moe_tail_skip', 'cpu_moe'], why: () => (caps().probed && !caps().expert_count ? 'This model has no experts, so these have no effect on it.' : '') },
+    { id: 'context', part: 'context', t: 'Context', k: ['n_ctx', 'kv_type_k', 'kv_type_v', 'kv_host_sparse', 'cache_ram', 'cache_disk_mib'] },
+    { id: 'workspace', part: 'work', t: 'Workspace', k: ['n_batch', 'n_ubatch', 'ubatch_fit_nkv', 'flash_attn', 'threads'] },
+    { id: 'vision', part: 'vision', t: 'Vision', k: ['mmproj_path', 'mmproj_lazy_gpu'] },
+    { id: 'loras', part: 'lora', t: 'LoRA Adapters', k: ['loras'], loras: true, note: 'Attach one or more GGUF LoRA adapters. Enabled adapters register via --lora for per-request API use; Always-on adapters apply automatically via --lora-default unless a request opts out.' },
+    { id: 'thinking', t: 'Thinking', k: ['reasoning', 'reasoning_effort', 'reasoning_budget', 'reasoning_preserve'], note: 'Changes here reach a running server without a restart.', show: () => !!(caps().probed && (caps().supports_thinking || caps().supports_reasoning_effort)) },
+    { id: 'sampling', t: 'Sampling', k: Object.keys(FIELDS).filter(k => FIELDS[k].samp), note: 'Leave a field empty for the model’s default. Apps can still set their own values per request. Changes reach a running server without a restart.', reset: true },
+    { id: 'server', t: 'Server', k: ['host', 'port', 'parallel', 'decode_deadline_ms', 'idle_unload_sec'] },
+    { id: 'looping', t: 'Looping', k: ['loop_adapter_path', 'loop_count', 'loop_start', 'loop_end', 'loop_kv_mode'], note: 'Only for models built to run some of their layers more than once.' },
+    { id: 'kernels', t: 'Kernels', k: ['env_disable_graphs', 'env_disable_fusion', 'env_dense_f16', 'env_wres_fuse', 'env_moe_shadow_patch'], note: 'Switches for comparing speed or tracking down a GPU fault. Changes reach a running server without a restart.' },
+    { id: 'command', t: 'Command', k: ['extra_args'], cli: true }
+  ];
+  const partCls = p => (p === 'work' ? 'work-b' : p || '');
+
+  /* Names the backend uses in state.diff, mapped back to setting ids */
+  const DIFF_KEY = {
+    'Model': 'model_path', 'Drafter': 'draft_path', 'Draft Vocab': 'vocab_path', 'Vision (mmproj)': 'mmproj_path', 'Loop Adapter': 'loop_adapter_path', 'LoRA Adapters': 'loras', 'Loop Start': 'loop_start', 'Loop End': 'loop_end',
+    'Loop KV Mode': 'loop_kv_mode', 'Autopilot': 'autopilot', 'PLE in RAM': 'ple_ram', 'Context (-c)': 'n_ctx', 'KV Disk Cache': 'cache_disk_mib', 'Cache RAM': 'cache_ram', 'KV Cache K': 'kv_type_k', 'KV Cache V': 'kv_type_v',
+    'Topology': 'topology', 'Host': 'host', 'Port': 'port', 'Batch (-b)': 'n_batch', 'UBatch (-ub)': 'n_ubatch', 'GPU Layers': 'n_gpu_layers', 'Extra Args': 'extra_args', 'Flash Attention': 'flash_attn', 'Parallel Slots': 'parallel',
+    'CPU Threads': 'threads', 'Host Sparse KV': 'kv_host_sparse', 'Dynamic UBatch': 'ubatch_fit_nkv', 'Spec Prefill Evict': 'spec_prefill_evict', 'Skip Prefill Taps': 'spec_skip_taps', 'Lazy Vision GPU': 'mmproj_lazy_gpu',
+    'MoE Cache Mode': 'moe_cache', 'MoE Tail Skip': 'moe_tail_skip', 'CPU MoE': 'cpu_moe', 'mlock': 'mlock', 'no-mmap': 'no_mmap', 'Inference Engine': 'engine_mode', 'Draft n_max': 'draft_nmax',
+    'Thinking': 'reasoning', 'Reasoning Level': 'reasoning_effort', 'Thinking Budget': 'reasoning_budget', 'Preserve Thinking': 'reasoning_preserve', 'Decode Deadline': 'decode_deadline_ms', 'Loop Count': 'loop_count',
+    'Idle Unload TTL': 'idle_unload_sec', 'Temperature': 'samp_temp', 'Top-P': 'samp_top_p', 'Top-K': 'samp_top_k', 'Min-P': 'samp_min_p', 'Repeat Penalty': 'samp_repeat_penalty', 'Repeat Last N': 'samp_repeat_last_n',
+    'Presence Penalty': 'samp_presence_penalty', 'Frequency Penalty': 'samp_frequency_penalty', 'DRY Multiplier': 'samp_dry_multiplier', 'XTC Probability': 'samp_xtc_probability', 'Typical-P': 'samp_typical_p', 'Seed': 'samp_seed',
+    'HIP Graphs': 'env_disable_graphs', 'Kernel Fusion': 'env_disable_fusion', 'Dense FP16 WMMA': 'env_dense_f16', 'WRES Fusion': 'env_wres_fuse', 'MoE Shadow Patch': 'env_moe_shadow_patch'
+  };
+
+  /* ================================================================ Controls */
+  const CTX_STOPS = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536].map(k => k * 1024);
+  const ctxMax = () => Math.min(2097152, caps().context_length || 1048576);          // what the selected model was made for
+  const ctxStops = () => { const top = ctxMax(), s = CTX_STOPS.filter(v => v < top); return [...(s.length ? s : [Math.round(top / 2)]), top]; };
+  const options = f => (typeof f.o === 'function' ? f.o() : f.o);
+
+  function ctlHtml(k, where) {
+    const f = FIELDS[k], id = where + '-' + k, al = ' aria-label="' + esc(f.l) + '"';
+    switch (f.t) {
+      case 'file': return '<button type="button" class="pick" id="' + id + '" data-pick="' + f.kind + '" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>';
+      case 'seg': case 'engine': {
+        const o = f.t === 'engine' ? [['classic', 'Classic'], ['native', 'Native (preview)']] : options(f);
+        return '<div class="seg" role="radiogroup" data-k="' + k + '"' + al + '>' + o.map(([v, l]) => '<label><input type="radio" name="' + id + '" value="' + esc(v) + '"><span>' + esc(l) + '</span></label>').join('') + '</div>';
+      }
+      case 'sel': return '<select class="' + (where === 'tn' ? 'short' : '') + '" id="' + id + '" data-k="' + k + '"' + al + '></select>';
+      case 'bool': return '<label class="sw"><input type="checkbox" data-k="' + k + '"' + al + '>' + (f.say ? '<span>' + esc(f.say) + '</span>' : '') + '</label>';
+      case 'ctx': return '<div class="ctx"><div class="slide"><div class="slide-bar"><i></i></div><input type="range" min="0" step="1" data-ctx aria-label="Context length"></div><input type="text" class="txt numin" inputmode="numeric" autocomplete="off" spellcheck="false" data-k="n_ctx" aria-label="Context length in tokens" title="Type a number, or something like 96k"></div>';
+      case 'mib': return '<input type="text" class="txt numin short" inputmode="numeric" autocomplete="off" spellcheck="false" data-k="' + k + '"' + al + ' title="MiB, or something like 4g. 0 turns it off."><span class="dim" data-unit="' + k + '"></span>';
+      case 'num': return '<input type="number" class="txt numin short" data-k="' + k + '" min="' + f.min + '" max="' + f.max + '"' + al + '>' + (f.unit ? '<span class="dim">' + esc(f.unit) + '</span>' : '');
+      default: return '<input type="' + (f.samp ? 'number' : 'text') + '" class="txt ' + (f.samp ? 'numin short' : '') + (f.mono ? ' mono' : '') + '" data-k="' + k + '"' + al + (f.samp ? ' step="' + f.step + '" min="' + f.min + '"' + (f.max !== undefined ? ' max="' + f.max + '"' : '') : '') + ' placeholder="' + esc(f.ph || '') + '" autocomplete="off" spellcheck="false">';
+    }
+  }
+  const rowHtml = (o) => '<div class="row' + (o.stack ? ' stack' : '') + '" data-keys="' + o.keys.join(' ') + '"' + (o.part ? ' data-part="' + o.part + '"' : '') + '>' +
+    '<div class="name" data-help="' + o.tip + '">' + (o.sq !== undefined ? '<i class="sq ' + partCls(o.sq) + '"></i>' : '') + '<span class="lbl">' + esc(o.l) + '</span><i class="chg" title="Changed, not applied yet"></i>' + (o.flag ? '<code>' + esc(o.flag) + '</code>' : '') + '</div>' +
+    '<div class="ctl' + (o.many ? ' many' : '') + '">' + o.ctl + '</div>' + (o.after || '') + '</div>';
+
+  function buildSetup() {
+    const c = (k, extra = '') => ctlHtml(k, 'ov') + extra;
+    $('setup-rows').innerHTML = [
+      rowHtml({ l: 'Model', keys: ['model_path'], part: 'weights', sq: 'weights', tip: 'model_path', ctl: c('model_path') }),
+      rowHtml({ l: 'Drafter', keys: ['draft_path', 'draft_nmax', 'vocab_path'], part: 'pool', sq: 'pool', tip: 'draft_path', ctl: c('draft_path') }),
+      rowHtml({ l: 'Vision', keys: ['mmproj_path'], part: 'vision', sq: 'vision', tip: 'mmproj_path', ctl: c('mmproj_path') }),
+      rowHtml({ l: 'LoRA', keys: ['loras'], part: 'lora', sq: 'lora', tip: 'loras',
+        ctl: '<button type="button" class="pick" id="ov-loras" data-pick="lora-ov" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>' }),
+      rowHtml({ l: 'Context', keys: ['n_ctx'], part: 'context', sq: 'context', tip: 'n_ctx', ctl: c('n_ctx') }),
+      rowHtml({ l: 'KV cache', keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse'], part: 'context', sq: 'context', tip: 'kv_preset', many: true,
+        ctl: '<div class="pair"><span data-help="kv_type_k">Keys</span>' + c('kv_type_k') + '</div><div class="pair"><span data-help="kv_type_v">Values</span>' + c('kv_type_v') + '</div><div class="pair fit"><span data-help="kv_host_sparse">Sparse</span>' + c('kv_host_sparse') + '</div>',
+        after: '<p class="kv-where" id="kv-where"><i class="sq"></i><span></span></p>' }),
+      rowHtml({ l: 'GPUs', keys: ['topology'], sq: '', tip: 'topology', ctl: c('topology') }),
+      rowHtml({ l: 'Thinking', keys: ['reasoning', 'reasoning_effort'], sq: '', tip: 'reasoning', ctl: c('reasoning') + '<div class="pair" data-only="reasoning_effort"><span data-help="reasoning_effort">Level</span>' + c('reasoning_effort') + '</div>' }),
+      rowHtml({ l: 'Autopilot', keys: ['autopilot'], sq: '', tip: 'autopilot', ctl: c('autopilot') })
+    ].join('');
+  }
+  function buildTuning() {
+    $('tune-index').innerHTML = SECTIONS.map(s => '<button type="button" data-sec="' + s.id + '"' + (s.part ? ' data-part="' + s.part + '"' : '') + '><i class="sq ' + partCls(s.part) + '"></i>' + esc(s.t) + '</button>').join('');
+    $('tune-sheet').innerHTML = SECTIONS.map(s => '<section id="sec-' + s.id + '"' + (s.part ? ' data-part="' + s.part + '"' : '') + '><h2>' + (s.part ? '<i class="sq ' + partCls(s.part) + '"></i>' : '') + esc(s.t) +
+      (s.loras ? '<span class="lora-badge" id="lora-summary-badge" data-help="loras"></span>' : '') +
+      (s.reset ? '<button type="button" class="btn" data-act="reset-sampling">Clear all</button>' : '') + '</h2>' + (s.note ? '<p class="intro">' + esc(s.note) + '</p>' : '') + (s.why ? '<p class="intro" data-secwhy="' + s.id + '" hidden></p>' : '') +
+      (s.loras
+        ? '<div class="lora-panel" data-keys="loras">' +
+            '<div class="lora-bar">' +
+              '<button type="button" class="pick" id="lora-scan-pick" data-pick="lora" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>' +
+              '<button type="button" class="btn" id="btn-lora-browse">Browse .gguf…</button>' +
+            '</div>' +
+            '<form class="inline lora-manual" id="lora-add-form">' +
+              '<input type="text" class="txt mono" id="lora-manual-path" placeholder="Or paste path to a LoRA .gguf file" aria-label="LoRA GGUF file path" autocomplete="off" spellcheck="false">' +
+              '<button type="submit" class="btn solid">Add</button>' +
+            '</form>' +
+            '<div class="lora-list" id="lora-list"></div>' +
+          '</div>'
+        : s.k.map(k => { const f = FIELDS[k]; return rowHtml({ l: f.l, flag: f.flag, keys: [k], tip: f.tip || k, stack: f.t === 'file' || f.t === 'ctx' || k === 'extra_args' || k === 'loop_adapter_path', ctl: ctlHtml(k, 'tn') }).replace(/<\/div>$/, '<p class="why" data-why="' + k + '" hidden></p></div>'); }).join('')) +
+      (s.cli ? '<div class="cli-head"><p>Full launch command</p><button type="button" class="btn" data-act="copy-cli">Copy</button></div><div class="cli" id="cli" tabindex="0" aria-label="Full launch command"></div>' : '') + '</section>').join('') + '<p class="none-found" id="find-none" hidden>No setting matches that.</p>';
+    $('net-rows').innerHTML = rowHtml({ l: 'Port', keys: ['port'], tip: 'port', ctl: ctlHtml('port', 'app') }) +
+      rowHtml({ l: 'Allow other devices on your network', keys: ['host'], tip: 'host', ctl: '<label class="sw"><input type="checkbox" id="net-lan" aria-label="Allow other devices on your network"></label>' });
+    $('app-engine').innerHTML = rowHtml({ l: 'Inference engine', keys: ['engine_mode'], tip: 'engine_mode', ctl: ctlHtml('engine_mode', 'app') }).replace(/<\/div>$/, '<p class="why" data-why="engine_mode" hidden></p></div>');
   }
 
-  function parseMibInput(raw, fallback) {
-    const s = String(raw ?? '').trim().toLowerCase().replace(/[,_\s]+/g, '');
-    if (!s) return fallback;
-    if (s === 'off' || s === 'none' || s === '0') return 0;
-    const m = /^(\d+(?:\.\d+)?)(g|gb|gib|m|mb|mib)?$/.exec(s);
-    if (!m) return fallback;
-    const num = Number(m[1]);
-    if (!isFinite(num) || num < 0) return fallback;
-    const unit = m[2] || '';
-    const mult = unit.startsWith('g') ? 1024 : 1;
-    return Math.max(0, Math.min(1048576, Math.round(num * mult)));
+  function valueOf(k) {
+    if (k === 'engine_mode') { const e = STATE.native_eligibility || {}; return e.eligible && STATE.engine_mode === 'native' ? 'native' : 'classic'; }
+    return STATE.config[k];
+  }
+  const shown = (k, v) => (FIELDS[k].t === 'ctx' || FIELDS[k].t === 'mib' ? num(v) : String(v ?? ''));
+  let ctxDrag = false;
+
+  function syncControls() {
+    const elig = STATE.native_eligibility || {};
+    for (const n of $$('[data-k]')) {
+      const k = n.dataset.k, f = FIELDS[k], v = valueOf(k);
+      if (n.matches('.seg')) {
+        for (const r of $$('input', n)) {
+          const on = r.value === String(v);
+          if (r.checked !== on) r.checked = on;
+          if (f.t === 'engine' && r.value === 'native') r.disabled = !elig.eligible;
+        }
+      } else if (n.tagName === 'SELECT') {
+        const o = options(f).slice(), sv = String(v);
+        if (!o.some(x => x[0] === sv)) o.push([sv, sv]);
+        const sig = JSON.stringify(o);
+        if (n._sig !== sig) { n._sig = sig; n.innerHTML = o.map(([a, b, dis]) => '<option value="' + esc(a) + '"' + (dis ? ' disabled' : '') + '>' + esc(b) + '</option>').join(''); }
+        if (n.value !== sv) n.value = sv;
+      } else if (n.type === 'checkbox') { if (n.checked !== !!v) n.checked = !!v; }
+      else if (document.activeElement !== n && !(k === 'n_ctx' && ctxDrag)) { const s = shown(k, v); if (n.value !== s) n.value = s; }
+    }
+    if (!ctxDrag) {
+      const stops = ctxStops(), i = nearest(stops, STATE.config.n_ctx);
+      for (const r of $$('[data-ctx]')) { r.max = stops.length - 1; r.value = i; paintRange(r); r.setAttribute('aria-valuetext', num(STATE.config.n_ctx) + ' tokens'); r.title = 'Up to ' + kctx(ctxMax()) + ' for this model'; }
+    }
+    for (const u of $$('[data-unit]')) { const v = STATE.config[u.dataset.unit]; setText(u, v ? 'MiB, ' + trim0(gib(v)) + ' GiB' : 'MiB, off'); }
+    for (const w of $$('[data-why]')) {
+      const k = w.dataset.why, f = FIELDS[k];
+      const t = k === 'engine_mode' ? (elig.eligible ? 'This model and GPU can also run on the Native engine, which is a developer preview.' : elig.lock_reason || '') : f.why ? f.why() : '';
+      setText(w, t); w.hidden = !t;
+    }
+    for (const w of $$('[data-secwhy]')) { const t = SECTIONS.find(s => s.id === w.dataset.secwhy).why(); setText(w, t); w.hidden = !t; }
+    for (const r of $$('.row[data-keys]')) { const ks = r.dataset.keys.split(' '); r.hidden = ks.every(k => FIELDS[k].show && !FIELDS[k].show()); }
+    for (const r of $$('[data-only]')) r.hidden = !FIELDS[r.dataset.only].show();
+    for (const s of SECTIONS) if (s.show) { const on = s.show(); $('sec-' + s.id).hidden = !on; $('tune-index').querySelector('[data-sec="' + s.id + '"]').hidden = !on; }
+    syncPicks();
+    syncLoras();
+  }
+  const nearest = (stops, v) => stops.reduce((b, s, i) => (Math.abs(Math.log(s / v)) < Math.abs(Math.log(stops[b] / v)) ? i : b), 0);
+  const paintRange = r => r.parentNode.style.setProperty('--p', Number(r.max) ? (Number(r.value) / Number(r.max)).toFixed(4) : '0');
+
+  function parseCtx(raw, fb) {
+    const m = /^(\d+(?:\.\d+)?)(k|m)?(?:i?b)?$/.exec(String(raw).trim().toLowerCase().replace(/[,_\s]+/g, ''));
+    if (!m || !(Number(m[1]) > 0)) return fb;
+    return clamp(Math.round(Number(m[1]) * (m[2] === 'm' ? 1048576 : m[2] === 'k' ? 1024 : 1)), 512, 2097152);
+  }
+  function parseMib(raw, fb) {
+    const s = String(raw).trim().toLowerCase().replace(/[,_\s]+/g, '');
+    if (s === 'off' || s === 'none') return 0;
+    const m = /^(\d+(?:\.\d+)?)(g|m)?(?:i?b)?$/.exec(s);
+    return m ? clamp(Math.round(Number(m[1]) * (m[2] === 'g' ? 1024 : 1)), 0, 1048576) : fb;
+  }
+  function commit(n, raw) {
+    const k = n.dataset.k, f = FIELDS[k], cur = valueOf(k);
+    let v;
+    if (f.t === 'engine') return raw === cur ? null : setEngine(raw);
+    if (f.t === 'bool') v = n.checked;
+    else if (f.t === 'ctx') v = parseCtx(n.value, cur);
+    else if (f.t === 'mib') v = parseMib(n.value, cur);
+    else if (k === 'port' && !(Number(n.value) >= 1 && Number(n.value) <= 65535)) { n.value = shown(k, cur); toast('Ports go from 1 to 65535.', true); return null; }
+    else if (f.t === 'num') { const x = Number(n.value); v = n.value.trim() === '' || !isFinite(x) ? (f.fb ?? cur) : clamp(Math.round(x), f.min, f.max); }
+    else if (f.t === 'text') v = n.value.trim();
+    else v = f.n ? Number(raw) : raw;
+    if (n.matches('input.txt')) n.value = shown(k, v);
+    if (v === cur) return null;
+    return patch({ [k]: v }, { recompute: f.rc !== false, overwrite_safe: k === 'autopilot' && v });
+  }
+  /* The backend reports which settings differ from the running server but not their old values, so those are remembered
+     here whenever nothing is pending. sessionStorage carries them across a page reload. */
+  const SNAP = 'valinor-stack-launched';
+  let snap = null, saving = 0;
+  const same = (a, b) => (Array.isArray(a) || Array.isArray(b) || (a && typeof a === 'object') || (b && typeof b === 'object'))
+    ? JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    : String(a ?? '').trim() === String(b ?? '').trim();
+  const drift = () => Object.keys(snap.config).filter(k => k !== 'kv_preset' && !same(snap.config[k], STATE.config[k]));
+  function remember() {
+    if (saving || trans) return;
+    if (!STATE.server_running) snap = null;
+    else if (!(STATE.diff || {}).has_changes) snap = { config: JSON.parse(JSON.stringify(STATE.config)), engine: STATE.engine_mode, profile: STATE.active_profile || '' };
+    else return;
+    try { if (snap) sessionStorage.setItem(SNAP, JSON.stringify(snap)); else sessionStorage.removeItem(SNAP); } catch (_) {}
+  }
+  /* Only trust the remembered values if they explain exactly the differences the backend reports */
+  function canDiscard() {
+    if (!snap || !snap.config) return false;
+    const d = STATE.diff || {}, want = new Set([...(d.cold_fields || []), ...(d.hot_fields || [])].map(l => DIFF_KEY[l]).filter(k => k !== 'engine_mode')), have = drift();
+    return have.length === want.size && have.every(k => want.has(k));
+  }
+  async function discard() {
+    if (!canDiscard()) return;
+    const FILES = ['model_path', 'draft_path', 'vocab_path', 'mmproj_path'], to = snap;
+    $('btn-discard').disabled = $('btn-apply').disabled = true; saving++; patchNo++;
+    try {
+      if (STATE.engine_mode !== to.engine) STATE = (await api('/api/settings', 'POST', { engine_mode: to.engine })).state;
+      if (to.profile && (STATE.active_profile || '') !== to.profile && (STATE.profiles || []).includes(to.profile)) {
+        const r = await api('/api/profiles/load', 'POST', { name: to.profile }); if (r.state) STATE = r.state; if (r.models) MODELS = r.models;
+      }
+      /* Files go first and alone: changing the model or drafter makes the backend reset thinking and Autopilot's settings
+         after it has taken our values. Then restore whatever still differs. */
+      for (let i = 0; i < 6; i++) {
+        const keys = drift(), files = keys.filter(k => FILES.includes(k)), use = files.length ? files : keys;
+        if (!use.length) break;
+        const r = await api('/api/config', 'POST', { patch: Object.fromEntries(use.map(k => [k, to.config[k]])), recompute: true, overwrite_safe: false });
+        if (r.models) MODELS = r.models;
+        if (r.state) STATE = r.state;
+      }
+    } catch (_) {}
+    saving--; $('btn-discard').disabled = $('btn-apply').disabled = false;
+    await refresh();
+    const d = STATE.diff || {}, left = [...(d.cold_fields || []), ...(d.hot_fields || [])].map(l => (DIFF_KEY[l] ? FIELDS[DIFF_KEY[l]].l : l));
+    toast(left.length ? 'Could not put back ' + list(left) + '.' : 'Changes discarded.', !!left.length);
+  }
+  async function patch(p, o = {}) {
+    const my = ++patchNo; saving++;
+    Object.assign(STATE.config, p);
+    try {
+      const r = await api('/api/config', 'POST', { patch: p, recompute: o.recompute !== false, overwrite_safe: !!o.overwrite_safe });
+      if (my !== patchNo) return;               // a newer edit is on its way; its answer wins
+      if (r.models) MODELS = r.models;
+      if (r.state) { STATE = r.state; render(); }
+    } catch (_) { toast('That change could not be saved.', true); } finally { saving--; if (!saving && STATE) { remember(); renderPending(); } }
+  }
+  async function setEngine(mode) {
+    const r = await api('/api/settings', 'POST', { engine_mode: mode });
+    if (r.settings) SETTINGS = r.settings;
+    if (r.state) STATE = r.state;
+    render();
+  }
+  async function refresh() { try { STATE = await api('/api/state'); render(); } catch (_) {} }
+
+  /* ================================================================ Popover: file picker and profiles */
+  const pop = $('pop');
+  let popFrom = null;
+  const KIND = {
+    model: { key: 'model_path', items: () => MODELS.models, none: 'No model', title: 'Select model_path', filter: 'gguf' },
+    draft: { key: 'draft_path', items: () => MODELS.drafters, none: 'No drafter', title: 'Select draft_path', filter: 'gguf', built: () => caps().has_builtin_drafter && (caps().builtin_drafter_label || 'Built-in drafter') },
+    vocab: { key: 'vocab_path', items: () => MODELS.vocabs, none: 'No draft vocabulary', title: 'Select vocab_path', filter: 'bin', built: () => STATE.default_vocab_path && base(STATE.default_vocab_path) },
+    mmproj: { key: 'mmproj_path', items: () => MODELS.mmprojs, none: 'No vision, text only', title: 'Select mmproj_path', filter: 'gguf', built: () => caps().has_builtin_vision && (caps().builtin_vision_label || 'Built-in vision') }
+  };
+  const usable = kd => (kd.items() || []).filter(x => x.compatible !== false);
+
+  /* name of the model's file, or of one of its parts, that is not on disk */
+  const goneModel = () => (STATE.missing_files || {}).model_path || '';
+  const normArch = a => { const s = String(a || '').toLowerCase(); return s === 'muse_glimmer' ? 'muse-glimmer' : s; };
+  const sanitizeLoraId = s => String(s || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[-_]+|[-_]+$/g, '').slice(0, 64) || 'lora';
+  const cleanLoraUserId = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const loraScanned = p => (MODELS.loras || []).find(x => x.path === p) || null;
+  const loraArchOf = sc => (sc && (sc.arch || (sc.caps && sc.caps.arch))) || '';
+  const loraArchMismatch = sc => { const la = normArch(loraArchOf(sc)), ma = normArch(caps().arch); return !!(la && ma && la !== ma); };
+  const fmtScale = v => { const n = Number(v); if (!isFinite(n)) return '1'; return String(Number(clamp(n, 0, 100).toFixed(4))); };
+
+  function loraSummary() {
+    const arr = Array.isArray(STATE && STATE.config && STATE.config.loras) ? STATE.config.loras : [];
+    const en = arr.filter(x => x && x.enabled && x.path);
+    const defs = en.filter(x => x.default_on);
+    let warns = 0;
+    for (const l of en) {
+      if ((STATE.missing_files || {})['lora:' + l.path] || loraArchMismatch(loraScanned(l.path))) warns++;
+    }
+    const text = en.length ? en.length + (en.length === 1 ? ' LoRA' : ' LoRAs') + ' · ' + defs.length + ' default'
+      : arr.length ? arr.length + (arr.length === 1 ? ' LoRA (off)' : ' LoRAs (off)') : 'No LoRA adapters';
+    return { total: arr.length, enabled: en.length, defaults: defs.length, warns, text };
   }
 
-  /* ---- Pre-Load Estimated VRAM Banner ---- */
-  function renderVramEstimate(est) {
-    const box = $('vram-est-box');
-    const lbl = $('vram-est-label');
-    const readout = $('vram-est-readout');
-    const pill = $('vram-est-pill');
-    const barWrap = $('vram-est-bar-wrap');
-    const bar = $('vram-est-bar');
-    const sub = $('vram-est-sub');
-    if (!box || !lbl || !readout || !pill || !barWrap || !bar || !sub) return;
+  function nextUniqueLoraId(baseId, arr) {
+    const used = new Set((arr || []).map(x => String(x.id || '').toLowerCase()));
+    let id = baseId || 'lora', n = 2;
+    while (used.has(id.toLowerCase())) id = baseId + '-' + n++;
+    return id;
+  }
 
-    if (!est || !est.available) {
-      box.className = 'vram-est-box muted';
-      lbl.textContent = 'Est. VRAM';
-      readout.textContent = '—';
-      readout.title = '';
-      pill.hidden = true;
-      barWrap.hidden = true;
-      bar.style.width = '0%';
-      sub.textContent = 'Select a model to estimate VRAM usage';
+  function commitLoras(next) {
+    const clean = (next || []).filter(x => x && String(x.path || '').trim()).map(x => {
+      const p = String(x.path).trim();
+      const id = cleanLoraUserId(x.id) || sanitizeLoraId(base(p).replace(/\.gguf$/i, ''));
+      const sc = isFinite(Number(x.scale)) ? clamp(Number(x.scale), 0, 100) : 1.0;
+      return { id, path: p, scale: Number(sc.toFixed(4)), enabled: x.enabled !== false, default_on: x.default_on !== false };
+    });
+    return patch({ loras: clean }, { recompute: true });
+  }
+
+  function addLora(rawPath, sc) {
+    const p = String(rawPath || '').trim();
+    if (!p) return;
+    const cur = Array.isArray(STATE.config.loras) ? STATE.config.loras.slice() : [];
+    const dup = cur.find(x => x.path === p);
+    if (dup) { toast('LoRA “' + dup.id + '” is already in the list.'); return; }
+    const stem = base(p).replace(/\.gguf$/i, '');
+    const id = nextUniqueLoraId((sc && sc.id) || sanitizeLoraId(stem), cur);
+    cur.push({ id, path: p, scale: 1.0, enabled: true, default_on: true });
+    commitLoras(cur);
+  }
+
+  let loraDrag = false;
+  function syncLoras() {
+    if (!STATE || !STATE.config) return;
+    const arr = Array.isArray(STATE.config.loras) ? STATE.config.loras : [];
+    const scanned = MODELS.loras || [];
+    const sum = loraSummary();
+
+    const ov = $('ov-loras');
+    if (ov) {
+      setText(ov.children[0], sum.text);
+      const ovSub = sum.warns ? (sum.warns === 1 ? '1 warning' : sum.warns + ' warnings')
+        : !arr.length && scanned.length ? scanned.length + ' found' : '';
+      setText(ov.children[1], ovSub);
+      ov.classList.toggle('none', !sum.enabled);
+      ov.classList.toggle('lora-warn', sum.warns > 0);
+      ov.title = arr.length ? arr.map(l => l.id + ' (' + fmtScale(l.scale) + (l.enabled ? (l.default_on ? ', default' : ', on-demand') : ', off') + '): ' + l.path).join('\n') : 'Add or manage GGUF LoRA adapters';
+      ov.setAttribute('aria-label', 'LoRA adapters: ' + sum.text);
+    }
+
+    const badge = $('lora-summary-badge');
+    if (badge) {
+      setText(badge, sum.enabled ? sum.text : arr.length ? sum.text : 'None');
+      badge.classList.toggle('on', sum.enabled > 0);
+    }
+
+    const sp = $('lora-scan-pick');
+    if (sp) {
+      const compatN = scanned.filter(x => !loraArchMismatch(x)).length;
+      setText(sp.children[0], scanned.length ? 'Add from scanned LoRAs (' + scanned.length + ' found)' : 'No scanned LoRAs in model folders');
+      setText(sp.children[1], scanned.length && caps().arch ? compatN + ' match arch' : '');
+      sp.classList.toggle('none', !scanned.length);
+    }
+
+    const host = $('lora-list');
+    if (!host || loraDrag) return;
+    const active = document.activeElement;
+    const editingHere = !!(active && host.contains(active) && active.matches('input.txt'));
+    const sig = JSON.stringify({
+      arr,
+      mArch: caps().arch || '',
+      nat: isNative(),
+      miss: Object.keys(STATE.missing_files || {}).filter(k => k.startsWith('lora:')),
+      sc: scanned.map(x => [x.path, x.arch, x.size_bytes || x.total_bytes, x.alpha, x.has_alpha])
+    });
+    if (host._s === sig) return;
+    if (editingHere && host._struct === JSON.stringify(arr.map(x => [x.path, x.enabled, x.default_on]))) return;
+    host._s = sig;
+    host._struct = JSON.stringify(arr.map(x => [x.path, x.enabled, x.default_on]));
+
+    if (!arr.length) {
+      host.innerHTML = '<p class="empty">No LoRA adapters configured. Pick one from your model folders, browse for a .gguf file, or paste a path above.</p>';
       return;
     }
+    const ma = caps().arch || '';
+    host.innerHTML = arr.map((l, i) => {
+      const sc = loraScanned(l.path);
+      const lArch = loraArchOf(sc);
+      const mismatch = loraArchMismatch(sc);
+      const missing = !!(STATE.missing_files || {})['lora:' + l.path];
+      const scaleVal = isFinite(Number(l.scale)) ? clamp(Number(l.scale), 0, 100) : 1.0;
+      const sliderVal = clamp(scaleVal, 0, 2);
+      const pPct = (sliderVal / 2).toFixed(4);
+      const sz = sc ? fmtBytes(sc.size_bytes || sc.total_bytes) : '';
+      const alphaTxt = sc && sc.has_alpha && sc.alpha > 0 ? 'α=' + trim0(Number(sc.alpha).toFixed(1)) : '';
+      const tags = [];
+      if (lArch) tags.push('<span class="lora-tag' + (mismatch ? ' bad' : '') + '" title="Detected LoRA architecture">' + esc(lArch) + '</span>');
+      if (mismatch) tags.push('<span class="lora-tag bad" title="Adapter architecture differs from selected model (' + esc(ma) + ')">Arch mismatch</span>');
+      if (missing) tags.push('<span class="lora-tag bad" title="File was not found on disk">Missing file</span>');
+      if (alphaTxt) tags.push('<span class="lora-tag">' + esc(alphaTxt) + '</span>');
+      if (sz) tags.push('<span class="lora-tag num">' + esc(sz) + '</span>');
+      if (!isNative() && l.enabled && !l.default_on) tags.push('<span class="lora-tag" title="Valinor Classic only loads Always-on adapters at startup">Native only (on-demand)</span>');
+      return '<div class="lora-card' + (l.enabled ? '' : ' off') + '" data-lidx="' + i + '">' +
+        '<div class="lora-top">' +
+          '<label class="sw" data-help="loras"><input type="checkbox" data-la="enabled"' + (l.enabled ? ' checked' : '') + ' aria-label="Enable LoRA ' + esc(l.id) + '"><span>Enabled</span></label>' +
+          '<label class="lora-id-wrap" data-help="lora_id"><span>ID</span><input type="text" class="txt mono lora-id-in" data-la="id" value="' + esc(l.id) + '" placeholder="adapter-id" autocomplete="off" spellcheck="false" aria-label="LoRA adapter ID"></label>' +
+          '<label class="sw" data-help="lora_default_on"><input type="checkbox" data-la="default_on"' + (l.default_on ? ' checked' : '') + (!l.enabled ? ' disabled' : '') + ' aria-label="Always-on default for ' + esc(l.id) + '"><span>Always-on</span></label>' +
+          '<button type="button" class="link lora-rm" data-la="remove" aria-label="Remove LoRA ' + esc(l.id) + '">Remove</button>' +
+        '</div>' +
+        '<div class="lora-scale-row">' +
+          '<span data-help="lora_scale">Scale</span>' +
+          '<div class="slide lora-slide" style="--p:' + pPct + '"><div class="slide-bar"><i></i></div><input type="range" min="0" max="2" step="0.05" value="' + sliderVal.toFixed(2) + '" data-la="scale-range" aria-label="Scale slider for ' + esc(l.id) + '"' + (!l.enabled ? ' disabled' : '') + '></div>' +
+          '<input type="number" class="txt numin lora-scale-num" min="0" max="10" step="0.05" value="' + esc(fmtScale(scaleVal)) + '" data-la="scale-num" aria-label="Scale value for ' + esc(l.id) + '"' + (!l.enabled ? ' disabled' : '') + '>' +
+        '</div>' +
+        '<div class="lora-sub"><span class="lora-path" title="' + esc(l.path) + '">' + esc(l.path) + '</span>' + tags.join('') + '</div>' +
+      '</div>';
+    }).join('');
+  }
 
-    const totMib = Number(est.total_vram_mib) || 0;
-    const budMib = Number(est.budget_vram_mib) || 0;
-    const physMib = Number(est.gpu_total_mib) || 0;
-    const ws = Math.max(1, Number(est.world_size) || 1);
-    const totG = (totMib / 1024).toFixed(1);
-    const budG = (budMib / 1024).toFixed(1);
-    const physG = (physMib / 1024).toFixed(1);
-
-    lbl.textContent = ws > 1 ? ('Est. VRAM (×' + ws + ' GPUs)') : 'Est. VRAM (GPU 0)';
-    if (budMib > 0) {
-      readout.textContent = ws > 1
-        ? ('×' + ws + ' GPUs · ' + totG + ' / ' + budG + ' GiB per GPU')
-        : (totG + ' / ' + budG + ' GiB');
-      readout.title = (physMib > 0 ? ('Physical VRAM: ' + physG + ' GiB · Usable cap: ' + budG + ' GiB') : ('Usable cap: ' + budG + ' GiB')) +
-        (est.source === 'native-dry-run' ? ' · Source: Valinor Native dry-run' : ' · Source: Classic hardware plan');
-    } else {
-      readout.textContent = totG + ' GiB';
-      readout.title = est.source === 'native-dry-run' ? 'Source: Valinor Native dry-run' : 'Source: Classic hardware plan';
+  function syncPicks() {
+    const has = !!STATE.config.model_path;
+    for (const b of $$('[data-pick]')) {
+      if (b.dataset.pick === 'lora' || b.dataset.pick === 'lora-ov') continue;
+      const kd = KIND[b.dataset.pick], v = STATE.config[kd.key], it = (kd.items() || []).find(x => x.path === v);
+      const gone = v && has && (STATE.missing_files || {})[kd.key];
+      let name, size = '';
+      if (!has && kd !== KIND.model) name = 'Choose a model first';
+      else if (!v) name = kd === KIND.model ? 'Choose a model' : usable(kd).length || (kd.built && kd.built()) ? kd.none : kd.none + ' (none found for this model)';
+      else if (v === '__model_default__') { name = kd.built && kd.built() || 'Model default'; size = 'Model default'; }
+      else { name = it ? it.display_name : base(v); size = gone ? 'Missing' : it ? fmtBytes(it.total_bytes) : 'Own file'; }
+      setText(b.children[0], name); setText(b.children[1], size);
+      b.classList.toggle('none', !v || !has); b.classList.toggle('gone', !!gone); b.disabled = !has && kd !== KIND.model;
+      b.title = (gone ? 'Missing: ' + gone + '\n' : '') + (v && v !== '__model_default__' ? v : '');
+      b.setAttribute('aria-label', FIELDS[kd.key].l + ': ' + name + (gone ? ', missing' : ''));
     }
+  }
+  function openPop(from, html, width) {
+    closePop();
+    popFrom = from; from.setAttribute('aria-expanded', 'true');
+    pop.innerHTML = html; pop.hidden = false;
+    const r = from.getBoundingClientRect(), w = Math.min(Math.max(r.width, width), innerWidth - 24);
+    pop.style.width = w + 'px';
+    pop.style.left = clamp(r.left + w > innerWidth - 12 ? r.right - w : r.left, 12, innerWidth - w - 12) + 'px';   // near the right edge, line up with the button's right side
+    const below = innerHeight - r.bottom - 18, above = r.top - 18, up = below < Math.min(pop.scrollHeight, 300) && above > below;
+    pop.style.maxHeight = Math.min(440, up ? above : below) + 'px';
+    pop.style.top = up ? 'auto' : r.bottom + 6 + 'px';
+    pop.style.bottom = up ? innerHeight - r.top + 6 + 'px' : 'auto';
+    const sel = pop.querySelector('[aria-selected="true"]') || pop.querySelector('.opt, input');
+    if (sel) { sel.focus({ preventScroll: true }); sel.scrollIntoView({ block: 'nearest' }); }
+  }
+  function closePop(refocus) {
+    if (!popFrom) return;
+    const f = popFrom; popFrom = null;
+    f.setAttribute('aria-expanded', 'false'); pop.hidden = true; pop.innerHTML = '';
+    if (refocus) f.focus();
+  }
+  const optHtml = (v, name, meta, size, on) => '<button type="button" class="opt" role="option" aria-selected="' + !!on + '" data-v="' + esc(v) + '">' + ico('check') + '<b>' + esc(name) + '</b><span class="s">' + esc(size || '') + '</span>' + (meta ? '<span class="m">' + esc(meta) + '</span>' : '') + '</button>';
+  const metaOf = it => [it.caps && it.caps.family_label, it.caps && it.caps.expert_count > 0 && it.caps.expert_count + ' experts', it.shard_count > 1 && it.shard_count + ' files'].filter(Boolean).join(', ');
 
-    const pct = budMib > 0 ? (totMib / budMib) * 100 : 0;
-    const fits = est.fits !== false;
-    const streamedLayers = Math.max(0, Number(est.host_stream_ffn_layers) || 0);
-    const isOver = !fits || pct > 98;
-    const isWarn = !isOver && pct >= 85;
-
-    barWrap.hidden = false;
-    barWrap.className = 'vram-est-bar' + (isOver ? ' over' : (isWarn ? ' warn' : ''));
-    bar.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
-
-    pill.hidden = false;
-    if (est.pending) {
-      box.className = 'vram-est-box muted';
-      pill.className = 'tag';
-      pill.textContent = 'Updating…';
-    } else if (!fits) {
-      box.className = 'vram-est-box fit-over';
-      pill.className = 'tag danger-tag';
-      pill.textContent = 'Exceeds Local VRAM';
-    } else if (streamedLayers > 0) {
-      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-stream');
-      pill.className = 'tag aqua';
-      pill.textContent = 'Streamed · ' + streamedLayers + ' FFN layer' + (streamedLayers === 1 ? '' : 's');
-    } else if (est.host_embed) {
-      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-stream');
-      pill.className = 'tag aqua';
-      pill.textContent = 'Fits · Host Embed';
-    } else {
-      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-ok');
-      pill.className = 'tag dec';
-      pill.textContent = 'Fits';
+  function openLoraPicker(btn, isOverview) {
+    const scanned = (MODELS.loras || []).slice().sort((a, b) => Number(loraArchMismatch(a)) - Number(loraArchMismatch(b)) || String(a.name || a.display_name).localeCompare(String(b.name || b.display_name)));
+    const cur = Array.isArray(STATE.config.loras) ? STATE.config.loras : [];
+    const curPaths = new Set(cur.map(x => x.path));
+    let h = '<div class="opts" role="listbox" aria-label="LoRA adapters">';
+    if (isOverview && cur.length) {
+      h += '<p class="lora-sec-h">Configured (' + cur.length + ')</p>';
+      h += cur.map(l => {
+        const sc = loraScanned(l.path), arch = loraArchOf(sc), mis = loraArchMismatch(sc);
+        const badges = [
+          '<span class="lora-tag' + (l.enabled ? ' on' : '') + '">' + (l.enabled ? (l.default_on ? 'Default' : 'On-demand') : 'Disabled') + '</span>',
+          '<span class="lora-tag num">×' + esc(fmtScale(l.scale)) + '</span>',
+          arch ? '<span class="lora-tag' + (mis ? ' bad' : '') + '">' + esc(arch) + '</span>' : '',
+          mis ? '<span class="lora-tag bad">Arch mismatch</span>' : ''
+        ].filter(Boolean).join('');
+        return '<button type="button" class="opt" role="option" aria-selected="true" data-lora-manage="1">' + ico('check') + '<b>' + esc(l.id) + '</b><span class="s">' + esc(base(l.path)) + '</span><span class="tags">' + badges + '</span></button>';
+      }).join('');
     }
-
-    if (!fits && est.summary) {
-      sub.textContent = est.summary;
+    if (scanned.length) {
+      if (isOverview) h += '<p class="lora-sec-h">Quick-add scanned LoRA</p>';
+      h += scanned.map(it => {
+        const arch = loraArchOf(it), mis = loraArchMismatch(it), added = curPaths.has(it.path);
+        const badges = [
+          arch ? '<span class="lora-tag' + (mis ? ' bad' : '') + '">' + esc(arch) + '</span>' : '<span class="lora-tag">arch unknown</span>',
+          mis ? '<span class="lora-tag bad">Arch mismatch</span>' : '',
+          it.has_alpha && it.alpha > 0 ? '<span class="lora-tag">α=' + esc(trim0(Number(it.alpha).toFixed(1))) + '</span>' : '',
+          it.tensor_count > 0 ? '<span class="lora-tag num">' + num(it.tensor_count) + ' tensors</span>' : '',
+          added ? '<span class="lora-tag on">Added</span>' : ''
+        ].filter(Boolean).join('');
+        return '<button type="button" class="opt" role="option" aria-selected="' + added + '" data-v="' + esc(it.path) + '">' + ico('check') +
+          '<b>' + esc(it.name || it.display_name || base(it.path)) + '</b><span class="s">' + esc(fmtBytes(it.size_bytes || it.total_bytes)) + '</span>' +
+          '<span class="tags">' + badges + '</span></button>';
+      }).join('');
     } else {
-      const parts = [
-        'Weights ' + ((Number(est.weights_mib) || 0) / 1024).toFixed(1) + ' GiB',
-        'KV ' + ((Number(est.kv_mib) || 0) / 1024).toFixed(1) + ' GiB' + (est.kv_host_sparse ? ' (host)' : ''),
-        'Scratch ' + ((Number(est.scratch_mib) || 0) / 1024).toFixed(1) + ' GiB'
-      ];
-      if ((Number(est.dynamic_mib) || 0) > 0) {
-        parts.push('Draft/Pool ' + ((Number(est.dynamic_mib) || 0) / 1024).toFixed(1) + ' GiB');
-      }
-      if (est.has_mmproj) {
-        const vm = Number(est.vision_mib) || 0;
-        parts.push(vm === 0 && est.mmproj_lazy_gpu ? 'Vision 0.0 GiB (lazy)' : ('Vision ' + (vm / 1024).toFixed(1) + ' GiB'));
-      }
-      if (streamedLayers > 0) {
-        parts.push(streamedLayers + ' layer' + (streamedLayers === 1 ? '' : 's') + ' host-streamed');
-      }
-      sub.textContent = parts.join(' · ');
+      h += '<p class="path" style="font-family:inherit">No LoRA adapter .gguf files found in your model folders.</p>';
     }
+    h += '</div><div class="pfoot"><button type="button" class="link" data-pact="browse-lora">Browse .gguf…</button>' +
+      (isOverview ? '<button type="button" class="link" data-pact="go-loras">Configure in Tuning…</button>' : '') +
+      '<button type="button" class="link" data-pact="rescan">Rescan folders</button></div>';
+    openPop(btn, h, 460);
+    pop.dataset.kind = isOverview ? 'lora-ov' : 'lora';
+  }
 
-    if (est.pending) {
-      scheduleVramEstimatePoll();
-    } else {
-      vramPollAttempts = 0;
+  async function browseLora() {
+    const r = await api('/api/dialog/file', 'POST', { title: 'Select LoRA Adapter (.gguf)', filter: 'lora' });
+    if (r.ok && r.path) addLora(r.path, loraScanned(r.path));
+    else if (!r.has_gui) toast('No file dialog is available here. Paste a file path or add its folder under Settings.', true);
+  }
+
+  function openPicker(btn) {
+    if (btn.dataset.pick === 'lora' || btn.dataset.pick === 'lora-ov') return openLoraPicker(btn, btn.dataset.pick === 'lora-ov');
+    const kd = KIND[btn.dataset.pick], v = STATE.config[kd.key], items = usable(kd), built = kd.built && kd.built();
+    let h = '<div class="opts" role="listbox" aria-label="' + esc(FIELDS[kd.key].l) + '" data-kind="' + btn.dataset.pick + '">';
+    if (built) h += optHtml('__model_default__', built, kd === KIND.vocab ? 'Model default, found next to the model' : 'Model default, built into the model file', '', v === '__model_default__');
+    h += items.map(it => optHtml(it.path, it.display_name, metaOf(it), fmtBytes(it.total_bytes), it.path === v)).join('');
+    if (v && v !== '__model_default__' && !items.some(x => x.path === v)) h += optHtml(v, base(v), 'Chosen by hand', '', true);
+    if (kd !== KIND.model || v) h += optHtml('', kd.none, '', '', !v);
+    if (!items.length && !built) h += '<p class="path" style="font-family:inherit">Nothing in your model folders matches' + (kd === KIND.model ? '.' : ' this model.') + '</p>';
+    h += '</div>' + (v && v !== '__model_default__' ? '<p class="path">' + esc(v) + '</p>' : '') +
+      '<div class="pfoot"><button type="button" class="link" data-pact="browse">Browse…</button><button type="button" class="link" data-pact="rescan">Rescan folders</button></div>';
+    openPop(btn, h, 440);
+    pop.dataset.kind = btn.dataset.pick;
+  }
+  async function browse(kind) {
+    const kd = KIND[kind], r = await api('/api/dialog/file', 'POST', { title: kd.title, filter: kd.filter });
+    if (r.ok && r.path) await patch({ [kd.key]: r.path });
+    else if (!r.has_gui) toast('No file dialog is available here. Add the folder under Settings instead.', true);
+  }
+  async function rescan() {
+    toast('Looking through your model folders…');
+    const r = await api('/api/models/rescan', 'POST');
+    if (r.models) { MODELS = r.models; await refresh(); const nl = (MODELS.loras || []).length; toast(num((MODELS.models || []).length) + ' models' + (nl ? ', ' + num(nl) + (nl === 1 ? ' LoRA' : ' LoRAs') : '') + ' found.'); }
+  }
+
+  function openProfiles(btn) {
+    const ps = STATE.profiles || [], cur = STATE.active_profile;
+    openPop(btn, '<div class="opts" role="listbox" aria-label="Saved profiles">' + (ps.length ? ps.map(p => optHtml(p, p, '', '', p === cur)).join('') : '<h3>No saved profiles</h3><p class="path" style="font-family:inherit;padding:0 10px 6px">A profile keeps the model and every setting, so you can switch back in one click.</p>') + '</div>' +
+      '<div class="save"><label for="pf-name">Save the current setup as</label><form id="pf-form"><input type="text" class="txt" id="pf-name" value="' + esc(cur || '') + '" autocomplete="off"><button type="submit" class="btn solid">Save</button></form></div>' +
+      '<div class="pfoot flat"><button type="button" class="link" data-pact="reset">Reset to safe defaults</button>' + (cur ? '<button type="button" class="link" data-pact="delprof">Delete this profile</button>' : '') + '</div>', 330);
+    pop.dataset.kind = 'profile';
+  }
+  pop.addEventListener('submit', async e => {
+    e.preventDefault();
+    const name = $('pf-name').value.trim();
+    if (!name) { toast('Give the profile a name first.', true); $('pf-name').focus(); return; }
+    const r = await api('/api/profiles/save', 'POST', { name });
+    if (!r.ok) { toast(r.error || 'The profile could not be saved.', true); return; }
+    closePop(true); await refresh(); toast('Saved “' + name + '”.');
+  });
+  pop.addEventListener('click', async e => {
+    const o = e.target.closest('.opt'), a = e.target.closest('[data-pact]'), kind = pop.dataset.kind;
+    if (o && kind === 'profile') {
+      const name = o.dataset.v; closePop(true);
+      const r = await api('/api/profiles/load', 'POST', { name });
+      if (r.models) MODELS = r.models;
+      if (r.ok && r.state) { patchNo++; STATE = r.state; render(); toast('Loaded “' + name + '”.'); } else toast(r.error || 'The profile could not be loaded.', true);
+    } else if (o && (kind === 'lora' || kind === 'lora-ov')) {
+      const manage = o.dataset.loraManage;
+      const p = o.dataset.v;
+      closePop(true);
+      if (manage) goSection('loras');
+      else if (p) addLora(p, loraScanned(p));
+    } else if (o) { closePop(true); if (o.dataset.v !== STATE.config[KIND[kind].key]) patch({ [KIND[kind].key]: o.dataset.v }); }
+    else if (a) {
+      const act = a.dataset.pact;
+      if (act === 'browse') { closePop(true); browse(kind); }
+      else if (act === 'browse-lora') { closePop(true); browseLora(); }
+      else if (act === 'go-loras') { closePop(false); goSection('loras'); }
+      else if (act === 'rescan') { closePop(true); rescan(); }
+      else if (act === 'reset') { closePop(true); const r = await api('/api/reset-defaults', 'POST'); if (r.state) { patchNo++; STATE = r.state; render(); toast('Settings are back to safe defaults. Your files are unchanged.'); } }
+      else if (act === 'delprof') {
+        if (!a.classList.contains('bad')) { a.classList.add('bad'); a.textContent = 'Click again to delete'; return; }
+        const name = STATE.active_profile; closePop(true);
+        const r = await api('/api/profiles/delete', 'POST', { name });
+        if (r.ok) { await refresh(); toast('Deleted “' + name + '”.'); }
+      }
+    }
+  });
+  pop.addEventListener('keydown', e => {
+    if (e.target.matches('input')) return;
+    const all = $$('.opt', pop), i = all.indexOf(document.activeElement);
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (to !== undefined && all.length) { e.preventDefault(); all[clamp(to, 0, all.length - 1)].focus(); }
+  });
+  pop.addEventListener('focusout', e => { if (e.relatedTarget && !pop.contains(e.relatedTarget) && e.relatedTarget !== popFrom) closePop(); });
+  document.addEventListener('pointerdown', e => { if (popFrom && !pop.contains(e.target) && !popFrom.contains(e.target)) closePop(); });
+  addEventListener('resize', () => { closePop(); draw(); });
+  $('views').addEventListener('scroll', () => { closePop(); hideTip(); spy(); }, { passive: true });
+
+  /* ================================================================ Memory stack */
+  const gpusOf = hw => { const all = (hw && hw.gpus) || [], d = all.filter(g => g.is_discrete); return d.length ? d : all.filter(g => g.is_amd); };
+  const shortGpu = n => String(n || 'GPU').replace(/\(TM\)/g, '').replace(/^AMD\s+/, '').replace(/^Radeon\s+/, '').replace(/^(RX|PRO)\s+/, '').trim() || 'GPU';
+  const pendingRestart = () => !!(STATE && STATE.diff && STATE.diff.requires_restart);
+  const LABEL_IDS = ['free', 'over', 'limit', 'other', 'rest', 'lora', 'vision', 'work', 'context', 'pool', 'weights'];
+  let labelEls = null;
+
+  function planParts(est) {
+    if (!est || !est.available) return [];
+    const moe = caps().expert_count > 0, drafting = !!STATE.config.draft_path && String(STATE.config.draft_nmax) !== '0';
+    const p = [
+      { id: 'weights', n: 'Weights', m: est.weights_mib },
+      { id: 'pool', n: moe ? (drafting ? 'Experts, draft' : 'Experts') : 'Drafter', m: est.dynamic_mib },
+      { id: 'context', n: 'Context', m: est.kv_mib },
+      { id: 'work', n: 'Workspace', m: est.scratch_mib },
+      { id: 'vision', n: 'Vision', m: est.vision_mib },
+      { id: 'lora', n: 'LoRA', m: est.lora_mib }
+    ];
+    const gap = (est.total_vram_mib || 0) - p.reduce((s, x) => s + (x.m || 0), 0);
+    if (gap > 64) p.push({ id: 'rest', n: 'Reserve', m: gap });
+    return p.filter(x => x.m > 0);
+  }
+
+  /* One-click ways out when a plan does not fit, using only settings the launcher already has */
+  const tooBig = est => { const by = (est.total_vram_mib || 0) - (est.budget_vram_mib || 0); return est.budget_vram_mib && by > 50 ? 'Too big by ' + gib(by) + ' GiB' : 'Too big for this GPU'; };
+  const kctx = n => (n % 1024 ? num(n) : n >= 1048576 && n % 1048576 === 0 ? n / 1048576 + 'M' : n / 1024 + 'K');
+  function fixes() {
+    const c = STATE.config, e = STATE.vram_estimate || {}, out = [], other = [['Choose another model', 'model']];
+    if (goneModel()) return [...other, ['Check again', 'rescan']];
+    if (overByOthers(e) && (e.total_vram_mib || 0) - (e.kv_mib || 0) > e.budget_vram_mib) return [];   // nothing here helps, the other app has to go
+    if (e.fits === false && (e.total_vram_mib || 0) - (e.kv_mib || 0) > e.budget_vram_mib) return other;   // too big even with no context at all
+    if (c.n_ctx > 8192) { const v = Math.max(8192, Math.floor(c.n_ctx / 2 / 1024) * 1024); out.push(['Context to ' + kctx(v), { n_ctx: v }]); }
+    if (c.kv_type_k === 'f16' || c.kv_type_v === 'f16' || c.kv_type_v === 'q8_0') out.push(['KV cache to q8 / q4', { kv_type_k: 'q8_0', kv_type_v: 'q4_0' }]);
+    if (c.kv_host_sparse === 'off') out.push(['Sparse KV to Auto', { kv_host_sparse: 'auto' }]);
+    return out.length ? out : other;
+  }
+  function renderFixes(el, on) {
+    const list = on ? fixes() : [], sig = JSON.stringify(list);
+    el.hidden = !list.length;
+    if (el._s === sig) return;
+    el._s = sig;
+    el.innerHTML = list.map(([l, p]) => '<button type="button" class="btn sm" data-fix="' + esc(JSON.stringify(p)) + '">' + esc(l) + '</button>').join('');
+  }
+
+  /* The Classic estimate says how much KV cache moved to RAM (kv_host_mib). The Native dry run only says that some did. VRAM per
+     token is constant for a given model and KV setup, so there the rate seen while nothing was offloaded gives the missing part.
+     0 means not known yet. */
+  const kvRate = {};
+  let kvRam = null;
+  function trackKv(est) {
+    if (saving || est.pending) return;                 // settings and estimate are briefly out of step
+    const c = STATE.config, key = [c.model_path, c.kv_type_k, c.kv_type_v, est.world_size, STATE.effective_engine].join('|');
+    const was = kvRam;
+    if (!est.available || !est.kv_host_sparse) { kvRam = null; if (est.available && c.n_ctx > 0) kvRate[key] = est.kv_mib / c.n_ctx; }
+    else kvRam = { model: c.model_path, mib: est.kv_host_mib || Math.max(0, (kvRate[key] || 0) * c.n_ctx - est.kv_mib) * Math.max(1, est.world_size || 1) };
+    if (trackKv.seen && kvRam && !was) trackKv.flip = true;
+    trackKv.seen = true;
+  }
+  /* it would fit if no other app used the GPU */
+  const overByOthers = est => est.fits === false && est.idle_budget_mib > est.budget_vram_mib && est.total_vram_mib <= est.idle_budget_mib;
+  function renderKv(est) {
+    const per = est.world_size > 1 && STATE.config.topology !== 3 ? ' GiB per card' : ' GiB', left = (est.kv_mib < 52 ? 'under 0.1' : gib(est.kv_mib)) + per, big = kvRam && kvRam.mib > 50 ? gib(kvRam.mib) + ' GiB' : '';
+    const text = !est.available ? '\u00a0'
+      : !kvRam ? (STATE.config.kv_host_sparse === 'on' && !est.pending ? 'This model keeps it in VRAM, ' : 'In VRAM, ') + left
+      : est.kv_mib <= 1 ? 'All in RAM' + (big ? ', ' + big : '')
+      : (big ? big + ' in RAM, ' : 'Partly in RAM, ') + left + ' in VRAM';
+    const el = $('kv-where'), why = document.querySelector('[data-why="kv_host_sparse"]');
+    setText(el.lastChild, text); el.classList.toggle('inram', !!kvRam);
+    setText(why, text); why.hidden = !est.available; why.classList.toggle('inram', !!kvRam);
+    for (const s of $$('.seg[data-k="kv_host_sparse"]')) s.classList.toggle('lit', !!kvRam);
+    if (trackKv.flip) {                                // one flash at the moment it moves
+      trackKv.flip = false;
+      for (const n of [el, why]) { n.classList.remove('flip'); void n.offsetWidth; n.classList.add('flip'); }
     }
   }
 
-  function scheduleVramEstimatePoll() {
-    if (vramPollTimer || vramPollAttempts >= 25) return;
-    vramPollTimer = setTimeout(async () => {
-      vramPollTimer = null;
-      vramPollAttempts++;
+  let memInfo = null;        // the panel in words, for the hover box while it is collapsed
+  let loaded = null;         // GiB per part as the running server was started, so pending edits can show what grows
+  function renderMemory() {
+    if (!STATE) return;
+    const est = STATE.vram_estimate || {}, hw = (TELE && TELE.hw) || {}, gpus = gpusOf(hw), run = runState();
+    const live = run === 'ready' || run === 'busy', loading = run === 'loading', hold = pendingRestart();
+    const same = STATE.config.topology === 3, ws = est.available ? Math.max(1, est.world_size || 1) : 0, mult = same ? ws : 1;
+    const parts = planParts(est).map(p => ({ ...p, m: p.m * mult })); let planned = parts.reduce((s, p) => s + p.m, 0);
+    const over = est.available && !est.fits, squeezed = over && overByOthers(est), gone = !live && !loading && goneModel();
+
+    trackKv(est); renderKv(est);
+
+    /* words */
+    let t, s;
+    const per = ws > 1 && !same ? ' on each card' : '', usableG = gib(est.budget_vram_mib), totG = gib(est.total_vram_mib);
+    if (gone) { t = 'Model file missing'; s = gone === base(STATE.config.model_path) ? 'Can’t find ' + gone + '.' : gone + ' is missing. This model needs all of its parts.'; }
+    else if (!est.available) { t = STATE.config.model_path ? 'Memory' : 'Empty'; s = STATE.config.model_path ? 'No estimate for this model yet.' : 'Pick a model to see how it fills your GPU memory.'; }
+    else {
+      const pct = est.budget_vram_mib ? est.total_vram_mib / est.budget_vram_mib * 100 : 0, moe = caps().expert_count > 0;
+      const verdict = squeezed ? 'Short by ' + gib(est.total_vram_mib - est.budget_vram_mib) + ' GiB' : over ? tooBig(est) : pct >= 85 && !moe ? 'Fits, but tight' : 'Fits';
+      s = totG + (est.budget_vram_mib ? ' of ' + usableG + ' usable GiB' : ' GiB') + per;
+      const xs = [];
+      if (est.host_stream_ffn_layers > 0) xs.push(est.host_stream_ffn_layers + (est.host_stream_ffn_layers === 1 ? ' layer' : ' layers') + ' streamed from RAM');
+      if (est.host_embed) xs.push('embeddings kept in RAM');
+      if (est.kv_host_sparse) xs.push('part of the context in RAM');
+      if (est.pending) t = 'Checking the fit';
+      else if (loading) t = 'Loading';
+      else if (live && hold) t = 'After restart: ' + verdict[0].toLowerCase() + verdict.slice(1);
+      else if (live) t = over ? verdict : 'Loaded';
+      else t = run === 'error' && oom && !over ? 'Should fit, but ran out' : verdict;
+      if (squeezed) s = 'Other apps are using ' + gib(est.other_vram_mib) + ' GiB. Without them this fits.';
+      else if (over && est.summary) s = est.summary;
+      else if (xs.length) s += ', ' + list(xs);
+      else if (!over && moe && pct >= 85) s += '. The expert cache takes whatever is left.';
+      if (!over && !(live && !hold) && est.idle_budget_mib - est.budget_vram_mib > 500) s += (s.endsWith('.') ? ' ' : '. ') + 'Other apps are using ' + gib(est.other_vram_mib) + ' GiB.';
+    }
+    setText($('v-title'), t); setText($('v-sub'), s);
+    document.querySelector('.verdict').classList.toggle('bad', !!gone || (!!over && !est.pending));
+    const help = !!gone || (over && !loading);
+    renderFixes($('v-fixes'), help);
+    $('n-fit').hidden = !(slim && help); setText($('n-fit-text'), t); renderFixes($('n-fixes'), slim && help);
+    memInfo = { t, s, bad: !!gone || (!!over && !est.pending) };
+
+    if (live && !hold && est.available && !est.pending) { loaded = Object.fromEntries(parts.map(p => [p.id, p.m])); loaded.ram = kvRam ? kvRam.mib : 0; }
+    else if (!live) loaded = null;
+
+    /* geometry */
+    const box = $('towers'), W = box.clientWidth, H = box.clientHeight;
+    if (!W || !gpus.length) return;
+    const order = gpus.map((g, i) => ({ g, i, on: same ? i === 0 : i < ws })).sort((a, b) => (ws ? a.on - b.on : 0) || a.i - b.i);
+    for (const o of order) {
+      other[o.i] = Math.min(o.g.other_vram_mib || 0, o.g.vram_used_mib || 0);
+    }
+    /* a loaded server that uses more than estimated: the difference is its working memory, not another app */
+    if (live && !hold) {
+      const w = parts.find(p => p.id === 'work'), more = Math.min(...order.filter(o => o.on).map(o => (o.g.vram_used_mib || 0) - other[o.i] - planned));
+      if (w && more > 200 && more < Infinity) { w.m += more; planned += more; }
+    }
+    const maxTot = Math.max(...gpus.map(g => g.vram_total_mib || 1)), top = Math.max(maxTot, ...order.map(o => (o.on ? planned : 0) + (other[o.i] || 0)));
+    const head = slim ? 4 : 42, k = (H - head) / top, n = order.length, gapT = slim ? 6 : 10, tw = slim ? Math.min(34, (W - gapT * (n - 1)) / n) : Math.min(150, (W - 142 - gapT * (n - 1)) / n), x0 = slim ? (W - n * tw - (n - 1) * gapT) / 2 : 0;
+    const set = $('tower-set');
+    while (set.children.length < n) set.insertAdjacentHTML('beforeend', '<div class="tower"><div class="tower-cap"><b></b><span></span></div></div>');
+    while (set.children.length > n) set.lastChild.remove();
+
+    let ref = null;
+    order.forEach((o, x) => {
+      const el = set.children[x], tot = o.g.vram_total_mib || 1, left = x0 + x * (tw + gapT);
+      el.style.left = left + 'px'; el.style.width = tw + 'px'; el.style.height = tot * k + 'px';
+      el.classList.toggle('idle', ws > 0 && !o.on);
+      const cap = el.firstChild;
+      setText(cap.children[0], shortGpu(o.g.name)); cap.title = o.g.name;
+      setText(cap.children[1], gib(o.g.vram_used_mib) + ' of ' + trim0(gib(tot)));
+      const mine = (o.on ? parts : []).concat(other[o.i] > 120 ? [{ id: 'other', n: 'Other apps', m: other[o.i] }] : []);
+      const fill = live && !hold ? Math.min(planned, o.g.vram_used_mib) : live || loading ? Math.max(0, (o.g.vram_used_mib || 0) - (other[o.i] || 0)) : 0;
+      let at = 0;
+      const seen = new Set();
+      for (const p of mine) {
+        seen.add(p.id);
+        let b = el.querySelector('[data-b="' + p.id + '"]');
+        if (!b) { b = document.createElement('div'); b.className = 'blk ' + (p.id === 'work' || p.id === 'rest' ? 'work-b' : p.id); b.dataset.b = p.id; b.innerHTML = '<i></i>'; el.appendChild(b); }
+        b.style.bottom = at * k + 'px'; b.style.height = Math.max(3, p.m * k - 2) + 'px';
+        b.firstChild.style.height = (p.id === 'other' ? 100 : clamp(live && hold && loaded ? (loaded[p.id] || 0) / p.m : (fill - at) / p.m, 0, 1) * 100) + '%';
+        b.title = p.n + ' ' + gib(p.m) + ' GiB';
+        p.from = at; at += p.m;
+      }
+      for (const b of $$('.blk', el)) if (!seen.has(b.dataset.b)) b.remove();
+      let ov = el.querySelector('.over');
+      const lim = est.budget_vram_mib || tot;
+      if (over && o.on && planned > lim) {
+        if (!ov) { ov = document.createElement('div'); ov.className = 'over'; el.appendChild(ov); }
+        ov.style.bottom = lim * k + 'px'; ov.style.height = (planned - lim) * k + 'px';
+      } else if (ov) ov.remove();
+      el.firstChild.style.bottom = Math.max(tot, at) * k + 'px';
+      if (o.on || !ws) ref = { mine: mine.map(p => ({ ...p })), tot, at, right: left + tw, isLimit: Math.abs(tot - (est.gpu_total_mib || 0)) < 64 };
+    });
+    if (!ref) return;
+
+    /* names beside the stack, joined to it by leader lines */
+    if (!labelEls) {
+      labelEls = {};
+      for (const id of LABEL_IDS) {
+        const el = document.createElement(['free', 'over', 'limit', 'other', 'rest'].includes(id) ? 'p' : 'button');
+        if (el.tagName === 'BUTTON') { el.type = 'button'; el.dataset.goto = id; el.dataset.part = id; }
+        el.innerHTML = '<b></b><span></span>'; el.hidden = true; if (id === 'over') el.className = 'bad';
+        labelEls[id] = el;
+      }
+      LABEL_IDS.slice().reverse().forEach(id => $('tlabels').appendChild(labelEls[id]));
+    }
+    const Y = m => H - m * k, marks = ref.mine.map(p => ({ id: p.id, n: p.n, v: gib(p.m), y: Y(p.from + p.m / 2) }));
+    const free = ref.tot - ref.at, lim = est.budget_vram_mib;
+    if (over) marks.push({ id: 'over', n: 'Over the limit', v: gib(planned - lim), y: Y((planned + lim) / 2) });
+    else if (free > 200) marks.push({ id: 'free', n: 'Free', v: gib(free), y: Y(ref.at + free / 2) });
+    if (est.available && ref.isLimit && (over || est.total_vram_mib / lim > .8)) marks.push({ id: 'limit', n: 'Usable limit', v: gib(lim), y: Y(lim) });
+    marks.sort((a, b) => b.y - a.y);
+    const step = 20;
+    marks.forEach((m, i) => { m.ly = Math.min(m.y, H - 10); if (i) m.ly = Math.min(m.ly, marks[i - 1].ly - step); });
+    const lift = marks.length ? 10 - marks[marks.length - 1].ly : 0;
+    if (lift > 0) { let lo = 10; for (let i = marks.length - 1; i >= 0; i--) { marks[i].ly = Math.max(marks[i].ly, lo); lo = marks[i].ly + step; } }
+    const lx = ref.right + 20;
+    let path = '';
+    for (const id of LABEL_IDS) {
+      const el = labelEls[id], m = marks.find(q => q.id === id);
+      el.hidden = !m;
+      if (!m) continue;
+      setText(el.children[0], m.v); setText(el.children[1], m.n);
+      el.style.left = lx + 'px'; el.style.top = m.ly - 10 + 'px';
+      if (id === 'limit') path += '<path class="limit" d="M' + (ref.right - tw) + ' ' + m.y.toFixed(1) + 'H' + ref.right + '"/>';
+      path += '<path d="M' + (ref.right + 3) + ' ' + m.y.toFixed(1) + 'L' + (ref.right + 9) + ' ' + m.y.toFixed(1) + 'L' + (ref.right + 15) + ' ' + m.ly.toFixed(1) + 'H' + (ref.right + 18) + '"/>';
+    }
+    if ($('leaders')._p !== path) { $('leaders')._p = path; $('leaders').innerHTML = path; }
+
+    /* compute load under each tower */
+    const lo = $('gpu-load');
+    if (lo.childElementCount !== n + 1) lo.innerHTML = order.map(() => '<div><b></b><svg aria-hidden="true"></svg></div>').join('') + '<p>GPU load</p>';
+    order.forEach((o, x) => {
+      const el = lo.children[x], util = Math.round(clamp(o.g.gpu_util_pct || 0, 0, 100));
+      el.style.left = x * (tw + gapT) + 'px'; el.style.width = tw + 'px';
+      setText(el.firstChild, util + '%');
+      spark(el.lastChild, o.i === 0 && hw.history && hw.history.gpu ? hw.history.gpu : loadHist[o.i] || [], 100, 60);
+    });
+    lo.lastChild.style.left = lx + 'px';
+
+    /* system RAM, on its own scale */
+    const rt = hw.ram_total_mib || 1, inf = (TELE && TELE.inference) || {}, arena = TELE && TELE.server_running ? inf.arena_alloc_mib || 0 : 0;
+    let own = arena || (TELE && TELE.server_running ? hw.engine_ram_mib || 0 : 0), rest = Math.max(0, (hw.ram_used_mib || 0) - own);
+    const ctxRam = kvRam ? kvRam.mib : 0, ctxIn = live && loaded ? Math.min(loaded.ram || 0, ctxRam) : 0, ctxGone = live && loaded ? loaded.ram || 0 : 0;
+    if (arena) rest = Math.max(0, rest - ctxGone); else own = Math.max(0, own - ctxGone);          // it is already part of what is in use
+    $('ram-ctx').hidden = !(ctxRam > 50); $('ram-ctx').style.width = ctxRam / rt * 100 + '%'; $('ram-ctx').firstChild.style.width = (ctxRam ? ctxIn / ctxRam * 100 : 0) + '%';
+    setText($('ram-val'), gib(hw.ram_used_mib) + ' of ' + trim0(gib(rt)) + ' GiB');
+    $('ram-own').style.width = own / rt * 100 + '%'; $('ram-own').classList.toggle('experts', arena > 0);
+    $('ram-other').style.width = rest / rt * 100 + '%';
+    let rs;
+    if (arena) {
+      rs = 'Expert arena ' + gib(arena) + ': ' + [inf.arena_used_mib && gib(inf.arena_used_mib) + ' used', inf.arena_pinned_mib && gib(inf.arena_pinned_mib) + ' pinned'].filter(Boolean).join(', ');
+      $('ram-sub').title = rs + (inf.arena_slots ? ', ' + num(inf.arena_slots) + ' slots' : '');
+    } else rs = own > 50 ? 'Server ' + gib(own) + ', other apps ' + gib(rest) : gib(rt - (hw.ram_used_mib || 0)) + ' free';
+    if (kvRam) {
+      const free = rt - (hw.ram_used_mib || 0) - ctxRam;
+      if (!(ctxRam > 50)) rs = 'Holds part of the context';
+      else if (ctxIn < ctxRam - 1) rs = 'Context will use ' + gib(ctxRam) + ', leaving ' + gib(free) + ' free';
+      else rs = 'Context ' + gib(ctxRam) + (arena ? ', expert arena ' + gib(arena) : ', server ' + gib(own) + ', other apps ' + gib(rest));
+    }
+    setText($('ram-sub'), rs);
+    memInfo.parts = ref.mine.slice().reverse().map(p => [p.id === 'rest' ? 'work-b' : partCls(p.id), p.n, gib(p.m)]);
+    if (!over && free > 200) memInfo.parts.unshift(['', 'Free', gib(free)]);
+    memInfo.hw = order.map(o => [shortGpu(o.g.name), gib(o.g.vram_used_mib) + ' of ' + trim0(gib(o.g.vram_total_mib)) + ', ' + Math.round(o.g.gpu_util_pct || 0) + '% busy']).concat([['System RAM', gib(hw.ram_used_mib) + ' of ' + trim0(gib(rt))]], ctxRam > 50 ? [['Context in RAM', gib(ctxRam) + ' GiB']] : kvRam ? [['Context', 'partly in RAM']] : []);
+    if (tip.on && !tip.on.dataset.help) tip.el.innerHTML = memTip();
+  }
+  const memTip = () => '<b>' + esc(memInfo.t) + '</b><p>' + esc(memInfo.s) + '</p><dl>' + (memInfo.parts || []).map(([c, n, v]) => (c ? '<i class="sq ' + c + '"></i>' : '') + '<dt>' + esc(n) + '</dt><dd>' + v + ' GiB</dd>').join('') + '</dl><dl>' + (memInfo.hw || []).map(([n, v]) => '<dt>' + esc(n) + '</dt><dd>' + v + '</dd>').join('') + '</dl>';
+
+  function spark(svg, arr, max, slots = 90) {
+    const w = svg.clientWidth, h = svg.clientHeight, a = arr.slice(-slots);
+    if (!w || a.length < 2) { svg.innerHTML = ''; return; }
+    const dx = w / (slots - 1), x0 = w - (a.length - 1) * dx;
+    svg.innerHTML = '<path d="' + a.map((v, i) => (i ? 'L' : 'M') + (x0 + i * dx).toFixed(1) + ' ' + (h - 1 - clamp((v || 0) / max, 0, 1) * (h - 2)).toFixed(1)).join('') + '"/>';
+  }
+
+  /* ================================================================ Status and hero */
+  function runState() {
+    if (!STATE) return 'stopped';
+    if (!(STATE.rocm && STATE.rocm.available)) return 'rocm';
+    const p = STATE.phase || 'Stopped';
+    if (trans === 'stopping') return 'stopped';
+    if (/^Loading/.test(p) || trans === 'starting' || trans === 'restarting') return 'loading';
+    if (p === 'Error') return 'error';
+    if (!STATE.server_running) return 'stopped';
+    return p === 'Prefilling' || p === 'Decoding' ? 'busy' : 'ready';
+  }
+  const loopback = u => String(u || '').replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\]|::):/i, '$1127.0.0.1:');
+  function serverUrl() {
+    const c = STATE.config, h = c.host === '0.0.0.0' || c.host === '::' ? '127.0.0.1' : c.host || '127.0.0.1';
+    return loopback(STATE.listening_url || 'http://' + h + ':' + c.port).replace(/\/$/, '');
+  }
+  /* What the launcher detected inside the file: the model's type and size, and the quant its tensors use. The file name is only shown
+     when the file can't be read. */
+  function niceName(path, c) {
+    const file = base(path);
+    return c && c.probed && c.type_name ? { n: c.type_name, q: c.quant_label || '', tip: file + (c.quant_detail ? '\n' + c.quant_detail : '') }
+      : { n: file.replace(/\.gguf$/i, '').replace(/-\d{4,5}-of-\d{4,5}$/, ''), q: '', tip: file };
+  }
+  const nameOf = () => niceName(STATE.config.model_path, caps());
+  const nameText = x => x.n + (x.q ? ' ' + x.q : '');
+  const nameHtml = x => esc(x.n) + (x.q ? '<span class="q">' + esc(x.q) + '</span>' : '');
+
+  function renderHero() {
+    const run = runState(), has = !!STATE.config.model_path, rec = (TELE && TELE.recent_requests) || [];
+    $('app').dataset.run = run;
+    const words = { rocm: STATE.rocm && STATE.rocm.error_kind === 'runtime' ? 'Runtime file missing' : 'ROCm missing', error: 'Error', loading: trans === 'starting' ? 'Starting' : trans === 'restarting' ? 'Restarting' : 'Loading model', stopped: trans === 'stopping' ? 'Stopping' : 'Stopped', ready: 'Ready', busy: STATE.phase };
+    setText($('st-text'), words[run] + (STATE.server_running && STATE.active_engine === 'valinor-native' && !trans ? ', Native engine' : ''));
+    setText($('st-say'), run === 'busy' || run === 'ready' ? 'Server running' : words[run]);   // announced once, not on every prefill and decode
+    const up = (run === 'ready' || run === 'busy') && !trans;
+    $('btn-addr').hidden = !up; if (up) setText($('addr-text'), serverUrl().replace(/^https?:\/\//, ''));
+    $('btn-chat').hidden = !up;
+    const running = STATE.server_running || run === 'loading';
+    $('btn-stop').hidden = !(running || trans === 'stopping'); $('btn-stop').disabled = !!trans;
+    setText($('btn-stop'), trans === 'stopping' ? 'Stopping…' : run === 'loading' ? 'Cancel' : 'Stop');
+    $('btn-start').hidden = running || trans === 'stopping' || !has; $('btn-start').disabled = run === 'rocm' || !!trans;
+    const est = STATE.vram_estimate || {}, over = !!est.available && est.fits === false;
+    setText($('btn-start'), over ? 'Start anyway' : run === 'error' ? 'Start again' : 'Start server');
+    $('btn-start').classList.toggle('solid', !over && !goneModel());
+
+    const cold = (STATE.diff && STATE.diff.cold_fields) || [], swap = running && cold.includes('Model');
+    if (running && !swap && has) runTitle = nameOf();
+    const title = !has && !running ? { n: 'Choose a model', q: '', tip: '' } : (swap && runTitle) || nameOf();
+    const next = swap && runTitle ? 'after restart: ' + nameText(nameOf()) : '';
+    const html = nameHtml(title) + (next ? '<small>' + esc(next) + '</small>' : '');
+    if ($('title')._h !== html) { $('title')._h = html; $('title').innerHTML = html; }
+    if ($('title').title !== title.tip) $('title').title = title.tip;
+
+    /* what the overview leads with */
+    $('rocm').hidden = run !== 'rocm'; $('crash').hidden = run !== 'error';
+    const first = !has && !running;
+    $('first').hidden = !first; $('live').hidden = $('setup').hidden = first; $('cols').classList.toggle('solo', first);
+    $('ld-tail').hidden = run !== 'loading'; $('chart').hidden = run === 'loading';
+    $('latest').classList.toggle('on', rec.length > 0 && !first);
+    if (run === 'rocm') {
+      const r = STATE.rocm;
+      setText($('rocm-title'), r.error_kind === 'runtime' ? 'A runtime file is missing' : 'AMD ROCm is not installed');
+      setText($('rocm-text'), (r.error || 'The AMD ROCm runtime was not found.') + ' The server needs it to use your GPU.');
+      setText($('btn-rocm-dl'), 'Download ROCm 10.2' + (r.gpu_family ? ' for ' + r.gpu_family : ''));
+    }
+    if (run === 'error') {
+      const msg = (TELE && TELE.last_error) || 'The server process ended unexpectedly.';
+      setText($('crash-text'), msg);
+      oom = /memory|alloc/i.test(msg + LOGS.slice(-6).map(l => l.text).join(' '));
+      $('crash-hint').hidden = !oom; if (oom) setText($('crash-hint'), 'The GPU ran out of memory. A shorter context or smaller KV cache types will free some up.');
+      renderFixes($('crash-fixes'), oom);
+    }
+    if (first) renderFirst();
+  }
+
+  function renderFirst() {
+    const ms = MODELS.models || [], gpus = gpusOf(TELE && TELE.hw), vram = gpus.reduce((s, g) => s + (g.vram_total_mib || 0), 0) * 1048576, dirs = SETTINGS ? (SETTINGS.scan_dirs || []).length : 0;
+    setText($('first-count'), ms.length ? num(ms.length) + (ms.length === 1 ? ' model' : ' models') + ' found in ' + dirs + (dirs === 1 ? ' folder' : ' folders') : dirs ? 'No models found in your ' + (dirs === 1 ? 'model folder.' : dirs + ' model folders.') : 'No model folders are set up yet.');
+    const sig = ms.map(m => m.path).join('|') + vram;
+    if ($('first-list')._s === sig) return;
+    $('first-list')._s = sig;
+    $('first-key').hidden = !(vram && ms.length);
+    setText($('first-key'), 'The dashed line is all of your GPU memory, ' + trim0((vram / 1073741824).toFixed(1)) + ' GiB. Models with experts can run past it, using system RAM.');
+    const max = Math.max(vram, ...ms.map(m => m.total_bytes || 0)) || 1;
+    $('first-list').innerHTML = ms.length ? ms.map(m => '<li><button type="button" data-first="' + esc(m.path) + '" title="' + esc(m.path) + '"><b>' + nameHtml(niceName(m.path, m.caps)) + '</b><span class="sz">' + esc(fmtBytes(m.total_bytes)) + '</span><span class="fam">' + esc(m.display_name) + '</span><span class="extra">' + esc(metaOf(m)) + '</span>' +
+      '<span class="scale"><i style="width:' + (m.total_bytes / max * 100).toFixed(2) + '%"></i>' + (vram ? '<u style="left:' + Math.min(99.8, vram / max * 100).toFixed(2) + '%"></u>' : '') + '</span></button></li>').join('')
+      : '<li class="empty">Add the folder that holds your .gguf files, or browse for one directly.</li>';
+  }
+
+  function renderPending() {
+    const d = STATE.diff || {}, run = STATE.server_running && !trans && runState() !== 'loading', on = !!(run && d.has_changes), el = $('pending');
+    const labels = [...(d.cold_fields || []), ...(d.hot_fields || [])], keys = labels.map(l => DIFF_KEY[l]);
+    if (on) {
+      const names = labels.map((l, i) => (keys[i] ? FIELDS[keys[i]].l : l));
+      setText($('pend-what'), names.length > 4 ? names.slice(0, 3).join(', ') + ' and ' + (names.length - 3) + ' more' : list(names));
+      setText($('pend-why'), d.can_hot_reload ? 'changed. No restart needed.' : 'changed. This needs a restart.');
+      setText($('btn-apply'), d.can_hot_reload ? 'Apply now' : (STATE.vram_estimate || {}).fits === false ? 'Restart anyway' : 'Apply and restart');
+      $('btn-apply').dataset.how = d.can_hot_reload ? 'hot' : 'restart';
+      if (!saving) { const ok = canDiscard(), b = $('btn-discard'); b.disabled = !ok; b.title = ok ? 'Go back to what the server is running' : 'The launcher was opened with these changes already made, so the earlier values are not known'; }
+    }
+    if (on && el.hidden) el.classList.add('in');
+    el.hidden = !on;
+    for (const r of $$('.row[data-keys]')) r.classList.toggle('changed', on && r.dataset.keys.split(' ').some(k => keys.includes(k)));
+  }
+
+  /* ================================================================ Live numbers */
+  const CH = { data: [], hot: -1 };
+  function renderLive() {
+    if (!TELE || $('live').hidden) return;
+    const inf = TELE.inference || {}, hw = TELE.hw || {}, hist = hw.history || {}, act = TELE.active_requests || [], run = runState();
+    const ld = run === 'loading';
+    const tg = Number(inf.current_tg_tps) || 0, pics = inf.live_vision_images > 0 ? ', ' + inf.live_vision_images + (inf.live_vision_images === 1 ? ' image' : ' images') : '';
+    if (ld) {
+      const est = STATE.vram_estimate || {}, g = gpusOf(hw)[0] || {}, got = clamp((g.vram_used_mib || 0) - (other[0] || 0), 0, est.total_vram_mib || 0);
+      setText($('tg'), gib(got));
+      setText($('tg-cap'), est.available ? 'of ' + gib(est.total_vram_mib) + ' GiB loaded' + (est.world_size > 1 ? ' per card' : '') : 'in GPU memory');
+      tail($('ld-tail'), 5);
+    } else setText($('tg'), tg > 0 ? tg.toFixed(1) : '–');
+    setText($('tg-unit'), ld ? 'GiB' : 'tok/s');
+    $('tg-big').classList.toggle('old', !ld && !inf.is_live_tg); $('tg-big').classList.toggle('none', !ld && !(tg > 0));
+    const dec = act.filter(r => r.phase === 'decode').length, p0 = act.find(r => r.phase !== 'decode');
+    if (!ld) setText($('tg-cap'), inf.is_live_tg ? (dec > 1 ? 'Decode, ' + dec + ' requests at once' : 'Decode, ' + num(inf.live_gen_tokens) + ' tokens so far') + pics
+      : inf.is_live_pp ? 'Prefill, ' + Math.round((inf.live_prompt_progress || 0) * 100) + '%' + (p0 && p0.prompt_total ? ' of ' + num(p0.prompt_total) + ' tokens' : '') + pics : tg > 0 ? 'Decode, last request' : 'Decode, no requests yet');
+    const pp = Number(inf.current_pp_tps) || 0;
+    setText($('s-pp'), pp > 0 ? num(Math.round(pp)) + ' tok/s' : '–');
+    setText($('s-pp-sub'), inf.is_live_pp ? 'now, ' + Math.round((inf.live_prompt_progress || 0) * 100) + '%' : pp > 0 ? 'last prompt' : '\u00a0');
+    setText($('s-draft'), inf.has_draft_stats ? clamp(inf.last_draft_acc_pct || 0, 0, 100).toFixed(1) + '%' : '–');
+    setText($('s-draft-sub'), inf.has_draft_stats ? (inf.last_draft_mean_len > 0 ? inf.last_draft_mean_len.toFixed(2) + ' tokens per step' : 'last request') : STATE.config.draft_path ? '\u00a0' : 'no drafter');
+    setText($('s-moe'), inf.has_moe_stats ? (inf.moe_hit_pct || 0).toFixed(1) + '%' : '–');
+    setText($('s-moe-sub'), inf.has_moe_stats ? num(inf.moe_pool_used) + ' of ' + num(inf.moe_pool_cap) + ' slots' : caps().probed && !caps().expert_count ? 'no experts in this model' : '\u00a0');
+    setText($('s-cpu'), Math.round(hw.cpu_pct || 0) + '%');
+    const wr = Math.max(hw.disk_write_bps || 0, hw.disk_hot_write_bps || 0);
+    setText($('s-dr'), hw.has_disk ? fmtMbs(hw.disk_read_bps) : '–'); setText($('s-dw'), hw.has_disk ? fmtMbs(wr) : '–');
+    $('cell-dw').classList.toggle('bad', hw.has_disk && wr >= 50e6);
+    spark($('sp-cpu'), hist.cpu || [], 100); spark($('sp-dr'), hist.disk_r || [], Math.max(100, ...(hist.disk_r || [])));
+    spark($('sp-dw'), hist.disk_w || [], Math.max(50, ...(hist.disk_w || [])));
+    drawChart();
+  }
+
+  const niceMax = v => { const p = Math.pow(10, Math.floor(Math.log10(v || 1))); return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map(m => m * p).find(x => x >= v) || v; };
+  function drawChart() {
+    const svg = $('chart-svg'), W = svg.clientWidth, H = svg.clientHeight;
+    if (!W || !TELE) return;
+    const act = STATE.server_running ? TELE.active_requests || [] : [], bw = W > 520 ? 8 : 5, gap = 3, x0 = 32, slots = Math.floor((W - x0 + gap) / (bw + gap));
+    const done = (TELE.recent_requests || []).filter(r => r.tg_tps > 0).slice(0, Math.max(0, slots - act.length));
+    CH.data = [...done.slice().reverse().map(r => ({ r })), ...act.slice().reverse().map(r => ({ r, live: true }))];
+    const max = niceMax(Math.max(10, ...CH.data.map(d => d.r.tg_tps || 0))), n = CH.data.length, y = v => H - 1 - v / max * (H - 8), xs = i => W - (n - i) * (bw + gap) + gap;
+    CH.x = xs; CH.step = bw + gap;
+    let h = '<line x1="' + x0 + '" x2="' + W + '" y1="7.5" y2="7.5"/><text x="' + (x0 - 7) + '" y="11.5" text-anchor="end">' + (n ? max : '') + '</text><text x="' + (x0 - 7) + '" y="' + (H - 1) + '" text-anchor="end">' + (n ? 0 : '') + '</text>';
+    CH.data.forEach((d, i) => {
+      const x = xs(i), v = d.r.tg_tps || 0, on = CH.hot === i;
+      if (d.live && d.r.phase !== 'decode') { const q = clamp(d.r.prompt_progress || 0, 0, 1) * (H - 8); h += '<rect class="slot" x="' + x + '" y="7" width="' + bw + '" height="' + (H - 8) + '"/><rect class="old" x="' + x + '" y="' + (H - 1 - q).toFixed(1) + '" width="' + bw + '" height="' + q.toFixed(1) + '"/>'; }
+      else if (v > 0) { const yy = y(v), rr = Math.min(2, (H - 1 - yy) / 2); h += '<path class="' + (d.live || on ? 'now' : 'old') + '" d="M' + x + ' ' + (H - 1) + 'V' + (yy + rr).toFixed(1) + 'q0 ' + -rr + ' ' + rr + ' ' + -rr + 'h' + (bw - 2 * rr) + 'q' + rr + ' 0 ' + rr + ' ' + rr + 'V' + (H - 1) + 'Z"/>'; }
+    });
+    h += '<line class="base" x1="' + x0 + '" x2="' + W + '" y1="' + (H - .5) + '" y2="' + (H - .5) + '"/>';
+    svg.innerHTML = h;
+    const d = CH.data[CH.hot];
+    setText($('chart-cap'), d ? d.r.timestamp + ', ' + num(d.r.prompt_total || d.r.prompt_tokens) + ' in, ' + num(d.r.gen_tokens) + ' out, ' + (d.r.tg_tps || 0).toFixed(1) + ' tok/s'
+      : n ? 'Decode speed, last ' + (n === 1 ? 'request' : n + ' requests') : 'Each request will show up here as a bar');
+  }
+  const hotAt = i => { if (CH.hot !== i) { CH.hot = i; drawChart(); } };
+  $('chart').addEventListener('pointermove', e => { const r = $('chart-svg').getBoundingClientRect(), i = Math.floor((e.clientX - r.left - CH.x(0)) / CH.step); hotAt(i >= 0 && i < CH.data.length ? i : -1); });
+  $('chart').addEventListener('pointerleave', () => hotAt(-1));
+  $('chart').addEventListener('blur', () => hotAt(-1));
+  $('chart').addEventListener('click', () => setView('requests'));
+  $('chart').addEventListener('keydown', e => {
+    if (e.key === 'Enter') return setView('requests');
+    const n = CH.data.length; if (!n || !/^Arrow(Left|Right)$/.test(e.key)) return;
+    e.preventDefault(); hotAt(clamp((CH.hot < 0 ? n : CH.hot) + (e.key === 'ArrowLeft' ? -1 : 1), 0, n - 1));
+  });
+
+  /* ================================================================ Request tables */
+  const THEAD = '<thead><tr><th scope="col">Time</th><th scope="col" class="from">From</th><th scope="col">Prompt</th><th scope="col">Prefill<span class="wide"> tok/s</span></th><th scope="col">Output</th><th scope="col">Decode<span class="wide"> tok/s</span></th><th scope="col">Draft</th><th scope="col" class="dur" style="text-align:left"><span class="wide"><i class="key-p"></i>Prefill<i class="key-d"></i>Decode</span><span class="narrow">Duration</span></th></tr></thead>';
+  const pics = r => { const n = r.vision_images > 0 ? r.vision_images : r.has_vision ? 1 : 0; return n ? '<span class="pics" title="' + n + (n === 1 ? ' image' : ' images') + '">' + ico('img') + n + '</span>' : ''; };
+  /* the API key's name when one was used, otherwise the address it came from */
+  const fromCell = r => {
+    const ip = r.client_ip || '', key = r.api_key_name || '', host = r.client_name || '';
+    return '<td class="from" title="' + esc([key && 'API key: ' + key, ip, host].filter(Boolean).join(', ')) + '">' + (esc(key || ip) || '–') + (key && ip ? '<span class="dim">' + esc(ip) + '</span>' : '') + '</td>';
+  };
+  const durCell = (p, d, total, max) => { const f = v => 'calc((100% - 52px) * ' + (v / max).toFixed(4) + ')'; return '<td class="dur"><div class="durbar">' + (p > 0 ? '<i class="p" style="width:' + f(p) + '"></i>' : '') + (d > 0 ? '<i class="d" style="width:' + f(d) + '"></i>' : '') + '<span>' + total.toFixed(1) + ' s</span></div></td>'; };
+  function renderTable(host, limit) {
+    const act = STATE.server_running ? TELE.active_requests || [] : [], rec = (TELE.recent_requests || []).slice(0, Math.max(0, limit - act.length));
+    if (!host._t) { host.innerHTML = '<table>' + THEAD + '<tbody></tbody><tbody></tbody></table>'; host._t = host.querySelectorAll('tbody'); }
+    const secs = r => [r.pp_tps > 0 ? r.prompt_tokens / r.pp_tps : 0, r.tg_tps > 0 ? r.gen_tokens / r.tg_tps : 0];
+    const max = Math.max(1, ...rec.map(r => (r.total_ms || 0) / 1000), ...act.map(r => (r.elapsed_ms || 0) / 1000));
+    host._t[0].innerHTML = act.map(r => {
+      const pre = r.phase !== 'decode', el = Math.max(0, r.elapsed_ms || 0) / 1000, [p] = secs(r), pt = pre ? el : Math.min(el, p);
+      return '<tr class="now"><td title="Started ' + esc(r.timestamp || '') + '"><b>' + (pre ? 'Prefill ' + Math.round((r.prompt_progress || 0) * 100) + '%' : 'Decoding') + '</b></td>' + fromCell(r) + '<td>' + pics(r) + num(r.prompt_total || r.prompt_tokens) + '</td><td>' + (r.pp_tps > 0 ? (r.pp_tps_est ? '~' : '') + num(Math.round(r.pp_tps)) : '–') + '</td><td>' + (pre ? '–' : num(r.gen_tokens)) + '</td><td class="dec">' + (!pre && r.tg_tps > 0 ? r.tg_tps.toFixed(1) : '–') + '</td><td>–</td>' + durCell(pt, el - pt, el, max) + '</tr>';
+    }).join('');
+    /* the sender can arrive a moment after the request itself */
+    const sig = rec.length + '|' + (rec[0] ? rec[0].timestamp + rec[0].total_ms : '') + '|' + max + '|' + rec.filter(r => r.client_ip).length;
+    if (host._s === sig) return;
+    host._s = sig;
+    host._t[1].innerHTML = rec.length ? rec.map(r => {
+      const [p, d] = secs(r);
+      return '<tr><td>' + esc(r.timestamp) + '</td>' + fromCell(r) + '<td>' + pics(r) + num(r.prompt_tokens) + '</td><td>' + (r.pp_tps > 0 ? num(Math.round(r.pp_tps)) : '–') + '</td><td>' + num(r.gen_tokens) + '</td><td class="dec">' + (r.gen_tokens > 1 && r.tg_tps > 0 ? r.tg_tps.toFixed(1) : '–') + '</td><td>' + (r.has_draft ? Math.round(clamp(r.draft_acc_pct || 0, 0, 100)) + '%' + (r.draft_mean_len > 0 ? '<span class="dim wide"> × ' + r.draft_mean_len.toFixed(1) + '</span>' : '') : '–') + '</td>' + durCell(p, d, (r.total_ms || 0) / 1000, max) + '</tr>';
+    }).join('') : act.length ? '' : '<tr><td colspan="8" style="border:0"><p class="empty">No requests yet. They appear here as soon as a chat or app sends one.</p></td></tr>';
+  }
+  function renderRequests() {
+    if (!TELE) return;
+    if (view === 'requests') {
+      renderTable($('req-host'), 80);
+      const a = STATE.server_running ? (TELE.active_requests || []).length : 0, n = (TELE.recent_requests || []).length;
+      const note = n || a ? (a ? a + ' running now, ' : '') + n + ' finished' + (n >= 80 ? ' (the last 80 are kept)' : '') + '.<span class="narrow"> Speeds are in tok/s. Bars show time spent on <i class="key-p"></i>prefill and <i class="key-d"></i>decode.</span>' : '', el = $('req-note');
+      if (el._h !== note) { el._h = note; el.innerHTML = note; }
+    } else if (view === 'overview' && $('latest').classList.contains('on') && $('latest').offsetParent) renderTable($('latest-host'), innerHeight > 1000 ? 14 : 9);
+  }
+
+  /* ================================================================ Log */
+  const lineCls = t => (/\b(error|fail(ed|ure)?|out of memory|OutOfMemory|exited with code [1-9])/i.test(t) ? 'e' : /^\[valinor|listening on|model loaded/.test(t) ? 'v' : '');
+  function tail(el, n) {
+    const ls = LOGS.slice(-n), sig = ls.length ? ls[ls.length - 1].seq : 0;
+    if (el._s === sig) return;
+    el._s = sig;
+    el.innerHTML = ls.map(l => '<span class="' + lineCls(l.text) + '" title="' + esc(l.text) + '">' + esc(l.text) + '</span>').join('');
+  }
+  let logBusy = false;
+  async function pollLogs() {
+    if (logBusy) return;
+    logBusy = true;
+    try {
+      const r = await api('/api/logs?since=' + lastSeq);
+      if (r.lines && r.lines.length) {
+        lastSeq = r.last_seq;
+        LOGS = LOGS.concat(r.lines).slice(-2000);
+        const host = $('log'), frag = document.createDocumentFragment();
+        for (const l of r.lines) { const d = document.createElement('div'); d.textContent = l.text; const c = lineCls(l.text); if (c) d.className = c; frag.appendChild(d); }
+        host.appendChild(frag);
+        while (host.childElementCount > 2000) host.firstChild.remove();
+        if ($('log-follow').checked) host.scrollTop = host.scrollHeight;
+        setText($('log-count'), num(r.total_kept) + (r.total_kept === 1 ? ' line' : ' lines'));
+        tail($('crash-tail'), 5);
+      }
+    } catch (_) {}
+    logBusy = false;
+  }
+
+  /* ================================================================ Render and polling */
+  function draw() { if (STATE) { const vs = $('views'); if (view !== 'log') vs.style.setProperty('--sb', vs.offsetWidth - vs.clientWidth + 'px'); renderMemory(); renderLive(); renderRequests(); } }
+  function render() {
+    if (!STATE) return;
+    remember(); syncControls();
+    setText($('prof-name'), STATE.active_profile || 'None'); $('btn-profile').title = STATE.active_profile || '';
+    const plan = (STATE.plan_summary || '').split('|').map(s => s.trim()).filter(Boolean).join(', ').replace(/^(Safe|Generic) Plan: /, '');
+    setText($('plan'), STATE.config.model_path && !goneModel() && STATE.rocm && STATE.rocm.available ? plan : '');
+    renderHero(); renderPending(); draw();
+    if (view === 'app') renderApp();
+    renderNet(); refreshCli();
+    if (STATE.vram_estimate && STATE.vram_estimate.pending) pollEstimate();
+  }
+  let cliT = null;
+  function refreshCli() { clearTimeout(cliT); cliT = setTimeout(async () => { try { const r = await api('/api/cli'); setText($('cli'), r.cli || ''); } catch (_) {} }, 60); }
+  let estT = null, estTries = 0;
+  function pollEstimate() {
+    if (estT || estTries > 25) return;
+    estT = setTimeout(async () => {
+      estT = null; estTries++;
       try {
         const v = await api('/api/vram-estimate');
-        if (STATE) STATE.vram_estimate = v;
-        if (typeof v.revision === 'number') lastVramEstRev = v.revision;
-        renderVramEstimate(v);
+        STATE.vram_estimate = v; renderMemory();
+        if (v.pending) pollEstimate(); else estTries = 0;
       } catch (_) {}
     }, 150);
   }
 
-  /* ---- Render Full Launcher State ---- */
-  function renderState() {
-    if (!STATE) return;
-    const c = STATE.config;
-    const running = STATE.server_running;
-    const rocmOk = STATE.rocm && STATE.rocm.available;
-
-    if (serverTransition === 'starting' && running && isPhaseReady(STATE.phase)) {
-      serverTransition = '';
-    }
-    const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (STATE.phase || 'Stopped'));
-    $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
-    $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
-    $('hw-banner').textContent = STATE.hw_banner || '';
-    renderEngineUi(STATE);
-
-    updateStartStopButton(running, rocmOk);
-
-    const webUiReady = running && serverTransition !== 'stopping' && (isPhaseReady(phase) || !!STATE.listening_url);
-    $('btn-open-webui').disabled = !webUiReady;
-
-    // API Keys tab badge inside Settings
-    const akSum = STATE.api_keys || {};
-    const akBadge = $('ak-tab-badge');
-    if (akBadge) {
-      if (akSum.auth_active && akSum.active_count > 0) {
-        akBadge.hidden = false;
-        akBadge.className = 'tag dec';
-        akBadge.textContent = String(akSum.active_count);
-      } else if (akSum.total_count > 0) {
-        akBadge.hidden = false;
-        akBadge.className = 'tag';
-        akBadge.textContent = 'Off';
-      } else {
-        akBadge.hidden = true;
-      }
-    }
-
-    // Hot Reload vs Apply & Restart buttons
-    const diff = STATE.diff || {};
-    const btnHot = $('btn-hot-reload');
-    const btnRst = $('btn-apply-restart');
-    if (running && diff.can_hot_reload) {
-      btnHot.hidden = false;
-      btnHot.title = 'Live-apply without reboot (~20 ms): ' + (diff.hot_fields || []).join(', ');
-      btnRst.hidden = true;
-    } else if (running && diff.requires_restart) {
-      btnHot.hidden = true;
-      btnRst.hidden = false;
-      btnRst.title = 'Restart required for: ' + (diff.cold_fields || []).join(', ');
-    } else {
-      btnHot.hidden = true;
-      btnRst.hidden = true;
-    }
-
-    // ROCm / runtime banner
-    const rBanner = $('banner-rocm');
-    if (!rocmOk) {
-      rBanner.hidden = false;
-      const fam = (STATE.rocm && STATE.rocm.gpu_family) || 'gfx110X';
-      const isRuntimeErr = (STATE.rocm && STATE.rocm.error_kind === 'runtime');
-      const rTag = $('banner-rocm-tag');
-      if (rTag) rTag.textContent = isRuntimeErr ? 'Runtime DLL Missing' : 'ROCm Missing';
-      $('banner-rocm-text').textContent = (STATE.rocm && STATE.rocm.error) || 'AMD ROCm runtime not detected.';
-      $('btn-rocm-auto').textContent = 'Auto-Download ROCm 10.2 (' + fam + ')';
-    } else {
-      rBanner.hidden = true;
-    }
-
-    // Profiles dropdown
-    const ps = $('prof-select');
-    const profs = STATE.profiles || [];
-    ps.innerHTML = SELECT_BTN_HTML + '<option value="">— Saved profiles (' + profs.length + ') —</option>' +
-      profs.map(p => '<option value="' + esc(p) + '"' + (p === STATE.active_profile ? ' selected' : '') + '>' + esc(p) + '</option>').join('');
-    if (STATE.active_profile && document.activeElement !== $('prof-name')) {
-      $('prof-name').value = STATE.active_profile;
-    }
-    $('btn-prof-del').disabled = !STATE.active_profile;
-
-    renderLocalModels();
-
-    // Core Config fields
-    if (typeof STATE.vram_estimate_revision === 'number') lastVramEstRev = STATE.vram_estimate_revision;
-    renderVramEstimate(STATE.vram_estimate);
-    $('cfg-autopilot').checked = !!c.autopilot;
-    $('wrap-ple-ram').hidden = !STATE.plan_has_ple;
-    setSelectValue('cfg-ple-ram', c.ple_ram);
-    if (document.activeElement !== $('cfg-ctx')) $('cfg-ctx').value = String(c.n_ctx || 65536);
-    if (document.activeElement !== $('cfg-cache-disk')) $('cfg-cache-disk').value = String(c.cache_disk_mib ?? 16384);
-    const isNativeEff = (STATE.effective_engine === 'valinor-native');
-    const diskTag = $('tag-cache-disk-mode');
-    if (diskTag) {
-      diskTag.className = isNativeEff ? 'tag aqua' : 'tag';
-      diskTag.textContent = isNativeEff ? 'Native' : 'Native only';
-      diskTag.title = isNativeEff
-        ? 'Smart KV disk cache is active for Valinor Native (--cache-disk)'
-        : 'Applies when Valinor Native engine is selected; ignored by Valinor Classic';
-    }
-    const diskWrap = $('wrap-cache-disk');
-    if (diskWrap) diskWrap.classList.toggle('classic-dim', !isNativeEff);
-    if (document.activeElement !== $('cfg-cache-ram')) $('cfg-cache-ram').value = String(c.cache_ram ?? 0);
-    const kvK = c.kv_type_k || 'q8_0';
-    const kvV = c.kv_type_v || 'q4_0';
-    const syncKvSelect = (selId, val) => {
-      const sel = $(selId);
-      if (!sel) return;
-      const q6Opt = sel.querySelector('option[value="q6_0"]');
-      if (q6Opt) {
-        q6Opt.disabled = !isNativeEff;
-        q6Opt.title = isNativeEff
-          ? '6-bit quantized KV cache (Valinor Native)'
-          : 'q6 KV cache requires Valinor Native engine (falls back to q8_0 in Classic mode)';
-      }
-      setSelectValue(selId, val);
-      sel.title = (!isNativeEff && val === 'q6_0')
-        ? 'q6 is Native-only; Classic llama-server will fall back to q8_0'
-        : '';
-    };
-    syncKvSelect('cfg-kv-k', kvK);
-    syncKvSelect('cfg-kv-v', kvV);
-    setSelectValue('cfg-topology', c.topology);
-    setSelectValue('cfg-draft-nmax', c.draft_nmax);
-    if (document.activeElement !== $('cfg-host')) $('cfg-host').value = c.host || '127.0.0.1';
-    if (document.activeElement !== $('cfg-port')) $('cfg-port').value = c.port || 18480;
-
-    // Model Family badge & Dynamic Thinking / Reasoning controls
-    const caps = STATE.model_caps || {};
-    const badge = $('model-family-badge');
-    if (caps.probed && caps.family_label) {
-      badge.hidden = false;
-      let txt = caps.family_label;
-      if (caps.expert_count > 0) txt += ' · ' + caps.expert_count + 'E';
-      badge.textContent = txt;
-    } else {
-      badge.hidden = true;
-    }
-
-    const rBox = $('box-reasoning');
-    if (caps.probed && (caps.supports_thinking || caps.supports_reasoning_effort)) {
-      rBox.hidden = false;
-      $('wrap-reasoning').hidden = !caps.supports_thinking;
-      $('wrap-reasoning-budget').hidden = !caps.supports_thinking;
-      $('wrap-reasoning-preserve').hidden = !caps.supports_reasoning_preserve;
-      setSelectValue('cfg-reasoning', c.reasoning || 'auto');
-      setSelectValue('cfg-reasoning-budget', c.reasoning_budget ?? -1);
-      setSelectValue('cfg-reasoning-preserve', c.reasoning_preserve || 'auto');
-
-      const effWrap = $('wrap-reasoning-effort');
-      if (caps.supports_reasoning_effort) {
-        effWrap.hidden = false;
-        const lvls = (caps.reasoning_effort_levels && caps.reasoning_effort_levels.length)
-          ? caps.reasoning_effort_levels : ['low', 'medium', 'high'];
-        const selEff = $('cfg-reasoning-effort');
-        selEff.innerHTML = SELECT_BTN_HTML + '<option value="default">Default (Model Template)</option>' +
-          lvls.map(l => '<option value="' + esc(l) + '">' + esc(l.charAt(0).toUpperCase() + l.slice(1)) + '</option>').join('');
-        setSelectValue('cfg-reasoning-effort', c.reasoning_effort || 'default');
-      } else {
-        effWrap.hidden = true;
-      }
-    } else {
-      rBox.hidden = true;
-    }
-
-    // Advanced modal fields
-    setSelectValue('cfg-batch', c.n_batch);
-    setSelectValue('cfg-ubatch', c.n_ubatch);
-    if (document.activeElement !== $('cfg-ngl')) $('cfg-ngl').value = c.n_gpu_layers;
-    setSelectValue('cfg-fa', c.flash_attn);
-    setSelectValue('cfg-parallel', c.parallel);
-    if (document.activeElement !== $('cfg-threads')) $('cfg-threads').value = c.threads;
-    setSelectValue('cfg-kv-host-sparse', c.kv_host_sparse);
-    setSelectValue('cfg-ubatch-fit-nkv', c.ubatch_fit_nkv);
-    setSelectValue('cfg-spec-evict', c.spec_prefill_evict);
-    setSelectValue('cfg-spec-skip-taps', c.spec_skip_taps);
-    setSelectValue('cfg-mmproj-lazy', c.mmproj_lazy_gpu);
-    setSelectValue('cfg-moe-cache', c.moe_cache);
-    setSelectValue('cfg-moe-tail-skip', c.moe_tail_skip);
-    setSelectValue('cfg-cpu-moe', c.cpu_moe);
-    setSelectValue('cfg-deadline', c.decode_deadline_ms);
-    if (document.activeElement !== $('cfg-loop-adapter') && $('cfg-loop-adapter')) $('cfg-loop-adapter').value = c.loop_adapter_path || '';
-    if (document.activeElement !== $('cfg-loop-count') && $('cfg-loop-count')) $('cfg-loop-count').value = c.loop_count ?? 0;
-    if (document.activeElement !== $('cfg-loop-start') && $('cfg-loop-start')) $('cfg-loop-start').value = c.loop_start ?? -1;
-    if (document.activeElement !== $('cfg-loop-end') && $('cfg-loop-end')) $('cfg-loop-end').value = c.loop_end ?? -1;
-    if ($('cfg-loop-kv-mode')) setSelectValue('cfg-loop-kv-mode', c.loop_kv_mode || 'auto');
-    if (document.activeElement !== $('cfg-idle-unload-sec') && $('cfg-idle-unload-sec')) $('cfg-idle-unload-sec').value = c.idle_unload_sec ?? 0;
-    $('cfg-mlock').checked = !!c.mlock;
-    $('cfg-no-mmap').checked = !!c.no_mmap;
-
-    const setInp = (id, val) => { const el = $(id); if (el && document.activeElement !== el) el.value = val ?? ''; };
-    setInp('cfg-samp-temp',              c.samp_temp);
-    setInp('cfg-samp-top-p',             c.samp_top_p);
-    setInp('cfg-samp-top-k',             c.samp_top_k);
-    setInp('cfg-samp-min-p',             c.samp_min_p);
-    setInp('cfg-samp-repeat-penalty',    c.samp_repeat_penalty);
-    setInp('cfg-samp-repeat-last-n',     c.samp_repeat_last_n);
-    setInp('cfg-samp-presence-penalty',  c.samp_presence_penalty);
-    setInp('cfg-samp-frequency-penalty', c.samp_frequency_penalty);
-    setInp('cfg-samp-dry-multiplier',    c.samp_dry_multiplier);
-    setInp('cfg-samp-xtc-probability',   c.samp_xtc_probability);
-    setInp('cfg-samp-typical-p',         c.samp_typical_p);
-    setInp('cfg-samp-seed',              c.samp_seed);
-
-    setSelectValue('cfg-env-graphs', c.env_disable_graphs);
-    setSelectValue('cfg-env-fusion', c.env_disable_fusion);
-    setSelectValue('cfg-env-dense-f16', c.env_dense_f16);
-    setSelectValue('cfg-env-wres', c.env_wres_fuse);
-    setSelectValue('cfg-env-moe-shadow', c.env_moe_shadow_patch);
-    if (document.activeElement !== $('cfg-extra-args')) $('cfg-extra-args').value = c.extra_args || '';
-
-    $('plan-summary').textContent = STATE.plan_summary || '';
-    refreshCliPreview();
-  }
-
-  async function refreshCliPreview() {
-    try {
-      const r = await api('/api/cli');
-      $('cli-preview').textContent = r.cli || '';
-    } catch (_) {}
-  }
-
-  async function patchConfig(patch, opts = {}) {
-    try {
-      const r = await api('/api/config', 'POST', {
-        patch,
-        recompute: opts.recompute !== false,
-        overwrite_safe: !!opts.overwrite_safe
-      });
-      if (r.models) MODELS = r.models;
-      if (r.state) { STATE = r.state; renderState(); }
-    } catch (e) {
-      showToast('Failed to update config', true);
-    }
-  }
-
-  /* ---- Live Telemetry + Sparklines ---- */
-  function renderSpark(svgId, arr, colorVar) {
-    const svg = $(svgId);
-    if (!svg || !arr || arr.length < 2) return;
-    const w = 84, h = 20;
-    const pts = arr.map((v, i) => {
-      const x = (i / Math.max(1, arr.length - 1)) * w;
-      const y = h - 2 - (Math.max(0, Math.min(100, v)) / 100) * (h - 4);
-      return x.toFixed(1) + ',' + y.toFixed(1);
-    }).join(' ');
-    svg.innerHTML = '<polyline fill="none" stroke="var(' + colorVar + ')" stroke-width="1.6" points="' + pts + '"/>';
-  }
-  function renderSparkScaled(svgId, arr, minMax, colorVar) {
-    const svg = $(svgId);
-    if (!svg || !arr || arr.length < 2) return;
-    const w = 84, h = 20;
-    const maxV = Math.max(minMax, ...arr.map(v => (typeof v === 'number' && isFinite(v) && v > 0) ? v : 0));
-    const pts = arr.map((v, i) => {
-      const x = (i / Math.max(1, arr.length - 1)) * w;
-      const clamped = Math.max(0, Math.min(maxV, (typeof v === 'number' && isFinite(v)) ? v : 0));
-      const y = h - 2 - (clamped / maxV) * (h - 4);
-      return x.toFixed(1) + ',' + y.toFixed(1);
-    }).join(' ');
-    svg.innerHTML = '<polyline fill="none" stroke="var(' + colorVar + ')" stroke-width="1.6" points="' + pts + '"/>';
-  }
-
+  let telBusy = false;
   async function pollTelemetry() {
+    if (telBusy || !STATE) return;
+    telBusy = true;
     try {
       const d = await api('/api/telemetry');
-      if (STATE) {
-        STATE.server_running = d.server_running;
-        STATE.phase = d.phase;
-        STATE.listening_url = d.listening_url;
-        if (d.active_engine) STATE.active_engine = d.active_engine;
-        if (d.effective_engine) STATE.effective_engine = d.effective_engine;
-        if (d.engine_mode) STATE.engine_mode = d.engine_mode;
-      }
-      renderEngineUi(STATE || d);
+      TELE = d;
+      STATE.server_running = d.server_running; STATE.phase = d.phase; STATE.listening_url = d.listening_url;
+      if (d.active_engine) STATE.active_engine = d.active_engine;
+        const replanned = d.vram_estimate && d.vram_estimate_revision !== STATE.vram_estimate_revision && !saving;
+        if (d.vram_estimate && d.vram_estimate_revision !== STATE.vram_estimate_revision) { STATE.vram_estimate = d.vram_estimate; STATE.vram_estimate_revision = d.vram_estimate_revision; }
       if (typeof d.models_revision === 'number' && d.models_revision !== lastModelsRev) {
+        if (lastModelsRev >= 0) api('/api/models').then(m => { MODELS = m; syncPicks(); syncLoras(); renderHero(); }).catch(() => {});
         lastModelsRev = d.models_revision;
-        api('/api/models').then(m => { MODELS = m; renderLocalModels(); }).catch(() => {});
       }
-      if (d.vram_estimate && typeof d.vram_estimate_revision === 'number' && d.vram_estimate_revision !== lastVramEstRev) {
-        lastVramEstRev = d.vram_estimate_revision;
-        if (STATE) STATE.vram_estimate = d.vram_estimate;
-        renderVramEstimate(d.vram_estimate);
-      }
-      if (d.models_scanning) {
-        $('scan-count').textContent = 'Scanning local GGUFs…';
-      }
-
-      const rocmOk = STATE && STATE.rocm && STATE.rocm.available;
-      if (serverTransition === 'stopping' && !d.server_running) {
-        serverTransition = '';
-      }
-      if (serverTransition === 'starting' && d.server_running && isPhaseReady(d.phase)) {
-        serverTransition = '';
-      }
-      const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (d.phase || 'Stopped'));
-      $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
-      $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
-
-      updateStartStopButton(d.server_running, rocmOk);
-      $('btn-open-webui').disabled = !(d.server_running && serverTransition !== 'stopping' && (isPhaseReady(phase) || !!d.listening_url));
-
-      const inf = d.inference || {};
-      const liveVis = $('live-vision-badge');
-      if (liveVis) {
-        const liveVisN = (inf.is_live_pp || inf.is_live_tg)
-          ? ((typeof inf.live_vision_images === 'number' && inf.live_vision_images > 0) ? inf.live_vision_images : (inf.is_live_vision ? 1 : 0))
-          : 0;
-        if (liveVisN > 0) {
-          liveVis.hidden = false;
-          liveVis.title = liveVisN > 1 ? 'Vision request (' + liveVisN + ' images)' : 'Vision request (1 image)';
-          liveVis.innerHTML = VISION_ICO_SVG + 'Vision' + (liveVisN > 1 ? ' ×' + liveVisN : '');
-        } else {
-          liveVis.hidden = true;
-        }
-      }
-      const tgEl = $('kpi-tg');
-      tgEl.innerHTML = fmtTpsHtml(inf.current_tg_tps);
-      tgEl.title = fmtTps(inf.current_tg_tps);
-      $('kpi-tg-sub').textContent = inf.is_live_tg ? (inf.live_gen_tokens + ' tok live') : (inf.current_tg_tps > 0 ? 'Last request' : 'Idle');
-      const ppEl = $('kpi-pp');
-      ppEl.innerHTML = fmtTpsHtml(inf.current_pp_tps);
-      ppEl.title = fmtTps(inf.current_pp_tps);
-      $('kpi-pp-sub').textContent = inf.is_live_pp ? (Math.round((inf.live_prompt_progress || 0) * 100) + '% prompt') : (inf.current_pp_tps > 0 ? 'Last prompt' : 'Idle');
-      const draftPct = Math.max(0, Math.min(100, Number(inf.last_draft_acc_pct) || 0));
-      const draftMean = Number(inf.last_draft_mean_len) || 0;
-      $('kpi-draft').textContent = inf.has_draft_stats ? draftPct.toFixed(1) + '%' : '—';
-      $('kpi-draft-sub').textContent = inf.has_draft_stats
-        ? (draftMean > 0 ? ('mean ' + draftMean.toFixed(2) + ' tok/step') : 'Last request')
-        : 'No drafter';
-      $('kpi-moe').textContent = inf.has_moe_stats ? inf.moe_hit_pct.toFixed(1) + '%' : '—';
-      $('kpi-moe-sub').textContent = inf.has_moe_stats ? (inf.moe_pool_used + '/' + inf.moe_pool_cap + ' slots') : 'Pool idle';
-
-      const hw = d.hw || {};
-      $('m-cpu-val').textContent = (hw.cpu_pct || 0).toFixed(0) + '%';
-      $('m-cpu-bar').style.width = Math.min(100, hw.cpu_pct || 0) + '%';
-      const ramUsedG = (hw.ram_used_mib || 0) / 1024;
-      const ramTotG  = (hw.ram_total_mib || 0) / 1024;
-      $('m-ram-val').textContent = ramUsedG.toFixed(1) + ' / ' + ramTotG.toFixed(1) + ' GiB (' + (hw.ram_pct || 0).toFixed(0) + '%)';
-      $('m-ram-bar').style.width = Math.min(100, hw.ram_pct || 0) + '%';
-
-      // Allocated Host Arena (or Engine RAM with "No Arena Cap" when no arena is used)
-      const arenaMib = (d.server_running && inf.arena_alloc_mib > 0) ? inf.arena_alloc_mib : 0;
-      const arenaUsedMib = (d.server_running && inf.arena_used_mib > 0) ? inf.arena_used_mib : 0;
-      const arenaPinMib = (d.server_running && inf.arena_pinned_mib > 0) ? inf.arena_pinned_mib : 0;
-      const engineRamMib = (d.server_running && hw.engine_ram_mib > 0) ? hw.engine_ram_mib : 0;
-      const arenaLblEl = $('m-arena-lbl');
-      let arenaPct = 0;
-      if (arenaMib > 0) {
-        if (arenaLblEl) arenaLblEl.textContent = 'Allocated Arena';
-        arenaPct = hw.ram_total_mib > 0 ? Math.min(100, (arenaMib / hw.ram_total_mib) * 100) : 0;
-        let txt = (arenaMib / 1024).toFixed(1) + ' GiB';
-        const parts = [];
-        if (hw.ram_total_mib > 0) parts.push(arenaPct.toFixed(0) + '% RAM');
-        if (arenaUsedMib > 0) parts.push((arenaUsedMib / 1024).toFixed(1) + ' GiB used');
-        if (arenaPinMib > 0 && arenaPinMib < arenaMib) parts.push((arenaPinMib / 1024).toFixed(1) + ' GiB pinned');
-        if (inf.arena_slots > 0) parts.push(inf.arena_slots + ' slots');
-        if (parts.length) txt += ' (' + parts.join(' · ') + ')';
-        $('m-arena-val').textContent = txt;
-      } else if (!d.server_running) {
-        if (arenaLblEl) arenaLblEl.textContent = 'Allocated Arena';
-        $('m-arena-val').textContent = '0 GiB (Stopped)';
-      } else {
-        if (arenaLblEl) arenaLblEl.textContent = 'Engine RAM (No Arena Cap)';
-        arenaPct = (engineRamMib > 0 && hw.ram_total_mib > 0) ? Math.min(100, (engineRamMib / hw.ram_total_mib) * 100) : 0;
-        $('m-arena-val').textContent = engineRamMib > 0
-          ? (engineRamMib / 1024).toFixed(1) + ' GiB' + (hw.ram_total_mib > 0 ? ' (' + arenaPct.toFixed(0) + '% RAM)' : '')
-          : 'No Arena Cap';
-      }
-      $('m-arena-bar').style.width = arenaPct + '%';
-
-      // Disk Read / Write + High-Write SSD Wear Alert
-      const hasDisk = !!hw.has_disk;
-      const diskRdBps = hasDisk ? (hw.disk_read_bps || 0) : null;
-      const diskWrBps = hasDisk ? (hw.disk_write_bps || 0) : null;
-      const hotWrBps  = hasDisk ? (hw.disk_hot_write_bps || 0) : 0;
-      const hotWrDev  = (hw.disk_hot_write_dev || '');
-      const effWrBps  = hasDisk ? Math.max(diskWrBps || 0, hotWrBps) : null;
-      const wrHigh    = hasDisk && effWrBps >= DISK_WRITE_HIGH_BPS;
-      const wrWarm    = hasDisk && !wrHigh && effWrBps >= DISK_WRITE_WARN_BPS;
-
-      if (hasDisk) {
-        peakDiskReadMbs  = Math.max(peakDiskReadMbs,  (diskRdBps || 0) / 1e6);
-        peakDiskWriteMbs = Math.max(peakDiskWriteMbs, (effWrBps  || 0) / 1e6);
-      }
-      $('m-disk-r-val').textContent = hasDisk ? fmtMbs(diskRdBps) : '—';
-      $('m-disk-r-bar').style.width = hasDisk ? Math.min(100, ((diskRdBps || 0) / 1e6) / peakDiskReadMbs * 100) + '%' : '0%';
-
-      const wrValEl = $('m-disk-w-val');
-      wrValEl.textContent = hasDisk ? fmtMbs(effWrBps) : '—';
-      wrValEl.className = wrHigh ? 'hot' : (wrWarm ? 'warm' : '');
-      const wrBarWrap = $('bar-disk-w');
-      wrBarWrap.className = 'bar disk-w' + (wrHigh ? ' hot' : (wrWarm ? ' warm' : ''));
-      $('m-disk-w-bar').style.width = hasDisk ? Math.min(100, ((effWrBps || 0) / 1e6) / peakDiskWriteMbs * 100) + '%' : '0%';
-
-      const wearBadge = $('disk-wear-badge');
-      if (wearBadge) {
-        if (wrHigh) {
-          wearBadge.hidden = false;
-          wearBadge.textContent = '⚠ High write · Drive wear' + (hotWrDev ? ' (' + hotWrDev + ')' : '');
-          wearBadge.title = 'High disk writes (≥ 50 MB/s) may indicate swap/pagefile thrashing and SSD wear';
-        } else {
-          wearBadge.hidden = true;
-        }
-      }
-
-      const hist = hw.history || {};
-      renderSpark('sp-cpu', hist.cpu, '--aqua');
-      renderSpark('sp-ram', hist.ram, '--pre');
-      renderSpark('sp-arena', hist.arena, '--dec');
-      renderSparkScaled('sp-disk-r', hist.disk_r, 100, '--aqua');
-      renderSparkScaled('sp-disk-w', hist.disk_w, 100, wrHigh ? '--hot' : (wrWarm ? '--warm' : '--dec'));
-
-      const allGpus = hw.gpus || [];
-      const discrete = allGpus.filter(g => g.is_discrete);
-      const gpus = discrete.length > 0 ? discrete : allGpus.filter(g => g.is_amd);
-      const gm = $('gpu-meters');
-      gm.innerHTML = gpus.map((g, idx) => {
-        const vu = (g.vram_used_mib / 1024).toFixed(1), vt = (g.vram_total_mib / 1024).toFixed(1);
-        const vp = Math.min(100, g.vram_pct || 0), gp = Math.min(100, g.gpu_util_pct || 0);
-        return '<div class="meter-row">' +
-          '<div class="meter-head"><span>GPU ' + idx + ' · ' + esc(g.name) + ' VRAM</span><b>' + vu + ' / ' + vt + ' GiB (' + vp.toFixed(0) + '%)</b></div>' +
-          '<div class="bar-wrap"><div class="bar vram"><span style="width:' + vp + '%"></span></div>' +
-          (idx === 0 ? '<svg class="spark" id="sp-vram" viewBox="0 0 84 20"></svg>' : '') + '</div></div>' +
-          '<div class="meter-row">' +
-          '<div class="meter-head"><span>GPU ' + idx + ' Compute</span><b>' + gp.toFixed(0) + '%</b></div>' +
-          '<div class="bar-wrap"><div class="bar gpu"><span style="width:' + gp + '%"></span></div>' +
-          (idx === 0 ? '<svg class="spark" id="sp-gpu" viewBox="0 0 84 20"></svg>' : '') + '</div></div>';
-      }).join('');
-      renderSpark('sp-vram', hist.vram, '--dec');
-      renderSpark('sp-gpu', hist.gpu, '--pre');
-
-      lastActiveReqs = d.server_running ? (d.active_requests || []) : [];
-      lastRecentReqs = (d.recent_requests || []).slice(0, REQ_MAX_TOTAL);
-      renderRecentRequests();
+      gpusOf(d.hw).forEach((g, i) => { const a = loadHist[i] || (loadHist[i] = []); a.push(g.gpu_util_pct || 0); if (a.length > 90) a.shift(); });
+      const hw = d.hw || {}, wr = Math.max(hw.disk_write_bps || 0, hw.disk_hot_write_bps || 0), hot = hw.has_disk && wr >= 50e6;
+      $('n-disk').hidden = !hot;
+      if (hot) setText($('n-disk-text'), 'Heavy disk writes' + (hw.disk_hot_write_dev ? ' on ' + hw.disk_hot_write_dev : '') + ', ' + fmtMbs(wr) + '. ' + (STATE.platform === 'linux' ? 'Linux' : 'Windows') + ' may be swapping memory to disk, which wears it out.');
+      const now = (d.server_running ? 'on ' : 'off ') + (/Loading|Error|Stopped/.test(d.phase) ? d.phase : 'up');
+      const flipped = lastRun && now !== lastRun && !trans;
+      lastRun = now;
+      renderHero(); draw();
+        if (flipped || replanned) await refresh(); else renderPending();   // the plan under Setup is part of the state
     } catch (_) {}
+    telBusy = false;
   }
 
-  function renderRecentRequests() {
-    const activeReqs = lastActiveReqs || [];
-    const reqs = (lastRecentReqs || []).slice(0, REQ_MAX_TOTAL);
-    if (activeReqs.length > 0 && reqs.length > 0) {
-      $('req-count').textContent = activeReqs.length + ' active · ' + reqs.length + ' recent';
-    } else if (activeReqs.length > 0) {
-      $('req-count').textContent = activeReqs.length + ' active';
-    } else {
-      $('req-count').textContent = reqs.length + ' request' + (reqs.length === 1 ? '' : 's');
-    }
-
-    const pager = $('req-pager');
-    const pagerInfo = $('req-pager-info');
-    const pagerNav = $('req-pager-nav');
-    const totalRows = Math.min(REQ_MAX_TOTAL, activeReqs.length + reqs.length);
-    if (totalRows === 0) {
-      reqPage = 1;
-      $('req-tbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>';
-      if (pager) pager.hidden = true;
-      return;
-    }
-
-    const totalPages = Math.max(1, Math.min(REQ_MAX_PAGES, Math.ceil(totalRows / REQ_PAGE_SIZE)));
-    reqPage = Math.max(1, Math.min(reqPage, totalPages));
-    const startIdx = (reqPage - 1) * REQ_PAGE_SIZE;
-    const endIdx = Math.min(totalRows, startIdx + REQ_PAGE_SIZE);
-
-    const renderLiveRow = r => {
-      const isPre = (r.phase !== 'decode');
-      const phaseTag = '<span class="tag ' + (isPre ? 'pre' : 'dec') + '" title="In-progress request">' +
-        '<span class="live-dot" aria-hidden="true"></span>' + (isPre ? 'Prefill' : 'Decode') + '</span>';
-      const vt = visionTag(r.has_vision, r.vision_images);
-      const timeCell = '<span class="req-time-cell">' + esc(r.timestamp || '—') + phaseTag + vt + '</span>';
-      let promptCell = '<span class="req-mute">…</span>';
-      if (isPre) {
-        if (r.prompt_total > 0) {
-          promptCell = (r.prompt_tokens > 0 ? r.prompt_tokens : 0) + ' / ' + r.prompt_total;
-        } else if (r.prompt_tokens > 0) {
-          const pct = r.prompt_progress > 0 ? ' (' + Math.round(r.prompt_progress * 100) + '%)' : '';
-          promptCell = r.prompt_tokens + pct;
-        }
-      } else {
-        const ptok = r.prompt_tokens > 0 ? r.prompt_tokens : r.prompt_total;
-        promptCell = ptok > 0 ? String(ptok) : '<span class="req-mute">—</span>';
-      }
-      const ppCell = r.pp_tps > 0
-        ? r.pp_tps.toFixed(1) + (r.pp_tps_est ? ' <span class="req-mute">est.</span>' : '')
-        : '<span class="req-mute">' + (isPre ? '…' : '—') + '</span>';
-      const genCell = isPre
-        ? '<span class="req-mute">0</span>'
-        : (r.gen_tokens > 0 ? String(r.gen_tokens) : '<span class="req-mute">…</span>');
-      const tgCell = isPre
-        ? '<span class="req-mute">—</span>'
-        : (r.gen_tokens > 1 && r.tg_tps > 0 ? '<span style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</span>' : '<span class="req-mute">…</span>');
-      const elapsedS = (typeof r.elapsed_ms === 'number' && r.elapsed_ms >= 0) ? (r.elapsed_ms / 1000).toFixed(1) + 's' : '…';
-      return '<tr class="req-live ' + (isPre ? 'prefill' : 'decode') + '"><td>' + timeCell + '</td><td>' + promptCell + '</td><td>' + ppCell + '</td>' +
-        '<td>' + genCell + '</td><td>' + tgCell + '</td><td><span class="req-mute">—</span></td><td>' + elapsedS + '</td></tr>';
-    };
-
-    const renderDoneRow = r => {
-      const vt = visionTag(r.has_vision, r.vision_images);
-      const timeCell = vt ? '<span class="req-time-cell">' + esc(r.timestamp) + vt + '</span>' : esc(r.timestamp);
-      const ppTxt = (typeof r.pp_tps === 'number' && r.pp_tps > 0) ? r.pp_tps.toFixed(1) : '—';
-      const tgTxt = (r.gen_tokens > 1 && typeof r.tg_tps === 'number' && r.tg_tps > 0) ? r.tg_tps.toFixed(1) : '—';
-      const dPct = Math.max(0, Math.min(100, Number(r.draft_acc_pct) || 0));
-      const dMean = Number(r.draft_mean_len) || 0;
-      const draftTxt = r.has_draft
-        ? (dMean > 0 ? (dPct.toFixed(0) + '% (' + dMean.toFixed(1) + ')') : (dPct.toFixed(0) + '%'))
-        : '—';
-      return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + ppTxt + '</td>' +
-        '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + tgTxt + '</td>' +
-        '<td>' + draftTxt + '</td>' +
-        '<td>' + ((Number(r.total_ms) || 0) / 1000).toFixed(1) + 's</td></tr>';
-    };
-
-    const pageHtml = [];
-    for (let idx = startIdx; idx < endIdx; idx++) {
-      if (idx < activeReqs.length) {
-        pageHtml.push(renderLiveRow(activeReqs[idx]));
-      } else {
-        pageHtml.push(renderDoneRow(reqs[idx - activeReqs.length]));
-      }
-    }
-    $('req-tbody').innerHTML = pageHtml.join('');
-
-    if (pager && pagerInfo && pagerNav) {
-      if (totalPages > 1) {
-        pager.hidden = false;
-        pagerInfo.textContent = 'Showing ' + (startIdx + 1) + '–' + endIdx + ' of ' + totalRows;
-        let navHtml = '<button type="button" data-req-page="' + (reqPage - 1) + '"' + (reqPage <= 1 ? ' disabled' : '') + ' aria-label="Previous page">‹ Prev</button>';
-        for (let p = 1; p <= totalPages; p++) {
-          navHtml += '<button type="button" data-req-page="' + p + '"' + (p === reqPage ? ' aria-current="page"' : '') + '>' + p + '</button>';
-        }
-        navHtml += '<button type="button" data-req-page="' + (reqPage + 1) + '"' + (reqPage >= totalPages ? ' disabled' : '') + ' aria-label="Next page">Next ›</button>';
-        pagerNav.innerHTML = navHtml;
-      } else {
-        pager.hidden = true;
-      }
-    }
+  function progress(box, st, on) {
+    box.hidden = !on;
+    if (!on) return;
+    const pct = st.total_bytes > 0 ? clamp(st.downloaded_bytes / st.total_bytes * 100, 0, 100) : 0;
+    box.querySelector('.prog i').style.width = pct + '%';
+    const p = box.querySelector('p');
+    if (p) setText(p, st.speed_bps > 0 ? fmtBytes(st.downloaded_bytes) + ' of ' + fmtBytes(st.total_bytes) + ', ' + fmtBytes(st.speed_bps) + '/s' : st.message || 'Working…');
   }
-
-  /* ---- Incremental Server Log Polling ---- */
-  async function pollLogs() {
-    try {
-      const r = await api('/api/logs?since=' + lastLogSeq);
-      if (r.lines && r.lines.length > 0) {
-        const pre = $('log-pre');
-        const chunk = r.lines.map(l => l.text).join('\n') + '\n';
-        pre.textContent += chunk;
-        if (pre.textContent.length > 260000) pre.textContent = pre.textContent.slice(-200000);
-        lastLogSeq = r.last_seq;
-        totalLogLines = r.total_kept;
-        $('log-count').textContent = totalLogLines + ' lines';
-        $('log-preview').textContent = r.lines[r.lines.length - 1].text;
-        if ($('chk-autoscroll').checked) pre.scrollTop = pre.scrollHeight;
-      }
-    } catch (_) {}
-  }
-
-  /* ---- Updates & ROCm Download Status Polling ---- */
-  async function pollUpdateStatus() {
+  let updT = null;
+  async function pollUpdate() {
+    clearTimeout(updT);
+    let busy = false;
     try {
       UPDATE = await api('/api/update');
-      const info = UPDATE.info || {};
-      const st = UPDATE.state || {};
-      const rst = UPDATE.rocm_state || {};
-
-      const avail = !!(info.checked && info.update_available);
-      $('update-dot').hidden = !avail;
-      const uBanner = $('banner-update');
-      if (avail && !bannerDismissed) {
-        uBanner.hidden = false;
-        const ver = info.remote_tag || info.remote_short_commit || '?';
-        const rev = info.remote_short_commit
-          ? (' (' + (info.current_short_commit || '?') + ' → ' + info.remote_short_commit + ')')
-          : '';
-        $('banner-update-text').textContent = 'New release available: ' + ver + rev +
-          (info.asset_size ? ' · ' + fmtBytes(info.asset_size) : '');
-      } else if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'applying' || st.phase === 'restarting') {
-        uBanner.hidden = false;
-        $('banner-update-text').textContent = st.message || st.phase;
-      } else {
-        uBanner.hidden = true;
-      }
-
-      const activeUpd = (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'applying');
-      $('banner-update-prog-wrap').hidden = !activeUpd;
-      $('upd-prog-wrap').hidden = !activeUpd;
-      if (activeUpd && st.total_bytes > 0) {
-        const pct = Math.min(100, (st.downloaded_bytes / st.total_bytes) * 100);
-        $('banner-update-prog').style.width = pct + '%';
-        $('upd-prog').style.width = pct + '%';
-      }
-
-      $('upd-cur-info').textContent = (info.current_short_commit || 'unknown') + ' · built ' + (info.current_date || 'unknown');
-      $('btn-upd-apply').disabled = !avail || activeUpd;
-      $('btn-upd-rollback').disabled = !info.can_rollback;
-      if (info.error) {
-        $('upd-status-box').textContent = info.error;
-      } else if (activeUpd || st.phase === 'restarting') {
-        $('upd-status-box').textContent = st.message + (st.speed_bps > 0 ? ' (' + fmtBytes(st.speed_bps) + '/s)' : '');
-      } else if (avail) {
-        const remLabel = info.remote_tag
-          ? (info.remote_tag + (info.remote_short_commit ? ' · ' + info.remote_short_commit : ''))
-          : (info.remote_short_commit || '?');
-        $('upd-status-box').textContent = 'Update ready: ' + remLabel +
-          (info.remote_built_at ? ' (' + info.remote_built_at + ')' : '') +
-          (info.notes ? '. ' + info.notes : '');
-      } else if (info.checked) {
-        const curShort = (info.current_short_commit || 'unknown').toLowerCase();
-        const remShort = (info.remote_short_commit || '').toLowerCase();
-        const sameCommit = curShort && curShort !== 'unknown' && remShort &&
-          (curShort === remShort || remShort.startsWith(curShort) || curShort.startsWith(remShort));
-        if (!sameCommit && info.remote_tag) {
-          $('upd-status-box').textContent = 'Up to date (current build ' + (info.current_short_commit || 'unknown') +
-            ' is newer than latest release ' + info.remote_tag + ').';
-        } else {
-          const curLabel = info.remote_tag
-            ? (info.remote_tag + ' · ' + (info.current_short_commit || 'unknown'))
-            : (info.current_short_commit || 'unknown');
-          $('upd-status-box').textContent = 'Up to date (' + curLabel + ').';
-        }
-      } else {
-        $('upd-status-box').textContent = 'Click "Check Now" to check GitHub Releases.';
-      }
-
-      const rocmActive = (rst.phase === 'downloading' || rst.phase === 'applying');
-      $('banner-rocm-prog-wrap').hidden = !rocmActive;
-      $('rocm-dl-prog-wrap').hidden = !rocmActive && rst.phase !== 'done' && rst.phase !== 'error';
-      if (rst.message) {
-        $('rocm-dl-msg').textContent = rst.message + (rst.speed_bps > 0 ? ' (' + fmtBytes(rst.speed_bps) + '/s)' : '');
-      }
-      if (rocmActive && rst.total_bytes > 0) {
-        const pct = Math.min(100, (rst.downloaded_bytes / rst.total_bytes) * 100);
-        $('banner-rocm-prog').style.width = pct + '%';
-        $('rocm-dl-prog').style.width = pct + '%';
-      }
-      if (rst.phase === 'done' && STATE && !STATE.rocm.available) {
-        STATE = await api('/api/state');
-        renderState();
-      }
+      const i = UPDATE.info || {}, st = UPDATE.state || {}, rs = UPDATE.rocm_state || {};
+      const act = ['downloading', 'verifying', 'applying', 'restarting'].includes(st.phase), avail = !!(i.checked && i.update_available), ver = i.remote_tag || i.remote_short_commit || '';
+      busy = act || ['downloading', 'applying'].includes(rs.phase);
+      $('upd-flag').hidden = !avail;
+      $('n-update').hidden = !(act || (avail && !later));
+      setText($('n-update-text'), act ? st.message || 'Updating…' : 'Version ' + ver + ' is ready to install' + (i.asset_size ? ' (' + fmtBytes(i.asset_size) + ')' : '') + '.');
+      $('n-update-prog').hidden = !act;
+      $('n-update-prog').firstElementChild.style.width = (st.total_bytes > 0 ? clamp(st.downloaded_bytes / st.total_bytes * 100, 0, 100) : 0) + '%';
+      $('btn-n-update').hidden = act; $('btn-n-later').hidden = act;
+      progress($('upd-dl'), st, act);
+      const cur = (i.current_short_commit || 'unknown') + (i.current_date ? ', built ' + String(i.current_date).slice(0, 10) : '');
+      setText($('upd-cur'), cur);
+      $('btn-upd-apply').hidden = !avail || act; $('btn-upd-back').disabled = !i.can_rollback || act; $('btn-upd-check').disabled = act;
+      const same = i.remote_short_commit && i.current_short_commit && (i.remote_short_commit.startsWith(i.current_short_commit) || i.current_short_commit.startsWith(i.remote_short_commit));
+      setText($('upd-status'), i.error ? i.error : act ? st.message || 'Updating…' : avail ? 'Version ' + ver + ' is ready to install. ' + (i.notes || '') : i.checked ? (same || !i.remote_tag ? 'You have the latest version' + (i.remote_tag ? ', ' + i.remote_tag : '') + '.' : 'Your build is newer than the latest release, ' + i.remote_tag + '.') : 'Not checked yet.');
+      const ra = ['downloading', 'applying'].includes(rs.phase);
+      progress($('rocm-dl'), rs, ra || rs.phase === 'error'); progress($('rs-dl'), rs, ra || rs.phase === 'error');
+      $('rocm-act').hidden = ra;
+      if (rs.phase === 'done' && STATE && !(STATE.rocm && STATE.rocm.available)) { await refresh(); if (STATE.rocm.available) toast('ROCm is installed. You can start the server.'); if (view === 'app') loadApp(); }
     } catch (_) {}
+    updT = setTimeout(pollUpdate, busy ? 1000 : 3000);
   }
 
-  /* ---- Settings Modal ---- */
-  function renderSettingsModal() {
-    if (!SETTINGS) return;
-    renderThemeWidgets(SETTINGS.theme || 'classic');
-    const list = $('scan-dirs-list');
-    const dirs = SETTINGS.scan_dirs || [];
-    list.innerHTML = dirs.length === 0
-      ? '<div style="color:var(--mute);font-size:12px">No scan folders configured.</div>'
-      : dirs.map((d, i) =>
-          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;background:var(--panel);border-radius:8px;border:1px solid var(--line-soft)">' +
-            '<span class="mono" style="font-size:12px;overflow:hidden;text-overflow:ellipsis">' + esc(d) + '</span>' +
-            '<button type="button" class="sm danger" data-rm-scan="' + i + '">Remove</button>' +
-          '</div>'
-        ).join('');
-    $('set-upd-repo').value = SETTINGS.update_repo || 'chaples55/valinor-llm';
-    $('set-upd-auto').checked = !!SETTINGS.auto_check_updates;
-    $('set-rocm-dir').value = SETTINGS.rocm_dir || '';
-    $('rocm-status-detail').innerHTML = SETTINGS.rocm_available
-      ? '<span class="tag dec">Detected</span> <span class="mono">' + esc(SETTINGS.rocm_detected_dir) + '</span>'
-      : '<span class="tag" style="color:var(--danger-ink)">' +
-        (SETTINGS.rocm_error_kind === 'runtime' ? 'Runtime Error' : 'Missing') +
-        '</span> ' + esc(SETTINGS.rocm_error || 'Select a ROCm folder or auto-download TheRock 10.2.');
-    $('set-hot-reload').checked = !!SETTINGS.enable_hot_reload;
-    $('wrap-memd').hidden = (STATE && STATE.platform !== 'linux');
-    $('set-use-memd').checked = !!SETTINGS.use_memd;
-    $('set-memd-sock').value = SETTINGS.memd_socket || '/run/valinor-memd.sock';
-    renderEngineUi(STATE || SETTINGS);
-    $('settings-foot-info').textContent = 'Config: ' + (SETTINGS.config_dir || '');
+  let toastT = null;
+  function toast(msg, bad) {
+    const t = $('toast');
+    t.textContent = msg; t.className = 'toast show' + (bad ? ' err' : '');
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), bad ? 5200 : 3200);
+  }
+  const copy = t => { if (navigator.clipboard && t) navigator.clipboard.writeText(t).catch(() => {}); };
+
+  /* ================================================================ Pages */
+  const scrolls = {};
+  function setView(v, keep) {
+    hideTip();
+    if (v !== view) {
+      scrolls[view] = $('views').scrollTop;
+      view = v;
+    }
+    $('app').dataset.view = v;
+    for (const s of ['overview', 'tuning', 'requests', 'log', 'app']) $('view-' + s).hidden = s !== v;
+    for (const b of $$('.tabs button')) { if (b.dataset.view === v) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
+    if (!keep) $('views').scrollTop = scrolls[v] || 0;
+    if (v === 'app') loadApp();
+    if (v === 'log' && $('log-follow').checked) $('log').scrollTop = $('log').scrollHeight;
+    draw(); spy();
+  }
+  function goSection(id) {
+    setView('tuning', true);
+    if ($('find').value) { $('find').value = ''; filterTuning(); }
+    const el = $('sec-' + id);
+    if (el) $('views').scrollTo({ top: el.offsetTop - $('view-tuning').offsetTop, behavior: calm() ? 'auto' : 'smooth' });
+  }
+  function spy() {
+    if (view !== 'tuning') return;
+    const v = $('views'), top = v.scrollTop + 60, end = v.scrollTop + v.clientHeight >= v.scrollHeight - 4;
+    const vis = SECTIONS.filter(s => $('sec-' + s.id).offsetParent), o = $('view-tuning').offsetTop;
+    let cur = vis[0];
+    for (const s of vis) if ($('sec-' + s.id).offsetTop - o <= top) cur = s;
+    if (end && v.scrollTop > 0) cur = vis[vis.length - 1];
+    for (const b of $$('#tune-index button')) b.setAttribute('aria-current', String(!!cur && b.dataset.sec === cur.id));
+  }
+  function filterTuning() {
+    const q = $('find').value.trim().toLowerCase(), T = window.VALINOR_TOOLTIPS || {};
+    let any = false;
+    for (const s of SECTIONS) {
+      if (s.loras) {
+        const t = T.loras || {};
+        const hay = (s.t + ' --lora --lora-default adapter lora scale default ' + (t.title || '') + ' ' + (t.eli5 || '')).toLowerCase();
+        const ok = !q || hay.includes(q);
+        $('sec-' + s.id).style.display = ok ? '' : 'none';
+        any = any || ok;
+        continue;
+      }
+      let hit = false;
+      for (const r of $$('#sec-' + s.id + ' .row')) {
+        const k = r.dataset.keys, f = FIELDS[k]; if (!f) continue; const t = T[f.tip || k] || {};
+        const ok = !q || (f.l + ' ' + (f.flag || '') + ' ' + s.t + ' ' + (t.title || '') + ' ' + (t.eli5 || '')).toLowerCase().includes(q);
+        r.style.display = ok ? '' : 'none'; hit = hit || (ok && !r.hidden);
+      }
+      $('sec-' + s.id).style.display = hit ? '' : 'none'; any = any || hit;
+    }
+    $('find-none').hidden = any;
+    $('views').scrollTop = 0; spy();
   }
 
-  /* ---- API Keys Manager Modal ---- */
-  function renderApiKeysModal() {
-    const ak = API_KEYS || { require_auth:false, auth_active:false, active_count:0, total_count:0, keys:[] };
-    $('ak-require-auth').checked = !!ak.require_auth;
+  /* Help floats next to a setting's name on hover, or beside the control when you tab to it */
+  const tip = { el: $('tip'), on: null, next: null, t: null, shut: 0, tab: false };
+  function showTip(name) {
+    const mem = !name.dataset.help, d = (window.VALINOR_TOOLTIPS || {})[name.dataset.help];
+    if ((!d && !(mem && memInfo)) || popFrom || !name.isConnected) return;
+    tip.on = name;
+    tip.el.className = 'tip' + (mem && memInfo.bad ? ' bad' : '');
+    tip.el.innerHTML = mem ? memTip() : '<b>' + esc(d.title || '') + '</b><p>' + esc(d.eli5 || '') + '</p>' + (d.good ? '<p><b>Good for:</b> ' + esc(d.good) + '</p>' : '') + (d.hot && !/hot-?reload/i.test(d.good || '') ? '<p>Can change without a restart.</p>' : '');
+    tip.el.hidden = false;
+    const r = name.getBoundingClientRect(), w = tip.el.offsetWidth, h = tip.el.offsetHeight, under = r.bottom + 6;
+    if (mem) { tip.el.style.left = $('app').querySelector('.mem').getBoundingClientRect().right + 10 + 'px'; tip.el.style.top = clamp(r.top, 10, Math.max(10, innerHeight - h - 10)) + 'px'; return; }
+    tip.el.style.left = clamp(r.left - 14, 10, innerWidth - w - 10) + 'px';
+    tip.el.style.top = (under + h > innerHeight - 10 && r.top - h - 6 > 10 ? r.top - h - 6 : Math.min(under, Math.max(10, innerHeight - h - 10))) + 'px';
+  }
+  function hideTip() {
+    clearTimeout(tip.t); tip.next = null;
+    if (!tip.on) return;
+    tip.on = null; tip.shut = Date.now(); tip.el.hidden = true;
+  }
+  function aimTip(name, wait) {
+    if (name && (name === tip.on || name === tip.next)) return;
+    const warm = tip.on || Date.now() - tip.shut < 250;   // moving from one name to the next should not wait again
+    hideTip();
+    if (!name) return;
+    tip.next = name; tip.t = setTimeout(() => { tip.next = null; showTip(name); }, warm ? 40 : wait);
+  }
 
-    const stTag = $('ak-status-tag');
-    if (ak.auth_active) {
-      stTag.className = 'tag dec';
-      stTag.textContent = 'Auth Active · ' + ak.active_count + (ak.active_count === 1 ? ' key' : ' keys');
-    } else if (ak.require_auth && ak.active_count === 0) {
-      stTag.className = 'tag changed';
-      stTag.textContent = 'No active keys (open access)';
+  /* ================================================================ Settings */
+  const LOOKS = [['auto', 'Match system', 'Follows your desktop'], ['day', 'Day', 'Light'], ['night', 'Night', 'Dark']];
+  const lookOf = id => (LOOKS.some(l => l[0] === id) ? id : 'auto');
+  let look = 'auto', slim = false;
+  /* settings.theme is the one free-form setting the launcher keeps between launches, so it holds both: "auto" or "auto slim" */
+  const readTheme = s => { const p = String(s || '').split(' '); return { look: lookOf(p[0]), slim: p.includes('slim') }; };
+  const saveTheme = () => api('/api/settings', 'POST', { theme: look + (slim ? ' slim' : '') }).then(r => { if (r.settings) SETTINGS = r.settings; }).catch(() => {});
+  function setSlim(on, save) {
+    slim = on; hideTip();
+    $('app').classList.toggle('slim', on);
+    const b = $('btn-mem'), l = on ? 'Expand memory panel' : 'Collapse memory panel';
+    b.setAttribute('aria-expanded', String(!on)); b.setAttribute('aria-label', l); b.title = l;
+    if (save) saveTheme();
+    draw();
+  }
+  function applyLook(id, save) {
+    look = lookOf(id);
+    document.documentElement.dataset.theme = look === 'auto' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'day') : look;
+    try { localStorage.setItem('valinor-stack-look', look); } catch (_) {}
+    if (save) saveTheme();
+    draw();
+  }
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (look === 'auto') applyLook('auto'); });
+  function lookSvg(id) {
+    const half = (d, x, w) => { const c = d ? ['#10131c', '#181c28', '#222838', '#4f70f5', '#e8709a', '#c98e00', '#f0f2f7', '#30384c'] : ['#e9ecf1', '#ffffff', '#d8dde6', '#2f52e0', '#f2789f', '#ebaa00', '#151922', '#e3e7ee'];
+      return '<svg x="' + x + '" width="' + w + '" height="96" viewBox="' + x + ' 0 ' + w + ' 96"><rect width="160" height="96" fill="' + c[1] + '"/><rect width="58" height="96" fill="' + c[0] + '"/><rect x="12" y="14" width="15" height="70" rx="2" fill="' + c[2] + '"/><rect x="31" y="26" width="15" height="58" rx="2" fill="' + c[2] + '"/>' +
+        [12, 31].map(q => '<rect x="' + q + '" y="54" width="15" height="30" fill="' + c[3] + '"/><rect x="' + q + '" y="46" width="15" height="7" fill="' + c[4] + '"/><rect x="' + q + '" y="34" width="15" height="11" fill="' + c[5] + '"/>').join('') +
+        '<rect x="70" y="16" width="52" height="9" fill="' + c[6] + '"/><rect x="70" y="38" width="78" height="8" rx="2" fill="' + c[7] + '"/><rect x="70" y="52" width="78" height="8" rx="2" fill="' + c[7] + '"/><rect x="70" y="66" width="60" height="8" rx="2" fill="' + c[7] + '"/></svg>'; };
+    return '<svg viewBox="0 0 160 96" aria-hidden="true">' + (id === 'auto' ? half(false, 0, 80) + half(true, 80, 80) : half(id === 'night', 0, 160)) + '</svg>';
+  }
+  async function loadApp() {
+    try { [SETTINGS, KEYS] = await Promise.all([api('/api/settings'), api('/api/api-keys')]); } catch (_) { return; }
+    renderApp(); renderKeys();
+    if (!$('ak-key').value) newKey();
+  }
+  async function newKey() { const r = await api('/api/api-keys/generate', 'POST'); if (r.ok) $('ak-key').value = r.key; }
+  const setInp = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v ?? ''; };
+  function renderApp() {
+    const s = SETTINGS; if (!s) return;
+    for (const r of $$('#looks input')) r.checked = r.value === look;
+    $('dirs').innerHTML = (s.scan_dirs || []).map((d, i) => '<li><span class="grow mono" title="' + esc(d) + '">' + esc(d) + '</span><button type="button" class="link" data-rmdir="' + i + '" aria-label="Remove ' + esc(d) + '">Remove</button></li>').join('') || '<li class="empty">No folders yet. Add the one that holds your .gguf files.</li>';
+    const n = k => (MODELS[k] || []).length;
+    setText($('dir-count'), num(n('models')) + ' models, ' + n('drafters') + ' drafters, ' + n('mmprojs') + ' vision files, ' + n('vocabs') + ' draft vocabularies, ' + n('loras') + ' LoRA adapters');
+    $('upd-auto').checked = !!s.auto_check_updates; setInp('upd-repo', s.update_repo);
+    setText($('rs-status'), s.rocm_available ? 'ROCm is installed and working.' : s.rocm_error || 'ROCm was not found.');
+    setText($('rs-dir'), s.rocm_available ? s.rocm_detected_dir : ''); setInp('rs-path', s.rocm_dir);
+    $('set-hot').checked = !!s.enable_hot_reload; $('memd').hidden = !(STATE && STATE.platform === 'linux');
+    $('set-memd').checked = !!s.use_memd; setInp('set-sock', s.memd_socket);
+    setText($('config-path'), s.config_dir ? 'Settings are stored in ' + s.config_dir : '');
+  }
+  const isLocal = h => /^(127\.|localhost$|::1$|\[::1\]$|$)/i.test(String(h || '').trim());
+  function renderNet() {
+    const c = STATE.config, host = String(c.host || '').trim(), open = !isLocal(host), all = host === '0.0.0.0' || host === '::' || host === '[::]';
+    $('net-lan').checked = open;
+    setText($('net-who'), !open ? 'Only this PC can connect, at 127.0.0.1:' + c.port + '.'
+      : all ? 'Other devices connect to this PC’s IP address on port ' + c.port + '.' + (STATE.platform === 'windows' ? ' Windows may ask once whether to let it through the firewall.' : '')
+      : 'Listening on ' + host + ' only, as set under Tuning.');
+    $('net-warn').hidden = !open || !!(STATE.api_keys && STATE.api_keys.auth_active);
+  }
+  function renderKeys() {
+    const a = KEYS, ks = a.keys || [];
+    $('ak-require').checked = !!a.require_auth;
+    setText($('ak-status'), a.auth_active ? 'On. Only apps with one of the ' + a.active_count + ' active ' + (a.active_count === 1 ? 'key' : 'keys') + ' can connect.' : a.require_auth ? 'On, but no key is active, so anyone who can reach the server can still use it.' : 'Off. Anyone who can reach the server can use it.');
+    setText($('ak-count'), ks.length ? ks.length + (ks.length === 1 ? ' key' : ' keys') : 'No keys yet');
+    $('ak-list').innerHTML = ks.map(k => '<li class="' + (k.enabled ? '' : 'off') + '" data-id="' + esc(k.id) + '">' + (editKey === k.id
+      ? '<form class="ren"><input type="text" class="txt" maxlength="120" value="' + esc(k.name) + '" aria-label="New name"><button type="submit" class="btn solid">Save</button><button type="button" class="btn" data-ka="cancel">Cancel</button></form>'
+      : '<span class="kn" title="' + esc(k.name) + '">' + esc(k.name) + '</span><span class="kacts"><button type="button" class="link" data-ka="copy">Copy</button><button type="button" class="link" data-ka="rename">Rename</button><button type="button" class="link" data-ka="delete">Delete</button><label class="sw"><input type="checkbox" data-ka="toggle"' + (k.enabled ? ' checked' : '') + ' aria-label="' + esc(k.name) + ' can connect"></label></span>') +
+      '<span class="kv">' + esc($('ak-show').checked ? k.key : k.masked_key) + '<span>' + (k.enabled ? '' : ', turned off') + (k.created_at ? ', added ' + esc(String(k.created_at).slice(0, 10)) : '') + '</span></span></li>').join('');
+    if (editKey) { const i = $('ak-list').querySelector('.ren input'); if (i) { i.focus(); i.select(); } }
+  }
+  function tookKeys(r, msg) {
+    if (!r.ok) { toast(r.error || 'That did not work.', true); return false; }
+    if (r.api_keys) KEYS = r.api_keys;
+    if (r.state) { STATE = r.state; render(); }
+    renderKeys(); if (msg) toast(msg); return true;
+  }
+  async function saveSettings(p, msg) {
+    const r = await api('/api/settings', 'POST', p);
+    if (r.ok === false) {
+      toast(r.error || 'That setting could not be saved.', true);
+      if (view === 'app') renderApp();
+      return r;
+    }
+    if (r.settings) SETTINGS = r.settings;
+    if (r.state) STATE = r.state;
+    render(); if (view === 'app') renderApp(); if (msg) toast(msg);
+    return r;
+  }
+
+  /* ================================================================ Actions */
+  async function start() {
+    if (trans) return;
+    trans = 'starting'; renderHero(); renderMemory();
+    try { const r = await api('/api/server/start', 'POST'); if (!r.ok) toast(r.error || 'The server did not start.', true); } catch (_) { toast('The server did not start.', true); }
+    trans = ''; await refresh(); pollTelemetry();
+  }
+  async function stop() {
+    if (trans) return;
+    trans = 'stopping'; renderHero(); renderPending();
+    try { const r = await api('/api/server/stop', 'POST'); if (!r.ok) toast(r.error || 'The server did not stop.', true); } catch (_) { toast('The server did not stop.', true); }
+    trans = ''; await refresh(); pollTelemetry();
+    if (!$('btn-start').hidden && document.activeElement === document.body) $('btn-start').focus({ preventScroll: true });
+  }
+  async function apply() {
+    const how = $('btn-apply').dataset.how;
+    $('btn-apply').disabled = $('btn-discard').disabled = true;
+    if (how === 'hot') {
+      let r = {};
+      try { r = await api('/api/server/hot-reload', 'POST', { clear_kv: false, clear_prompt_cache: false }); } catch (_) {}
+      toast(r.ok ? 'Applied to the running server' + (r.elapsed_ms >= 1 ? ' in ' + r.elapsed_ms.toFixed(0) + ' ms.' : '.') : r.error || 'The change could not be applied.', !r.ok);
     } else {
-      stTag.className = 'tag';
-      stTag.textContent = 'Open Access (Auth Off)';
+      trans = 'restarting'; renderHero(); renderPending(); draw();
+      try { const r = await api('/api/server/restart', 'POST'); if (!r.ok) toast(r.error || 'The restart failed.', true); } catch (_) { toast('The restart failed.', true); }
+      trans = '';
     }
-
-    const liveSync = !!(STATE && STATE.server_running);
-    const liveTag = $('ak-restart-tag');
-    if (liveTag) {
-      liveTag.hidden = !liveSync;
-      liveTag.textContent = '⚡ Live Sync';
-      liveTag.title = 'Changes to API keys take effect immediately without restarting the server';
-    }
-
-    const keys = ak.keys || [];
-    $('ak-count-tag').textContent = keys.length + (keys.length === 1 ? ' key' : ' keys');
-    const showFull = $('ak-show-keys').checked;
-    const tbody = $('ak-tbody');
-
-    if (keys.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" class="ak-empty">No API keys yet. Add a named key above to protect your server.</td></tr>';
-      return;
-    }
-
-    tbody.innerHTML = keys.map(k => {
-      const isEditing = editingKeyId === k.id;
-      const nameCell = isEditing
-        ? '<div class="ak-rename-wrap">' +
-            '<input type="text" class="ak-rename-input" data-ak-rename-input="' + esc(k.id) + '" maxlength="120" value="' + esc(k.name) + '" aria-label="Friendly name">' +
-            '<button type="button" class="sm primary" data-ak-rename-save="' + esc(k.id) + '">Save</button>' +
-            '<button type="button" class="sm" data-ak-rename-cancel="1">Cancel</button>' +
-          '</div>'
-        : '<span class="ak-name-cell" title="' + esc(k.name) + '">' + esc(k.name) + '</span>';
-
-      const keyDisp = showFull ? k.key : k.masked_key;
-      const statusHtml = k.enabled
-        ? '<span class="tag dec">Active</span>'
-        : '<span class="tag">Disabled</span>';
-
-      return '<tr class="' + (k.enabled ? '' : 'ak-disabled') + '">' +
-        '<td>' + nameCell + '</td>' +
-        '<td><button type="button" class="ak-key-btn" data-ak-copy="' + esc(k.id) + '" title="Click to copy full API key">' + esc(keyDisp) + '</button></td>' +
-        '<td>' + statusHtml + '</td>' +
-        '<td style="color:var(--mute);font-size:11.5px">' + esc(k.created_at || '—') + '</td>' +
-        '<td><div class="ak-actions">' +
-          '<button type="button" class="sm" data-ak-copy="' + esc(k.id) + '">Copy</button>' +
-          '<button type="button" class="sm" data-ak-rename="' + esc(k.id) + '"' + (isEditing ? ' disabled' : '') + '>Rename</button>' +
-          '<button type="button" class="sm" data-ak-toggle="' + esc(k.id) + '">' + (k.enabled ? 'Disable' : 'Enable') + '</button>' +
-          '<button type="button" class="sm danger" data-ak-delete="' + esc(k.id) + '">Delete</button>' +
-        '</div></td>' +
-      '</tr>';
-    }).join('');
-
-    if (editingKeyId) {
-      const inp = tbody.querySelector('.ak-rename-input');
-      if (inp) { inp.focus(); inp.select(); }
-    }
+    $('btn-apply').disabled = false;
+    await refresh(); pollTelemetry();
+  }
+  const ACT = {
+    'rocm-download': async () => { const r = await api('/api/rocm/download', 'POST', {}); toast(r.ok ? 'Downloading ROCm 10.2.' : r.error || 'The download could not start.', !r.ok); pollUpdate(); },
+    'rocm-folder': async () => { const d = await api('/api/dialog/folder', 'POST', { title: 'Select AMD ROCm Folder' }); if (d.ok && d.path) useRocm(d.path); },
+    'rocm-recheck': async () => { const r = await api('/api/rocm/recheck', 'POST'); await refresh(); if (view === 'app') loadApp(); toast(r.ok ? 'ROCm found.' : r.rocm_error || 'ROCm is still missing.', !r.ok); },
+    'rocm-guide': () => api('/api/open-url', 'POST', { url: 'https://rocm.docs.amd.com/projects/install-on-' + (STATE && STATE.platform === 'linux' ? 'linux' : 'windows') + '/en/latest/' }),
+    'rescan': rescan,
+    'browse-model': () => browse('model'),
+    'open-folders': () => { setView('app'); showPane('folders'); },
+    'open-keys': () => { showPane('keys'); renderKeys(); $('ak-require').focus(); },
+    'reset-sampling': () => { patch(Object.fromEntries(Object.keys(FIELDS).filter(k => FIELDS[k].samp).map(k => [k, ''])), { recompute: false }); toast('Sampling is back to the model’s defaults.'); },
+    'copy-cli': async () => { const r = await api('/api/copy-cli', 'POST'); copy(r.cli); toast('Command copied.'); }
+  };
+  async function useRocm(dir) {
+    const r = await api('/api/rocm/set', 'POST', { dir });
+    await refresh(); if (view === 'app') loadApp();
+    toast(r.ok ? 'ROCm found. You can start the server.' : r.rocm_error || 'ROCm is not in that folder.', !r.ok);
+  }
+  function showPane(id) {
+    for (const b of $$('#app-index button')) b.setAttribute('aria-current', String(b.dataset.sec === id));
+    for (const p of $$('[data-pane]')) p.hidden = p.dataset.pane !== id;
+    $('views').scrollTop = 0;
   }
 
-  async function refreshGeneratedApiKey() {
-    try {
-      const r = await api('/api/api-keys/generate', 'POST');
-      if (r.ok && r.key) $('ak-new-key').value = r.key;
-    } catch (_) {}
-  }
-
-  async function copyApiKeyById(id) {
-    const r = await api('/api/api-keys/copy', 'POST', { id });
-    if (!r.ok) {
-      showToast(r.error || 'Failed to copy API key', true);
-      return;
-    }
-    if (navigator.clipboard && r.key) {
-      navigator.clipboard.writeText(r.key).catch(() => {});
-    }
-    showToast('Copied API key for "' + r.name + '"');
-  }
-
-  function initDialogLightDismissFallback() {
-    if ('closedBy' in HTMLDialogElement.prototype) return;
-    const outside = (e, dialog) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', e => { pressedOutside = outside(e, dialog); });
-      dialog.addEventListener('pointerup', e => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
-    }
-  }
-
-  /* ---- Wire All Event Listeners ---- */
-  function bindEvents() {
-    $('btn-start-stop').addEventListener('click', async () => {
-      if (serverTransition) return;
-      const rocmOk = !!(STATE && STATE.rocm && STATE.rocm.available);
-      if (STATE && STATE.server_running) {
-        serverTransition = 'stopping';
-        updateStartStopButton(true, rocmOk);
-        $('status-pill').className = 'pill Loading';
-        $('status-text').textContent = 'Stopping…';
-        $('btn-open-webui').disabled = true;
-        try {
-          const r = await api('/api/server/stop', 'POST');
-          if (!r.ok) showToast(r.error || 'Stop failed', true);
-        } catch (_) {
-          showToast('Stop request failed', true);
-        } finally {
-          serverTransition = '';
-        }
-      } else {
-        serverTransition = 'starting';
-        updateStartStopButton(false, rocmOk);
-        try {
-          const r = await api('/api/server/start', 'POST');
-          if (!r.ok) showToast(r.error || 'Start failed', true);
-        } catch (_) {
-          showToast('Start request failed', true);
-        } finally {
-          serverTransition = '';
-        }
-      }
-      try {
-        STATE = await api('/api/state');
-        renderState();
-      } catch (_) {}
+  function bind() {
+    document.addEventListener('click', e => {
+      const t = e.target.closest('button'); if (!t) { const blk = e.target.closest('.blk'); if (blk && blk.dataset.b) goPart(blk.dataset.b); return; }
+      if (t.dataset.view) setView(t.dataset.view);
+      else if (t.dataset.fix) { const f = JSON.parse(t.dataset.fix); if (f === 'model') { setView('overview'); const b = document.querySelector('#setup-rows [data-pick="model"]'); b.scrollIntoView({ block: 'nearest' }); requestAnimationFrame(() => openPicker(b)); } else if (f === 'rescan') rescan(); else patch(f); }
+      else if (t.dataset.pick) { if (popFrom === t) closePop(true); else openPicker(t); }
+      else if (t.dataset.act) ACT[t.dataset.act]();
+      else if (t.dataset.goto) goPart(t.dataset.goto);
+      else if (t.dataset.first) patch({ model_path: t.dataset.first }).then(() => { $('views').scrollTop = 0; if (!$('btn-start').hidden) $('btn-start').focus({ preventScroll: true }); });
     });
+    const goPart = p => { const m = { weights: 'model', pool: caps().expert_count > 0 ? 'experts' : 'drafter', context: 'context', work: 'workspace', rest: 'workspace', vision: 'vision', lora: 'loras' }[p]; if (m) goSection(m); };
+    /* pointing at a setting lights up the part of the stack it changes */
+    const hot = e => { const p = e.target.closest && e.target.closest('[data-part]'), v = p ? p.dataset.part : ''; const el = $('towers'); if (v && el.querySelector('.blk.' + partCls(v)) && (view !== 'tuning' || !p.matches('section'))) el.dataset.hot = v; else delete el.dataset.hot; };
+    document.addEventListener('pointerover', hot);
+    document.addEventListener('pointerover', e => aimTip(e.target.closest ? e.target.closest('[data-help]') || (slim ? e.target.closest('.towers, .ram') : null) : null, 280));
+    document.documentElement.addEventListener('pointerleave', hideTip);
+    document.addEventListener('pointerdown', () => { tip.tab = false; hideTip(); });
+    document.addEventListener('keydown', e => { tip.tab = e.key === 'Tab'; if (e.key !== 'Tab') hideTip(); }, true);
+    document.addEventListener('focusin', e => { const r = tip.tab && e.target.closest('.row'); aimTip(r ? (e.target.closest('.pair') || r).querySelector('[data-help]') || r.querySelector('[data-help]') : null, 500); if (r) e.target.setAttribute('aria-describedby', 'tip'); });
+    document.addEventListener('focusout', e => { if (e.target.getAttribute && e.target.getAttribute('aria-describedby') === 'tip') e.target.removeAttribute('aria-describedby'); });
+    document.addEventListener('pointerleave', () => { delete $('towers').dataset.hot; });
 
-    $('btn-hot-reload').addEventListener('click', async () => {
-      $('btn-hot-reload').disabled = true;
-      const r = await api('/api/server/hot-reload', 'POST', { clear_kv: false, clear_prompt_cache: false });
-      $('btn-hot-reload').disabled = false;
-      if (r.ok) showToast('⚡ Hot reloaded live in ' + (r.elapsed_ms || 0).toFixed(1) + ' ms!');
-      else showToast(r.error || 'Hot reload failed', true);
-      STATE = await api('/api/state');
-      renderState();
-    });
-
-    $('btn-apply-restart').addEventListener('click', async () => {
-      const eng = (STATE && STATE.effective_engine === 'valinor-native') ? 'valinor-server (Native)' : 'llama-server';
-      showToast('Restarting ' + eng + ' with updated settings…');
-      const r = await api('/api/server/restart', 'POST');
-      if (!r.ok) showToast(r.error || 'Restart failed', true);
-      STATE = await api('/api/state');
-      renderState();
-    });
-
-    $('btn-open-webui').addEventListener('click', async () => {
-      const c = STATE.config;
-      const h = (c.host === '0.0.0.0' || c.host === '::') ? '127.0.0.1' : (c.host || '127.0.0.1');
-      const rawUrl = STATE.listening_url || ('http://' + h + ':' + c.port + '/');
-      const url = normalizeLoopbackUrl(rawUrl);
-      await api('/api/open-url', 'POST', { url });
-    });
-
-    // API Keys Tab inside Settings Modal + Delete Confirmation <dialog>
-    const delDialog = $('modal-confirm-delete-key');
-
-    $('ak-require-auth').addEventListener('change', async e => {
-      const r = await api('/api/api-keys/settings', 'POST', { require_auth: e.target.checked });
-      if (r.api_keys) API_KEYS = r.api_keys;
-      if (r.state) { STATE = r.state; renderState(); }
-      renderApiKeysModal();
-      const suffix = (STATE && STATE.server_running) ? ' — applied live' : '';
-      showToast((e.target.checked ? 'API key auth enabled' : 'API key auth disabled') + suffix, !r.ok);
-    });
-
-    $('ak-show-keys').addEventListener('change', () => renderApiKeysModal());
-    $('ak-btn-generate').addEventListener('click', async () => {
-      await refreshGeneratedApiKey();
-      showToast('Generated a new random API key');
-    });
-
-    $('ak-add-form').addEventListener('submit', async e => {
-      e.preventDefault();
-      const name = $('ak-new-name').value.trim();
-      const key  = $('ak-new-key').value.trim();
-      const r = await api('/api/api-keys/add', 'POST', { name, key });
-      if (!r.ok) {
-        showToast(r.error || 'Could not add API key', true);
-        if (!name) $('ak-new-name').focus();
-        else $('ak-new-key').focus();
-        return;
-      }
-      API_KEYS = r.api_keys;
-      if (r.state) { STATE = r.state; renderState(); }
-      renderApiKeysModal();
-      if (r.entry && r.entry.id) {
-        await copyApiKeyById(r.entry.id);
-      }
-      $('ak-new-name').value = '';
-      await refreshGeneratedApiKey();
-      $('ak-new-name').focus();
-      const suffix = (STATE && STATE.server_running) ? ' (active immediately)' : '';
-      showToast('Added "' + name + '" & copied key to clipboard' + suffix);
-    });
-
-    const saveInlineRename = async (id, inputEl) => {
-      const nextName = inputEl.value.trim();
-      const r = await api('/api/api-keys/update', 'POST', { id, name: nextName });
-      if (!r.ok) {
-        showToast(r.error || 'Rename failed', true);
-        inputEl.focus();
-        return;
-      }
-      editingKeyId = null;
-      API_KEYS = r.api_keys;
-      if (r.state) { STATE = r.state; renderState(); }
-      renderApiKeysModal();
-      showToast('Renamed API key to "' + nextName + '"');
-    };
-
-    $('ak-tbody').addEventListener('click', async e => {
-      const copyBtn = e.target.closest('[data-ak-copy]');
-      if (copyBtn) { await copyApiKeyById(copyBtn.dataset.akCopy); return; }
-
-      const renBtn = e.target.closest('[data-ak-rename]');
-      if (renBtn) {
-        editingKeyId = renBtn.dataset.akRename;
-        renderApiKeysModal();
-        return;
-      }
-
-      const saveBtn = e.target.closest('[data-ak-rename-save]');
-      if (saveBtn) {
-        const id = saveBtn.dataset.akRenameSave;
-        const inp = $('ak-tbody').querySelector('[data-ak-rename-input="' + CSS.escape(id) + '"]');
-        if (inp) await saveInlineRename(id, inp);
-        return;
-      }
-
-      if (e.target.closest('[data-ak-rename-cancel]')) {
-        editingKeyId = null;
-        renderApiKeysModal();
-        return;
-      }
-
-      const togBtn = e.target.closest('[data-ak-toggle]');
-      if (togBtn) {
-        const id = togBtn.dataset.akToggle;
-        const cur = (API_KEYS.keys || []).find(x => x.id === id);
-        if (!cur) return;
-        const r = await api('/api/api-keys/update', 'POST', { id, enabled: !cur.enabled });
-        if (!r.ok) { showToast(r.error || 'Update failed', true); return; }
-        API_KEYS = r.api_keys;
-        if (r.state) { STATE = r.state; renderState(); }
-        renderApiKeysModal();
-        const suffix = (STATE && STATE.server_running) ? ' — applied live' : '';
-        showToast((cur.enabled ? 'Disabled' : 'Enabled') + ' key for "' + cur.name + '"' + suffix);
-        return;
-      }
-
-      const delBtn = e.target.closest('[data-ak-delete]');
-      if (delBtn) {
-        const id = delBtn.dataset.akDelete;
-        const cur = (API_KEYS.keys || []).find(x => x.id === id);
-        if (!cur) return;
-        pendingDeleteKey = cur;
-        $('confirm-del-key-msg').textContent =
-          'Delete API key for "' + cur.name + '"? Clients using this key will immediately lose access.';
-        delDialog.showModal();
-      }
-    });
-
-    $('ak-tbody').addEventListener('keydown', async e => {
-      const inp = e.target.closest('.ak-rename-input');
-      if (!inp) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        await saveInlineRename(inp.dataset.akRenameInput, inp);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        editingKeyId = null;
-        renderApiKeysModal();
-      }
-    });
-
-    delDialog.addEventListener('close', async () => {
-      const choice = delDialog.returnValue;
-      delDialog.returnValue = '';
-      const target = pendingDeleteKey;
-      pendingDeleteKey = null;
-      if (choice !== 'delete' || !target) return;
-      const r = await api('/api/api-keys/delete', 'POST', { id: target.id });
-      if (!r.ok) { showToast(r.error || 'Delete failed', true); return; }
-      if (editingKeyId === target.id) editingKeyId = null;
-      API_KEYS = r.api_keys;
-      if (r.state) { STATE = r.state; renderState(); }
-      renderApiKeysModal();
-      const suffix = (STATE && STATE.server_running) ? ' — revoked immediately' : '';
-      showToast('Deleted key for "' + target.name + '"' + suffix);
-    });
-
-    // Profiles
-    $('prof-select').addEventListener('change', async () => {
-      const name = $('prof-select').value;
-      if (!name) return;
-      const r = await api('/api/profiles/load', 'POST', { name });
-      if (r.models) MODELS = r.models;
-      if (r.ok && r.state) { STATE = r.state; renderState(); showToast('Loaded profile: ' + name); }
-    });
-    $('btn-prof-save').addEventListener('click', async () => {
-      const name = $('prof-name').value.trim() || $('prof-select').value;
-      if (!name) { showToast('Enter a profile name first.', true); return; }
-      const r = await api('/api/profiles/save', 'POST', { name });
-      if (r.ok) { STATE = await api('/api/state'); renderState(); showToast('Saved profile: ' + name); }
-      else showToast(r.error || 'Save failed', true);
-    });
-    $('btn-prof-del').addEventListener('click', async () => {
-      const name = STATE.active_profile || $('prof-select').value;
-      if (!name) return;
-      const r = await api('/api/profiles/delete', 'POST', { name });
-      if (r.ok) { STATE = await api('/api/state'); renderState(); showToast('Deleted profile: ' + name); }
-    });
-    $('btn-reset-safe').addEventListener('click', async () => {
-      const r = await api('/api/reset-defaults', 'POST');
-      if (r.state) { STATE = r.state; renderState(); showToast('Reset to hardware-safe Autopilot defaults'); }
-    });
-
-    // Local File Dropdowns, Browse, Clear, Rescan
-    $('sel-model').addEventListener('change',  e => patchConfig({ model_path: e.target.value }));
-    $('sel-draft').addEventListener('change',  e => patchConfig({ draft_path: e.target.value }));
-    $('sel-vocab').addEventListener('change',  e => patchConfig({ vocab_path: e.target.value }));
-    $('sel-mmproj').addEventListener('change', e => patchConfig({ mmproj_path: e.target.value }));
-    $('btn-rescan').addEventListener('click', async () => {
-      const r = await api('/api/models/rescan', 'POST');
-      if (r.models) { MODELS = r.models; renderLocalModels(); showToast('Rescanned local model folders'); }
-    });
-
-    document.querySelectorAll('[data-browse]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const field = btn.dataset.browse;
-        const filter = btn.dataset.filter || 'gguf';
-        const r = await api('/api/dialog/file', 'POST', { title: 'Select ' + field, filter });
-        if (r.ok && r.path) {
-          patchConfig({ [field]: r.path });
-          MODELS = await api('/api/models');
-          renderLocalModels();
-        } else if (!r.has_gui) {
-          showToast('No local GUI display for file dialog — add scan folders in Settings.', true);
-        }
-      });
-    });
-    document.querySelectorAll('[data-clear]').forEach(btn => {
-      btn.addEventListener('click', () => patchConfig({ [btn.dataset.clear]: '' }));
-    });
-
-    // Core Config inputs
-    $('cfg-autopilot').addEventListener('change', e => patchConfig({ autopilot: e.target.checked }, { overwrite_safe: e.target.checked }));
-    $('cfg-ple-ram').addEventListener('change',   e => patchConfig({ ple_ram: Number(e.target.value) }));
-    const bindFreeNumericField = (id, key, parseFn, getFallback) => {
-      const el = $(id);
-      if (!el) return;
-      let inFlightVal = null;
-      const commit = () => {
-        const fb = getFallback();
-        const parsed = parseFn(el.value, fb);
-        el.value = String(parsed);
-        const cur = (inFlightVal !== null) ? inFlightVal : (STATE && STATE.config ? STATE.config[key] : null);
-        if (cur !== parsed) {
-          inFlightVal = parsed;
-          Promise.resolve(patchConfig({ [key]: parsed })).finally(() => {
-            if (inFlightVal === parsed) inFlightVal = null;
-          });
-        }
-      };
-      el.addEventListener('change', commit);
-      el.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !e.isComposing) {
-          e.preventDefault();
-          commit();
-          el.blur();
-        }
-      });
-    };
-    bindFreeNumericField('cfg-ctx',        'n_ctx',          parseCtxInput, () => (STATE && STATE.config && STATE.config.n_ctx) || 65536);
-    bindFreeNumericField('cfg-cache-disk', 'cache_disk_mib', parseMibInput, () => (STATE && STATE.config && STATE.config.cache_disk_mib) ?? 16384);
-    bindFreeNumericField('cfg-cache-ram',  'cache_ram',      parseMibInput, () => (STATE && STATE.config && STATE.config.cache_ram) ?? 0);
-    $('cfg-kv-k').addEventListener('change',       e => patchConfig({ kv_type_k: e.target.value }));
-    $('cfg-kv-v').addEventListener('change',       e => patchConfig({ kv_type_v: e.target.value }));
-    $('cfg-topology').addEventListener('change',  e => patchConfig({ topology: Number(e.target.value) }));
-    if ($('req-pager-nav')) {
-      $('req-pager-nav').addEventListener('click', e => {
-        const btn = e.target.closest('button[data-req-page]');
-        if (!btn || btn.disabled) return;
-        reqPage = Number(btn.dataset.reqPage) || 1;
-        renderRecentRequests();
-      });
-    }
-    $('cfg-draft-nmax').addEventListener('change',e => patchConfig({ draft_nmax: e.target.value }));
-    $('cfg-host').addEventListener('change',      e => patchConfig({ host: e.target.value.trim() }, { recompute: false }));
-    $('cfg-port').addEventListener('change',      e => patchConfig({ port: Number(e.target.value) || 18480 }, { recompute: false }));
-
-    // Thinking & Reasoning inputs
-    $('cfg-reasoning').addEventListener('change',          e => patchConfig({ reasoning: e.target.value }, { recompute: false }));
-    $('cfg-reasoning-effort').addEventListener('change',   e => patchConfig({ reasoning_effort: e.target.value }, { recompute: false }));
-    $('cfg-reasoning-budget').addEventListener('change',   e => patchConfig({ reasoning_budget: Number(e.target.value) }, { recompute: false }));
-    $('cfg-reasoning-preserve').addEventListener('change', e => patchConfig({ reasoning_preserve: e.target.value }, { recompute: false }));
-
-    // Advanced Model Configuration Modal & Tabs
-    $('btn-open-advanced').addEventListener('click', () => {
-      refreshCliPreview();
-      $('modal-advanced').classList.add('open');
-    });
-    $('adv-tabs').addEventListener('click', e => {
-      const btn = e.target.closest('[data-atab]');
-      if (!btn) return;
-      $('adv-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.atab-pane').forEach(p => p.hidden = p.id !== 'atab-' + btn.dataset.atab);
-      if (btn.dataset.atab === 'cli') refreshCliPreview();
-    });
-
-    $('cfg-batch').addEventListener('change',          e => patchConfig({ n_batch: Number(e.target.value) }));
-    $('cfg-ubatch').addEventListener('change',         e => patchConfig({ n_ubatch: Number(e.target.value) }));
-    $('cfg-ngl').addEventListener('change',            e => patchConfig({ n_gpu_layers: Number(e.target.value) }));
-    $('cfg-fa').addEventListener('change',             e => patchConfig({ flash_attn: e.target.value }));
-    $('cfg-parallel').addEventListener('change',       e => patchConfig({ parallel: Number(e.target.value) }));
-    $('cfg-threads').addEventListener('change',        e => patchConfig({ threads: Number(e.target.value) || 0 }, { recompute: false }));
-    $('cfg-kv-host-sparse').addEventListener('change', e => patchConfig({ kv_host_sparse: e.target.value }));
-    $('cfg-ubatch-fit-nkv').addEventListener('change', e => patchConfig({ ubatch_fit_nkv: e.target.value }));
-    $('cfg-spec-evict').addEventListener('change',     e => patchConfig({ spec_prefill_evict: Number(e.target.value) }));
-    $('cfg-spec-skip-taps').addEventListener('change', e => patchConfig({ spec_skip_taps: e.target.value }));
-    $('cfg-mmproj-lazy').addEventListener('change',    e => patchConfig({ mmproj_lazy_gpu: e.target.value }));
-    $('cfg-moe-cache').addEventListener('change',      e => patchConfig({ moe_cache: e.target.value }));
-    $('cfg-moe-tail-skip').addEventListener('change',  e => patchConfig({ moe_tail_skip: Number(e.target.value) }));
-    $('cfg-cpu-moe').addEventListener('change',        e => patchConfig({ cpu_moe: e.target.value }));
-    $('cfg-deadline').addEventListener('change',       e => patchConfig({ decode_deadline_ms: Number(e.target.value) }, { recompute: false }));
-    if ($('cfg-loop-adapter'))    $('cfg-loop-adapter').addEventListener('change',    e => patchConfig({ loop_adapter_path: e.target.value.trim() }, { recompute: false }));
-    if ($('cfg-loop-count'))      $('cfg-loop-count').addEventListener('change',      e => patchConfig({ loop_count: Math.max(0, Number(e.target.value) || 0) }, { recompute: false }));
-    if ($('cfg-loop-start'))      $('cfg-loop-start').addEventListener('change',      e => patchConfig({ loop_start: Number(e.target.value) }, { recompute: false }));
-    if ($('cfg-loop-end'))        $('cfg-loop-end').addEventListener('change',        e => patchConfig({ loop_end: Number(e.target.value) }, { recompute: false }));
-    if ($('cfg-loop-kv-mode'))    $('cfg-loop-kv-mode').addEventListener('change',    e => patchConfig({ loop_kv_mode: e.target.value }, { recompute: false }));
-    if ($('cfg-idle-unload-sec')) $('cfg-idle-unload-sec').addEventListener('change', e => patchConfig({ idle_unload_sec: Math.max(0, Number(e.target.value) || 0) }, { recompute: false }));
-    $('cfg-mlock').addEventListener('change',          e => patchConfig({ mlock: e.target.checked }, { recompute: false }));
-    $('cfg-no-mmap').addEventListener('change',        e => patchConfig({ no_mmap: e.target.checked }, { recompute: false }));
-
-    const bindSamp = (id, key) => {
-      $(id).addEventListener('change', e => patchConfig({ [key]: e.target.value.trim() }, { recompute: false }));
-    };
-    bindSamp('cfg-samp-temp',              'samp_temp');
-    bindSamp('cfg-samp-top-p',             'samp_top_p');
-    bindSamp('cfg-samp-top-k',             'samp_top_k');
-    bindSamp('cfg-samp-min-p',             'samp_min_p');
-    bindSamp('cfg-samp-repeat-penalty',    'samp_repeat_penalty');
-    bindSamp('cfg-samp-repeat-last-n',     'samp_repeat_last_n');
-    bindSamp('cfg-samp-presence-penalty',  'samp_presence_penalty');
-    bindSamp('cfg-samp-frequency-penalty', 'samp_frequency_penalty');
-    bindSamp('cfg-samp-dry-multiplier',    'samp_dry_multiplier');
-    bindSamp('cfg-samp-xtc-probability',   'samp_xtc_probability');
-    bindSamp('cfg-samp-typical-p',         'samp_typical_p');
-    bindSamp('cfg-samp-seed',              'samp_seed');
-    $('btn-reset-sampling').addEventListener('click', () => {
-      patchConfig({
-        samp_temp: '', samp_top_p: '', samp_top_k: '', samp_min_p: '',
-        samp_repeat_penalty: '', samp_repeat_last_n: '', samp_presence_penalty: '',
-        samp_frequency_penalty: '', samp_dry_multiplier: '', samp_xtc_probability: '',
-        samp_typical_p: '', samp_seed: ''
-      }, { recompute: false });
-      showToast('Sampling defaults cleared (using engine defaults)');
-    });
-
-    $('cfg-env-graphs').addEventListener('change',     e => patchConfig({ env_disable_graphs: e.target.value }, { recompute: false }));
-    $('cfg-env-fusion').addEventListener('change',     e => patchConfig({ env_disable_fusion: e.target.value }, { recompute: false }));
-    $('cfg-env-dense-f16').addEventListener('change',  e => patchConfig({ env_dense_f16: e.target.value }, { recompute: false }));
-    $('cfg-env-wres').addEventListener('change',       e => patchConfig({ env_wres_fuse: e.target.value }, { recompute: false }));
-    $('cfg-env-moe-shadow').addEventListener('change', e => patchConfig({ env_moe_shadow_patch: e.target.value }, { recompute: false }));
-    $('cfg-extra-args').addEventListener('change',     e => patchConfig({ extra_args: e.target.value }, { recompute: false }));
-
-    const doCopyCli = async () => {
-      const r = await api('/api/copy-cli', 'POST');
-      if (navigator.clipboard && r.cli) navigator.clipboard.writeText(r.cli).catch(() => {});
-      showToast('Copied CLI command to clipboard');
-    };
-    $('btn-copy-cli').addEventListener('click', doCopyCli);
-
-    // Independent Collapsible Server Log Card
-    $('log-dock-toggle').addEventListener('click', () => {
-      const collapsed = $('log-dock').classList.toggle('collapsed');
-      api('/api/settings', 'POST', { log_collapsed: collapsed }).catch(() => {});
-    });
-    $('btn-log-clear').addEventListener('click', async () => {
-      await api('/api/logs/clear', 'POST');
-      $('log-pre').textContent = '';
-      totalLogLines = 0;
-      $('log-count').textContent = '0 lines';
-      $('log-preview').textContent = 'Log cleared.';
-    });
-    $('btn-log-copy').addEventListener('click', () => {
-      if (navigator.clipboard) navigator.clipboard.writeText($('log-pre').textContent).catch(() => {});
-      showToast('Copied server output log');
-    });
-
-    // Banners (Updates & ROCm)
-    $('btn-banner-dismiss').addEventListener('click', () => { bannerDismissed = true; $('banner-update').hidden = true; });
-    $('btn-banner-update').addEventListener('click', async () => {
-      const r = await api('/api/update/apply', 'POST');
-      if (!r.ok) showToast(r.error || 'Update failed', true);
-      else showToast('Downloading and applying update…');
-    });
-    $('btn-rocm-auto').addEventListener('click', async () => {
-      const r = await api('/api/rocm/download', 'POST', {});
-      showToast(r.ok ? ('Downloading AMD ROCm 10.2 (' + r.gpu_family + ')…') : (r.error || 'Download failed'), !r.ok);
-    });
-    $('btn-rocm-browse').addEventListener('click', async () => {
-      const d = await api('/api/dialog/folder', 'POST', { title: 'Select AMD ROCm Folder' });
-      if (d.ok && d.path) {
-        const r = await api('/api/rocm/set', 'POST', { dir: d.path });
-        STATE = await api('/api/state'); renderState();
-        showToast(r.ok ? 'ROCm runtime loaded!' : (r.rocm_error || 'ROCm not found in selected folder'), !r.ok);
-      }
-    });
-    $('btn-rocm-guide').addEventListener('click', () => {
-      const url = (STATE && STATE.platform === 'linux')
-        ? 'https://rocm.docs.amd.com/projects/install-on-linux/en/latest/'
-        : 'https://rocm.docs.amd.com/projects/install-on-windows/en/latest/';
-      api('/api/open-url', 'POST', { url });
-    });
-    $('btn-rocm-recheck').addEventListener('click', async () => {
-      const r = await api('/api/rocm/recheck', 'POST');
-      STATE = await api('/api/state'); renderState();
-      showToast(r.ok ? 'ROCm runtime detected!' : (r.rocm_error || 'Still not detected'), !r.ok);
-    });
-
-    // Modal Open / Close + Escape key
-    document.querySelectorAll('[data-close-modal]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.closeModal === 'modal-settings') editingKeyId = null;
-        $(btn.dataset.closeModal).classList.remove('open');
-      });
-    });
-    document.querySelectorAll('.modal-backdrop').forEach(bd => {
-      bd.addEventListener('click', e => {
-        if (e.target === bd) {
-          if (bd.id === 'modal-settings') editingKeyId = null;
-          bd.classList.remove('open');
-        }
-      });
-    });
+    document.addEventListener('change', e => { const n = e.target.closest('[data-k]'); if (n) commit(n, e.target.value); });
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape') {
-        if ($('modal-confirm-delete-key') && $('modal-confirm-delete-key').open) return;
-        if (editingKeyId) {
-          editingKeyId = null;
-          renderApiKeysModal();
-          return;
-        }
-        document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+      const n = e.target;
+      if (e.key === 'Enter' && n.matches && n.matches('input.txt[data-k]')) commit(n, n.value);
+      if (e.key !== 'Escape') return;
+      if (popFrom) { e.preventDefault(); return closePop(true); }
+      if ($('dlg-key').open) return;
+      if (editKey) { editKey = null; return renderKeys(); }
+      if (n.id === 'find' && n.value) { n.value = ''; return filterTuning(); }
+      if (n.matches && n.matches('input.txt[data-k]')) { n.value = shown(n.dataset.k, valueOf(n.dataset.k)); return n.blur(); }
+    });
+
+    /* dragging the context slider re-plans as you go, so the stack grows under your hand */
+    let ctxT = null;
+    document.addEventListener('input', e => {
+      const r = e.target;
+      if (r.id === 'find') return filterTuning();
+      if (!r.matches('[data-ctx]')) return;
+      ctxDrag = true; paintRange(r); $('towers').dataset.hot = 'context';
+      const v = ctxStops()[Number(r.value)];
+      for (const t of $$('[data-k="n_ctx"]')) t.value = num(v);
+      clearTimeout(ctxT); ctxT = setTimeout(() => { if (STATE.config.n_ctx !== v) patch({ n_ctx: v }); }, 110);
+    });
+    document.addEventListener('change', e => {
+      if (!e.target.matches('[data-ctx]')) return;
+      clearTimeout(ctxT); ctxDrag = false;
+      const v = ctxStops()[Number(e.target.value)];
+      if (STATE.config.n_ctx !== v) patch({ n_ctx: v }); else syncControls();
+    });
+
+    $('btn-mem').addEventListener('click', () => setSlim(!slim, true));
+    $('btn-lora-browse').addEventListener('click', browseLora);
+    $('lora-add-form').addEventListener('submit', e => {
+      e.preventDefault();
+      const inp = $('lora-manual-path'), v = inp.value.trim();
+      if (!v) return inp.focus();
+      inp.value = '';
+      addLora(v, loraScanned(v));
+    });
+    const mutateLora = (idx, fn) => {
+      const cur = (STATE.config.loras || []).map(x => ({ ...x }));
+      if (idx < 0 || idx >= cur.length) return;
+      fn(cur, idx);
+      commitLoras(cur);
+    };
+    let loraScaleT = null;
+    $('lora-list').addEventListener('click', e => {
+      const b = e.target.closest('[data-la="remove"]');
+      if (!b) return;
+      const idx = Number(b.closest('.lora-card').dataset.lidx);
+      mutateLora(idx, (cur, i) => cur.splice(i, 1));
+    });
+    $('lora-list').addEventListener('input', e => {
+      const t = e.target, act = t.dataset.la;
+      if (act !== 'scale-range') return;
+      loraDrag = true;
+      const card = t.closest('.lora-card'), idx = Number(card.dataset.lidx), v = Number(t.value);
+      t.parentNode.style.setProperty('--p', (clamp(v, 0, 2) / 2).toFixed(4));
+      const numIn = card.querySelector('[data-la="scale-num"]');
+      if (numIn) numIn.value = fmtScale(v);
+      clearTimeout(loraScaleT);
+      loraScaleT = setTimeout(() => { mutateLora(idx, (cur, i) => { cur[i].scale = v; }); }, 120);
+    });
+    $('lora-list').addEventListener('change', e => {
+      const t = e.target, act = t.dataset.la; if (!act) return;
+      const card = t.closest('.lora-card'), idx = Number(card.dataset.lidx);
+      if (act === 'enabled') mutateLora(idx, (cur, i) => { cur[i].enabled = t.checked; });
+      else if (act === 'default_on') mutateLora(idx, (cur, i) => { cur[i].default_on = t.checked; });
+      else if (act === 'id') mutateLora(idx, (cur, i) => { cur[i].id = cleanLoraUserId(t.value) || sanitizeLoraId(base(cur[i].path).replace(/\.gguf$/i, '')); t.value = cur[i].id; });
+      else if (act === 'scale-range') { clearTimeout(loraScaleT); loraDrag = false; const v = clamp(Number(t.value) || 0, 0, 2); mutateLora(idx, (cur, i) => { cur[i].scale = v; }); }
+      else if (act === 'scale-num') {
+        const raw = Number(t.value), v = isFinite(raw) ? clamp(raw, 0, 10) : 1.0;
+        t.value = fmtScale(v);
+        const rng = card.querySelector('[data-la="scale-range"]');
+        if (rng) { rng.value = clamp(v, 0, 2).toFixed(2); rng.parentNode.style.setProperty('--p', (clamp(v, 0, 2) / 2).toFixed(4)); }
+        mutateLora(idx, (cur, i) => { cur[i].scale = v; });
       }
     });
+    $('lora-list').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && e.target.matches('[data-la="id"], [data-la="scale-num"]')) { e.preventDefault(); e.target.blur(); }
+    });
+    $('btn-discard').addEventListener('click', discard);
+    $('btn-start').addEventListener('click', start); $('btn-stop').addEventListener('click', stop); $('btn-apply').addEventListener('click', apply);
+    $('btn-chat').addEventListener('click', () => api('/api/open-url', 'POST', { url: serverUrl() + '/' }));
+    $('btn-addr').addEventListener('click', () => { copy(serverUrl()); toast('Server address copied.'); });
+    $('btn-profile').addEventListener('click', e => { if (popFrom) closePop(true); else openProfiles(e.currentTarget); });
+    $('tune-index').addEventListener('click', e => { const b = e.target.closest('[data-sec]'); if (b) goSection(b.dataset.sec); });
+    $('app-index').addEventListener('click', e => { const b = e.target.closest('[data-sec]'); if (b) { editKey = null; showPane(b.dataset.sec); if (b.dataset.sec === 'keys') renderKeys(); } });
 
-    // Settings Modal & Tabs
-    $('btn-open-settings').addEventListener('click', async () => {
-      editingKeyId = null;
-      const [sets, keys] = await Promise.all([api('/api/settings'), api('/api/api-keys')]);
-      SETTINGS = sets;
-      API_KEYS = keys;
-      if (!$('ak-new-key').value.trim()) {
-        await refreshGeneratedApiKey();
-      }
-      renderSettingsModal();
-      renderApiKeysModal();
-      pollUpdateStatus();
-      $('modal-settings').classList.add('open');
-    });
-    $('settings-tabs').addEventListener('click', async e => {
-      const btn = e.target.closest('[data-stab]');
-      if (!btn) return;
-      editingKeyId = null;
-      $('settings-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.stab-pane').forEach(p => p.hidden = p.id !== 'stab-' + btn.dataset.stab);
-      if (btn.dataset.stab === 'apikeys') {
-        API_KEYS = await api('/api/api-keys');
-        if (!$('ak-new-key').value.trim()) {
-          await refreshGeneratedApiKey();
-        }
-        renderApiKeysModal();
-      }
-    });
+    $('btn-log-copy').addEventListener('click', () => { copy(LOGS.map(l => l.text).join('\n')); toast('Log copied.'); });
+    $('btn-log-clear').addEventListener('click', async () => { await api('/api/logs/clear', 'POST'); LOGS = []; $('log').textContent = ''; $('crash-tail').textContent = ''; setText($('log-count'), '0 lines'); });
+    $('log-follow').addEventListener('change', e => { if (e.target.checked) $('log').scrollTop = $('log').scrollHeight; });
 
-    // Settings actions
-    $('scan-dirs-list').addEventListener('click', async e => {
-      const btn = e.target.closest('[data-rm-scan]');
-      if (!btn || !SETTINGS) return;
-      const dirs = (SETTINGS.scan_dirs || []).filter((_, i) => i !== Number(btn.dataset.rmScan));
-      const r = await api('/api/settings', 'POST', { scan_dirs: dirs });
-      SETTINGS = r.settings; renderSettingsModal();
-      MODELS = await api('/api/models'); renderLocalModels();
-    });
-    $('btn-browse-scan-dir').addEventListener('click', async () => {
-      const d = await api('/api/dialog/folder', 'POST', { title: 'Add Local Model Folder' });
-      if (d.ok && d.path) $('new-scan-dir').value = d.path;
-    });
-    $('btn-add-scan-dir').addEventListener('click', async () => {
-      const val = $('new-scan-dir').value.trim();
-      if (!val || !SETTINGS) return;
-      const dirs = [...(SETTINGS.scan_dirs || []), val];
-      const r = await api('/api/settings', 'POST', { scan_dirs: dirs });
-      SETTINGS = r.settings; $('new-scan-dir').value = '';
-      renderSettingsModal();
-      MODELS = await api('/api/models'); renderLocalModels();
-      showToast('Added scan folder & rescanned');
-    });
-    $('btn-settings-rescan').addEventListener('click', async () => {
-      const r = await api('/api/models/rescan', 'POST');
-      if (r.models) { MODELS = r.models; renderLocalModels(); showToast('Rescanned local GGUFs'); }
-    });
+    const applyUpdate = async () => { const r = await api('/api/update/apply', 'POST'); if (!r.ok) toast(r.error || 'The update failed.', true); pollUpdate(); };
+    $('btn-n-update').addEventListener('click', applyUpdate); $('btn-upd-apply').addEventListener('click', applyUpdate);
+    $('btn-n-later').addEventListener('click', () => { later = true; $('n-update').hidden = true; });
+    $('btn-upd-check').addEventListener('click', async e => { const b = e.currentTarget; b.disabled = true; setText($('upd-status'), 'Checking GitHub…'); try { await api('/api/update/check', 'POST'); } catch (_) {} b.disabled = false; pollUpdate(); });
+    $('btn-upd-back').addEventListener('click', async () => { const r = await api('/api/update/rollback', 'POST'); toast(r.ok ? 'Rolling back and restarting.' : r.error || 'The rollback failed.', !r.ok); pollUpdate(); });
+    $('upd-auto').addEventListener('change', e => saveSettings({ auto_check_updates: e.target.checked }));
+    $('upd-repo').addEventListener('change', e => saveSettings({ update_repo: e.target.value.trim() }, 'Repository saved.'));
 
-    const saveUpdSettings = async () => {
-      const r = await api('/api/settings', 'POST', {
-        update_repo: $('set-upd-repo').value.trim(),
-        auto_check_updates: $('set-upd-auto').checked
-      });
-      SETTINGS = r.settings;
-    };
-    $('set-upd-repo').addEventListener('change', saveUpdSettings);
-    $('set-upd-auto').addEventListener('change', saveUpdSettings);
-    $('btn-upd-check').addEventListener('click', async () => {
-      await saveUpdSettings();
-      $('upd-status-box').textContent = 'Checking GitHub Releases…';
-      await api('/api/update/check', 'POST');
-      await pollUpdateStatus();
-    });
-    $('btn-upd-apply').addEventListener('click', async () => {
-      const r = await api('/api/update/apply', 'POST');
-      showToast(r.ok ? 'Downloading update…' : (r.error || 'Update failed'), !r.ok);
-    });
-    $('btn-upd-rollback').addEventListener('click', async () => {
-      const r = await api('/api/update/rollback', 'POST');
-      showToast(r.ok ? 'Rolling back & restarting…' : (r.error || 'Rollback failed'), !r.ok);
-    });
+    $('looks').innerHTML = LOOKS.map(([id, n, d]) => '<label><input type="radio" name="look" value="' + id + '">' + lookSvg(id) + '<b>' + n + '</b><span>' + d + '</span></label>').join('');
+    $('looks').addEventListener('change', e => applyLook(e.target.value, true));
 
-    $('btn-set-rocm-browse').addEventListener('click', async () => {
-      const d = await api('/api/dialog/folder', 'POST', { title: 'Select AMD ROCm Directory' });
-      if (d.ok && d.path) $('set-rocm-dir').value = d.path;
-    });
-    $('btn-set-rocm-save').addEventListener('click', async () => {
-      const r = await api('/api/rocm/set', 'POST', { dir: $('set-rocm-dir').value.trim() });
-      SETTINGS = await api('/api/settings'); STATE = await api('/api/state');
-      renderSettingsModal(); renderState();
-      showToast(r.ok ? 'ROCm runtime loaded!' : (r.rocm_error || 'ROCm not found'), !r.ok);
-    });
-    $('btn-set-rocm-auto').addEventListener('click', async () => {
-      const r = await api('/api/rocm/download', 'POST', {});
-      showToast(r.ok ? 'Downloading AMD ROCm 10.2…' : (r.error || 'Download failed'), !r.ok);
-    });
-    $('btn-set-rocm-recheck').addEventListener('click', async () => {
-      const r = await api('/api/rocm/recheck', 'POST');
-      SETTINGS = await api('/api/settings'); STATE = await api('/api/state');
-      renderSettingsModal(); renderState();
-      showToast(r.ok ? 'ROCm detected!' : (r.rocm_error || 'Still missing'), !r.ok);
-    });
+    const setDirs = async (dirs, msg) => { await saveSettings({ scan_dirs: dirs }); MODELS = await api('/api/models'); render(); renderApp(); toast(msg); };
+    $('dirs').addEventListener('click', e => { const b = e.target.closest('[data-rmdir]'); if (b) setDirs(SETTINGS.scan_dirs.filter((_, i) => i !== Number(b.dataset.rmdir)), 'Folder removed. Its files are untouched.'); });
+    $('dir-form').addEventListener('submit', e => { e.preventDefault(); const v = $('dir-new').value.trim(); if (!v) return $('dir-new').focus(); $('dir-new').value = ''; setDirs([...(SETTINGS.scan_dirs || []), v], 'Folder added.'); });
+    $('btn-dir-browse').addEventListener('click', async () => { const d = await api('/api/dialog/folder', 'POST', { title: 'Add Local Model Folder' }); if (d.ok && d.path) $('dir-new').value = d.path; });
 
-    const saveEngineMode = async (mode) => {
-      const next = (mode === 'native') ? 'native' : 'classic';
-      const r = await api('/api/settings', 'POST', { engine_mode: next });
-      if (r.settings) SETTINGS = r.settings;
-      if (r.state) STATE = r.state;
-      renderState();
-      renderSettingsModal();
-      const label = (STATE && STATE.effective_engine === 'valinor-native')
-        ? 'Valinor Native (Developer Preview)'
-        : 'Valinor Classic (llama.cpp)';
-      const suffix = (STATE && STATE.server_running && STATE.diff && STATE.diff.requires_restart)
-        ? ' — click Apply & Restart to switch live' : '';
-      showToast('Engine set to ' + label + suffix);
-    };
-    $('cfg-engine-mode').addEventListener('change', e => saveEngineMode(e.target.value));
-    $('set-engine-mode').addEventListener('change', e => saveEngineMode(e.target.value));
+    $('rs-form').addEventListener('submit', e => { e.preventDefault(); useRocm($('rs-path').value.trim()); });
+    $('btn-rs-browse').addEventListener('click', async () => { const d = await api('/api/dialog/folder', 'POST', { title: 'Select AMD ROCm Directory' }); if (d.ok && d.path) $('rs-path').value = d.path; });
+    $('net-lan').addEventListener('change', e => patch({ host: e.target.checked ? '0.0.0.0' : '127.0.0.1' }, { recompute: false }));
+    $('set-hot').addEventListener('change', e => saveSettings({ enable_hot_reload: e.target.checked }));
+    $('set-memd').addEventListener('change', e => saveSettings({ use_memd: e.target.checked }));
+    $('set-sock').addEventListener('change', e => saveSettings({ memd_socket: e.target.value.trim() }, 'Socket saved.'));
 
-    const saveDev = async () => {
-      const payload = {
-        engine_mode: $('set-engine-mode').value,
-        enable_hot_reload: $('set-hot-reload').checked,
-        use_memd: $('set-use-memd').checked,
-        memd_socket: $('set-memd-sock').value.trim()
-      };
-      const r = await api('/api/settings', 'POST', payload);
-      SETTINGS = r.settings; STATE = r.state;
-      renderState();
-      showToast('Saved engine settings');
-    };
-    $('set-hot-reload').addEventListener('change', saveDev);
-    $('set-use-memd').addEventListener('change', saveDev);
-    $('btn-save-dev').addEventListener('click', saveDev);
+    $('ak-require').addEventListener('change', async e => tookKeys(await api('/api/api-keys/settings', 'POST', { require_auth: e.target.checked })));
+    $('ak-show').addEventListener('change', renderKeys);
+    $('ak-gen').addEventListener('click', newKey);
+    $('ak-form').addEventListener('submit', async e => {
+      e.preventDefault();
+      const name = $('ak-name').value.trim(), key = $('ak-key').value.trim(), r = await api('/api/api-keys/add', 'POST', { name, key });
+      if (!tookKeys(r)) return (name ? $('ak-key') : $('ak-name')).focus();
+      if (r.entry) { const c = await api('/api/api-keys/copy', 'POST', { id: r.entry.id }); copy(c.key); }
+      toast('Added “' + name + '” and copied its key.'); $('ak-name').value = ''; newKey(); $('ak-name').focus();
+    });
+    $('ak-list').addEventListener('submit', async e => { e.preventDefault(); const id = e.target.closest('li').dataset.id, name = e.target.querySelector('input').value.trim(); const r = await api('/api/api-keys/update', 'POST', { id, name }); if (r.ok) editKey = null; tookKeys(r, 'Renamed to “' + name + '”.'); });
+    $('ak-list').addEventListener('click', async e => {
+      const b = e.target.closest('[data-ka]'); if (!b) return;
+      const id = b.closest('li').dataset.id, k = KEYS.keys.find(x => x.id === id), a = b.dataset.ka;
+      if (a === 'copy') { const r = await api('/api/api-keys/copy', 'POST', { id }); if (r.ok) { copy(r.key); toast('Copied the key for “' + r.name + '”.'); } else toast(r.error, true); }
+      else if (a === 'rename') { editKey = id; renderKeys(); }
+      else if (a === 'cancel') { editKey = null; renderKeys(); }
+      else if (a === 'toggle') tookKeys(await api('/api/api-keys/update', 'POST', { id, enabled: b.checked }), '“' + k.name + '” ' + (b.checked ? 'can connect again.' : 'can no longer connect.'));
+      else if (a === 'delete') { dropKey = k; setText($('dlg-key-m'), 'Anything using the key for “' + k.name + '” loses access right away. This cannot be undone.'); $('dlg-key').returnValue = ''; $('dlg-key').showModal(); }
+    });
+    $('dlg-key').addEventListener('close', async () => {
+      const k = dropKey; dropKey = null;
+      if ($('dlg-key').returnValue !== 'delete' || !k) return;
+      tookKeys(await api('/api/api-keys/delete', 'POST', { id: k.id }), 'Deleted the key for “' + k.name + '”.');
+    });
   }
 
-  /* ---- Bootstrap ---- */
   async function boot() {
-    $('brand').innerHTML = BRAND_SVG + '<span class="word">Valinor</span><span class="submark">Launcher</span>';
-    initCustomSelectButtons();
-    initDialogLightDismissFallback();
-    initTooltips();
-    bindEvents();
-
-    const [st, mods, sets] = await Promise.all([
-      api('/api/state'),
-      api('/api/models'),
-      api('/api/settings')
-    ]);
-    STATE = st; MODELS = mods; SETTINGS = sets;
-
-    const savedTheme = SETTINGS.theme || (localStorage.getItem('valinor-theme') || 'classic');
-    applyTheme(savedTheme, false);
-    if (SETTINGS.log_collapsed) $('log-dock').classList.add('collapsed');
-
-    renderState();
-    pollTelemetry();
-    pollLogs();
-    pollUpdateStatus();
-
-    setInterval(pollTelemetry, 1000);
-    setInterval(pollLogs, 700);
-    setInterval(pollUpdateStatus, 3000);
+    buildSetup(); buildTuning(); bind();
+    [STATE, MODELS, SETTINGS] = await Promise.all([api('/api/state'), api('/api/models'), api('/api/settings')]);
+    const saved = readTheme(SETTINGS.theme);
+    try { snap = JSON.parse(sessionStorage.getItem(SNAP)); } catch (_) {}
+    applyLook(saved.look, false); setSlim(saved.slim, false);
+    render();
+    await pollTelemetry(); render();
+    document.documentElement.removeAttribute('data-boot');
+    pollLogs().then(() => { renderHero(); renderLive(); });
+    pollUpdate();
+    setInterval(pollTelemetry, 1000); setInterval(pollLogs, 700);
+    if (window.ResizeObserver) { const ro = new ResizeObserver(() => draw()); ro.observe($('towers')); ro.observe(document.querySelector('.work')); }
   }
-
-  boot().catch(err => console.error('Boot failed:', err));
+  boot().catch(e => console.error('Boot failed:', e));
 })();

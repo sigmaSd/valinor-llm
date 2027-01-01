@@ -38,6 +38,19 @@ namespace valinor::engine::kernels {
     uint32_t cols,
     std::span<uint8_t> dst_bytes);
 
+// Compact-tail repacker for MoE experts (100% trait-driven via quant_supports_compact_tail):
+// Delegates directly to repack_gguf_rows_to_tile32x256 when cols % 256 == 0 or QK == 256;
+// otherwise trims trailing zero-padded tail subblocks to save ~1.0-1.2 GiB VRAM on Cascade-3.
+// Optionally outputs exact power-of-two FP8 weight pre-scale in one pass.
+[[nodiscard]] core::Status repack_gguf_rows_compact(
+    QuantId quant,
+    std::span<const uint8_t> src_raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    std::span<uint8_t> dst_bytes,
+    float* out_fp8_w_scale = nullptr);
+
 // Clean-room reference dequantizer reading one logical row back from RdnaTile32x256
 // (used for Zone 1 round-trip verification and debugging).
 [[nodiscard]] core::Status dequantize_tile32x256_row_f32(

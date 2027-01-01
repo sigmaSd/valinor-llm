@@ -139,8 +139,9 @@ bool is_implemented_quant(QuantId quant) noexcept {
 
 std::string_view weight_layout_name(WeightLayout layout) noexcept {
     switch (layout) {
-        case WeightLayout::RawGguf:        return "RawGguf";
-        case WeightLayout::RdnaTile32x256: return "RdnaTile32x256";
+        case WeightLayout::RawGguf:                   return "RawGguf";
+        case WeightLayout::RdnaTile32x256:            return "RdnaTile32x256";
+        case WeightLayout::RdnaTile32x256CompactTail: return "RdnaTile32x256CompactTail";
     }
     return "Unknown";
 }
@@ -165,6 +166,53 @@ uint64_t repacked_matrix_bytes(QuantId quant, uint32_t rows, uint32_t cols) noex
     const uint64_t n_row_tiles = align_up_32(rows) / kTileRows;
     const uint64_t n_col_tiles = align_up_256(cols) / kTileCols;
     return n_row_tiles * n_col_tiles * static_cast<uint64_t>(tile_bytes);
+}
+
+bool quant_supports_compact_tail(QuantId quant) noexcept {
+    const auto* desc = find_descriptor(quant);
+    if (desc == nullptr || desc->block_size > 64u) {
+        return false;
+    }
+    // Q5_0 / Q5_1 store a separate trailing qh slab after all 8 qs subblocks;
+    // all other QK <= 64 quants are strictly subblock-linear across sb = 0..7.
+    return (quant != QuantId::Q5_0) && (quant != QuantId::Q5_1);
+}
+
+uint32_t repacked_tail_tile_bytes(QuantId quant, uint32_t cols) noexcept {
+    const auto geom = repacked_tile_geometry(quant);
+    if (geom.tile_bytes == 0u || cols == 0u) {
+        return 0u;
+    }
+    const uint32_t rem = cols % kTileCols;
+    if (rem == 0u) {
+        return 0u;
+    }
+    if (!quant_supports_compact_tail(quant)) {
+        return geom.tile_bytes;
+    }
+    const uint32_t rem_sb = (rem + 31u) / 32u; // 1..7 subblocks of 32 columns
+    const uint64_t tail_payload = align_up_128(
+        (static_cast<uint64_t>(geom.payload_bytes) * rem_sb) / 8ull);
+    return static_cast<uint32_t>(std::min<uint64_t>(
+        geom.tile_bytes, static_cast<uint64_t>(geom.header_bytes) + tail_payload));
+}
+
+uint64_t repacked_row_tile_bytes(QuantId quant, uint32_t cols) noexcept {
+    const uint32_t tile_bytes = repacked_tile_bytes(quant);
+    if (tile_bytes == 0u || cols == 0u) {
+        return 0u;
+    }
+    const uint64_t n_full = static_cast<uint64_t>(cols / kTileCols);
+    return n_full * static_cast<uint64_t>(tile_bytes) +
+           static_cast<uint64_t>(repacked_tail_tile_bytes(quant, cols));
+}
+
+uint64_t repacked_compact_matrix_bytes(QuantId quant, uint32_t rows, uint32_t cols) noexcept {
+    if (rows == 0u || cols == 0u) {
+        return 0u;
+    }
+    const uint64_t n_row_tiles = align_up_32(rows) / kTileRows;
+    return n_row_tiles * repacked_row_tile_bytes(quant, cols);
 }
 
 uint32_t gguf_quant_block_size(QuantId quant) noexcept {
@@ -198,11 +246,28 @@ WeightTensor WeightTensor::make_repacked(
     w.layout = WeightLayout::RdnaTile32x256;
     const auto geom = repacked_tile_geometry(quant);
     if (rows > 0 && cols > 0 && geom.tile_bytes > 0) {
-        w.padded_rows      = static_cast<uint32_t>(align_up_32(rows));
-        w.padded_cols      = static_cast<uint32_t>(align_up_256(cols));
-        w.tile_byte_stride = geom.tile_bytes;
-        w.header_bytes     = geom.header_bytes;
-        w.payload_bytes    = geom.payload_bytes;
+        w.padded_rows          = static_cast<uint32_t>(align_up_32(rows));
+        w.padded_cols          = static_cast<uint32_t>(align_up_256(cols));
+        w.tile_byte_stride     = geom.tile_bytes;
+        w.row_tile_byte_stride = (w.padded_cols / kTileCols) * geom.tile_bytes;
+        w.header_bytes         = geom.header_bytes;
+        w.payload_bytes        = geom.payload_bytes;
+    }
+    return w;
+}
+
+WeightTensor WeightTensor::make_repacked_compact(
+    const void* device_ptr,
+    uint32_t rows,
+    uint32_t cols,
+    QuantId quant) noexcept {
+    WeightTensor w = make_repacked(device_ptr, rows, cols, quant);
+    if (rows > 0 && cols > 0 && w.tile_byte_stride > 0u) {
+        const uint32_t compact_stride = static_cast<uint32_t>(repacked_row_tile_bytes(quant, cols));
+        if (compact_stride > 0u && compact_stride < w.row_tile_byte_stride) {
+            w.layout               = WeightLayout::RdnaTile32x256CompactTail;
+            w.row_tile_byte_stride = compact_stride;
+        }
     }
     return w;
 }
@@ -211,13 +276,19 @@ bool WeightTensor::valid() const noexcept {
     if (data == nullptr || rows == 0 || cols == 0) {
         return false;
     }
-    if (!is_valid_quant_id(quant) || layout != WeightLayout::RdnaTile32x256) {
+    if (!is_valid_quant_id(quant) ||
+        (layout != WeightLayout::RdnaTile32x256 && layout != WeightLayout::RdnaTile32x256CompactTail)) {
         return false;
     }
     const auto geom = repacked_tile_geometry(quant);
+    const uint32_t expected_row_stride =
+        (layout == WeightLayout::RdnaTile32x256CompactTail)
+            ? static_cast<uint32_t>(repacked_row_tile_bytes(quant, cols))
+            : static_cast<uint32_t>((align_up_256(cols) / kTileCols) * geom.tile_bytes);
     return padded_rows == align_up_32(rows) &&
            padded_cols == align_up_256(cols) &&
            tile_byte_stride == geom.tile_bytes &&
+           (row_tile_byte_stride == 0u || row_tile_byte_stride == expected_row_stride) &&
            header_bytes == geom.header_bytes &&
            payload_bytes == geom.payload_bytes;
 }

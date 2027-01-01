@@ -56,6 +56,18 @@ core::Status PagedKvConfig::validate() const {
             core::ErrorCode::InvalidArgument,
             "PagedKvConfig: total_full_blocks must be > 0 when full-attention layers exist");
     }
+    if (total_far_full_blocks > 0u) {
+        if (!has_full_layers()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "PagedKvConfig: total_far_full_blocks requires full-attention layers");
+        }
+        if (!kernels::is_valid_kv_dtype(far_k_dtype) || !kernels::is_valid_kv_dtype(far_v_dtype)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "PagedKvConfig: invalid far K/V dtype");
+        }
+    }
     if (has_swa_layers()) {
         if (swa_window == 0u) {
             return core::Status::Error(
@@ -81,6 +93,10 @@ bool PagedKvConfig::has_full_layers() const noexcept {
         }
     }
     return false;
+}
+
+bool PagedKvConfig::has_far_full_pool() const noexcept {
+    return total_far_full_blocks > 0u && has_full_layers();
 }
 
 bool PagedKvConfig::has_swa_layers() const noexcept {
@@ -150,12 +166,34 @@ uint64_t PagedKvConfig::layer_v_pool_bytes(uint32_t layer_idx) const noexcept {
     return kernels::kv_block_bytes(v_dtype, n_head_kv, head_dim) * static_cast<uint64_t>(n_blocks);
 }
 
+uint64_t PagedKvConfig::layer_far_k_pool_bytes(uint32_t layer_idx) const noexcept {
+    if (is_layer_swa(layer_idx) || total_far_full_blocks == 0u) {
+        return 0u;
+    }
+    return kernels::kv_block_bytes(far_k_dtype, n_head_kv, head_dim) * static_cast<uint64_t>(total_far_full_blocks);
+}
+
+uint64_t PagedKvConfig::layer_far_v_pool_bytes(uint32_t layer_idx) const noexcept {
+    if (is_layer_swa(layer_idx) || total_far_full_blocks == 0u) {
+        return 0u;
+    }
+    return kernels::kv_block_bytes(far_v_dtype, n_head_kv, head_dim) * static_cast<uint64_t>(total_far_full_blocks);
+}
+
 uint64_t PagedKvConfig::total_vram_pool_bytes(uint64_t align) const noexcept {
     uint64_t total = 0u;
     for (uint32_t l = 0u; l < n_layers; ++l) {
         if (backing_for_layer(l) == KvBackingMode::Vram) {
             total += align_up_checked(layer_k_pool_bytes(l), align);
             total += align_up_checked(layer_v_pool_bytes(l), align);
+            const uint64_t fk = layer_far_k_pool_bytes(l);
+            const uint64_t fv = layer_far_v_pool_bytes(l);
+            if (fk > 0u) {
+                total += align_up_checked(fk, align);
+            }
+            if (fv > 0u) {
+                total += align_up_checked(fv, align);
+            }
         }
     }
     return total;
@@ -167,6 +205,14 @@ uint64_t PagedKvConfig::total_host_mapped_pool_bytes(uint64_t align) const noexc
         if (backing_for_layer(l) == KvBackingMode::HostMappedSparse) {
             total += align_up_checked(layer_k_pool_bytes(l), align);
             total += align_up_checked(layer_v_pool_bytes(l), align);
+            const uint64_t fk = layer_far_k_pool_bytes(l);
+            const uint64_t fv = layer_far_v_pool_bytes(l);
+            if (fk > 0u) {
+                total += align_up_checked(fk, align);
+            }
+            if (fv > 0u) {
+                total += align_up_checked(fv, align);
+            }
         }
     }
     return total;
@@ -187,6 +233,12 @@ core::Result<PagedKvManager> PagedKvManager::create(const PagedKvConfig& config)
     // Push in reverse so lowest block IDs (0, 1, 2, ...) are allocated contiguously first (ADR-0005 S=1!).
     for (uint32_t i = config.total_full_blocks; i > 0u; --i) {
         mgr.full_free_.push_back(static_cast<int32_t>(i - 1u));
+    }
+
+    mgr.far_full_pool_.resize(config.total_far_full_blocks);
+    mgr.far_full_free_.reserve(config.total_far_full_blocks);
+    for (uint32_t i = config.total_far_full_blocks; i > 0u; --i) {
+        mgr.far_full_free_.push_back(static_cast<int32_t>(i - 1u));
     }
 
     mgr.swa_pool_.resize(config.total_swa_blocks);
@@ -398,6 +450,144 @@ uint64_t PagedKvManager::full_block_generation(int32_t block_id) const noexcept 
         return 0u;
     }
     return full_pool_[static_cast<size_t>(block_id)].generation;
+}
+
+core::Result<int32_t> PagedKvManager::acquire_far_block() {
+    if (auto fault = core::FaultInjector::instance().check(kFaultKvBlockOom); !fault.ok()) {
+        return fault;
+    }
+    if (far_full_free_.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::OutOfMemory,
+            "PagedKvManager: Elastic KV far-tier physical block pool exhausted (total_far_full_blocks=" +
+                std::to_string(far_full_pool_.size()) + ")");
+    }
+    const int32_t blk = far_full_free_.back();
+    far_full_free_.pop_back();
+    auto& meta       = far_full_pool_[static_cast<size_t>(blk)];
+    meta.active_refs = 1u;
+    meta.pin_refs    = 0u;
+    meta.in_free     = false;
+    meta.cached      = false;
+    meta.lru_tick    = ++tick_;
+    meta.generation += 1u;
+    return blk;
+}
+
+core::Status PagedKvManager::retain_far_block(int32_t far_block_id) {
+    if (far_block_id < 0 || static_cast<size_t>(far_block_id) >= far_full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "retain_far_block: far_block_id out of range");
+    }
+    auto& meta = far_full_pool_[static_cast<size_t>(far_block_id)];
+    if (meta.in_free) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "retain_far_block: cannot retain free far block");
+    }
+    ++meta.active_refs;
+    meta.lru_tick = ++tick_;
+    return core::Status::Ok();
+}
+
+core::Status PagedKvManager::release_far_block(int32_t far_block_id) {
+    if (far_block_id < 0 || static_cast<size_t>(far_block_id) >= far_full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "release_far_block: far_block_id out of range");
+    }
+    auto& meta = far_full_pool_[static_cast<size_t>(far_block_id)];
+    if (meta.active_refs == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "release_far_block: active_refs already 0");
+    }
+    release_to_pool(far_full_pool_, far_full_free_, far_block_id);
+    return core::Status::Ok();
+}
+
+uint32_t PagedKvManager::far_block_ref_count(int32_t far_block_id) const noexcept {
+    if (far_block_id < 0 || static_cast<size_t>(far_block_id) >= far_full_pool_.size()) {
+        return 0u;
+    }
+    return far_full_pool_[static_cast<size_t>(far_block_id)].active_refs;
+}
+
+bool PagedKvManager::is_far_block_free(int32_t far_block_id) const noexcept {
+    if (far_block_id < 0 || static_cast<size_t>(far_block_id) >= far_full_pool_.size()) {
+        return true;
+    }
+    return far_full_pool_[static_cast<size_t>(far_block_id)].in_free;
+}
+
+float PagedKvManager::near_full_utilization() const noexcept {
+    if (full_pool_.empty()) {
+        return 0.0f;
+    }
+    const uint32_t total = static_cast<uint32_t>(full_pool_.size());
+    const uint32_t free  = static_cast<uint32_t>(full_free_.size());
+    const uint32_t used  = (total >= free) ? (total - free) : total;
+    return static_cast<float>(used) / static_cast<float>(total);
+}
+
+std::vector<uint32_t> PagedKvManager::active_seq_ids() const {
+    std::vector<uint32_t> ids;
+    ids.reserve(seqs_.size());
+    for (const auto& [sid, seq] : seqs_) {
+        (void)seq;
+        ids.push_back(sid);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+core::Status PagedKvManager::migrate_full_block_to_far(int32_t near_block_id, int32_t far_block_id) {
+    if (near_block_id < 0 || static_cast<size_t>(near_block_id) >= full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "migrate_full_block_to_far: near_block_id out of range");
+    }
+    if (far_block_id < 0 || static_cast<size_t>(far_block_id) >= far_full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "migrate_full_block_to_far: far_block_id out of range");
+    }
+    const auto& near_meta = full_pool_[static_cast<size_t>(near_block_id)];
+    if (near_meta.in_free || near_meta.pin_refs > 0u) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "migrate_full_block_to_far: near block is free or pinned");
+    }
+    const auto& far_meta = far_full_pool_[static_cast<size_t>(far_block_id)];
+    if (far_meta.in_free || far_meta.active_refs != 1u) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "migrate_full_block_to_far: far block must be freshly acquired with active_refs == 1");
+    }
+
+    const int32_t encoded_far = encode_far_block_id(far_block_id);
+    uint32_t replaced_refs = 0u;
+    for (auto& [sid, seq] : seqs_) {
+        (void)sid;
+        for (int32_t& blk : seq.full_blocks) {
+            if (blk == near_block_id) {
+                blk = encoded_far;
+                ++replaced_refs;
+            }
+        }
+    }
+    if (replaced_refs == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "migrate_full_block_to_far: no active sequence references near_block_id");
+    }
+
+    // far_block_id already holds 1 ref from acquire_far_block(); retain (replaced_refs - 1) additional refs.
+    for (uint32_t i = 1u; i < replaced_refs; ++i) {
+        (void)retain_far_block(far_block_id);
+    }
+    // If near block was marked cached, notify prefix-tree eviction listener before clearing
+    // cache mark so RadixPrefixTree detaches stale nodes and releasing all sequence refs
+    // returns near_block_id cleanly to full_free_.
+    if (full_pool_[static_cast<size_t>(near_block_id)].cached) {
+        if (on_full_evict_) {
+            on_full_evict_(near_block_id);
+        }
+        (void)unmark_block_cached(near_block_id);
+    }
+    for (uint32_t i = 0u; i < replaced_refs; ++i) {
+        (void)release_block(near_block_id);
+    }
+    return core::Status::Ok();
 }
 
 core::Result<int32_t> PagedKvManager::acquire_swa_block() {
@@ -625,17 +815,19 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
         const uint32_t tail_lb = old_len / config_.block_size;
         if (config_.has_full_layers() && tail_lb < seq.full_blocks.size()) {
             const int32_t cur_full = seq.full_blocks[tail_lb];
-            const auto& meta = full_pool_[static_cast<size_t>(cur_full)];
-            if (meta.active_refs > 1u || meta.cached) {
-                auto blk = acquire_block();
-                if (!blk.ok()) {
-                    rollback();
-                    return blk.status();
+            if (!is_encoded_far_block(cur_full)) {
+                const auto& meta = full_pool_[static_cast<size_t>(cur_full)];
+                if (meta.active_refs > 1u || meta.cached) {
+                    auto blk = acquire_block();
+                    if (!blk.ok()) {
+                        rollback();
+                        return blk.status();
+                    }
+                    cow_full_old = cur_full;
+                    cow_full_new = blk.value();
+                    cow_full_lb  = tail_lb;
+                    cow_copies.push_back(BlockCopyOp{cur_full, cow_full_new, tail_valid, false});
                 }
-                cow_full_old = cur_full;
-                cow_full_new = blk.value();
-                cow_full_lb  = tail_lb;
-                cow_copies.push_back(BlockCopyOp{cur_full, cow_full_new, tail_valid, false});
             }
         }
         if (ring > 0u) {
@@ -767,7 +959,11 @@ core::Status PagedKvManager::fork_seq(uint32_t src_seq_id, uint32_t dst_seq_id) 
     }
     SeqState dst = it->second;
     for (int32_t blk : dst.full_blocks) {
-        (void)retain_block(blk);
+        if (is_encoded_far_block(blk)) {
+            (void)retain_far_block(decode_physical_block_id(blk));
+        } else {
+            (void)retain_block(blk);
+        }
     }
     for (int32_t blk : dst.swa_blocks) {
         if (blk >= 0) {
@@ -795,7 +991,11 @@ core::Status PagedKvManager::truncate_seq(uint32_t seq_id, uint32_t new_len) {
     while (seq.full_blocks.size() > keep_blocks) {
         const int32_t blk = seq.full_blocks.back();
         seq.full_blocks.pop_back();
-        (void)release_block(blk);
+        if (is_encoded_far_block(blk)) {
+            (void)release_far_block(decode_physical_block_id(blk));
+        } else {
+            (void)release_block(blk);
+        }
     }
 
     const uint32_t ring = config_.swa_ring_blocks();
@@ -829,7 +1029,11 @@ core::Status PagedKvManager::free_seq(uint32_t seq_id) {
     }
     auto& seq = it->second;
     for (int32_t blk : seq.full_blocks) {
-        (void)release_block(blk);
+        if (is_encoded_far_block(blk)) {
+            (void)release_far_block(decode_physical_block_id(blk));
+        } else {
+            (void)release_block(blk);
+        }
     }
     // Release SWA ring blocks in ascending logical-block chronological order (F-R3-KV-01A)
     // so older wrapped logical blocks receive lower lru_tick and the youngest SWA tail
@@ -977,6 +1181,18 @@ void PagedKvManager::reset_all() noexcept {
         meta.generation   += 1u;
         full_free_.push_back(static_cast<int32_t>(idx));
     }
+    far_full_free_.clear();
+    for (uint32_t i = config_.total_far_full_blocks; i > 0u; --i) {
+        const uint32_t idx = i - 1u;
+        auto& meta         = far_full_pool_[idx];
+        meta.active_refs   = 0u;
+        meta.pin_refs      = 0u;
+        meta.cached        = false;
+        meta.in_free       = true;
+        meta.lru_tick      = 0u;
+        meta.generation   += 1u;
+        far_full_free_.push_back(static_cast<int32_t>(idx));
+    }
     swa_free_.clear();
     for (uint32_t i = config_.total_swa_blocks; i > 0u; --i) {
         const uint32_t idx = i - 1u;
@@ -1045,6 +1261,13 @@ PagedKvStats PagedKvManager::stats() const noexcept {
             ++s.cached_full_blocks;
         }
     }
+    s.total_far_full_blocks = static_cast<uint32_t>(far_full_pool_.size());
+    s.free_far_full_blocks  = static_cast<uint32_t>(far_full_free_.size());
+    for (const auto& m : far_full_pool_) {
+        if (m.active_refs > 0u) {
+            ++s.active_far_full_blocks;
+        }
+    }
     s.total_swa_blocks    = static_cast<uint32_t>(swa_pool_.size());
     s.free_swa_blocks     = static_cast<uint32_t>(swa_free_.size());
     for (const auto& m : swa_pool_) {
@@ -1087,19 +1310,30 @@ bool PagedKvManager::check_invariants() const noexcept {
     };
 
     uint32_t violations = count_pool_violations(full_pool_, full_free_) +
+                          count_pool_violations(far_full_pool_, far_full_free_) +
                           count_pool_violations(swa_pool_, swa_free_);
 
     std::vector<uint32_t> full_seq_refs(full_pool_.size(), 0u);
+    std::vector<uint32_t> far_full_seq_refs(far_full_pool_.size(), 0u);
     std::vector<uint32_t> swa_seq_refs(swa_pool_.size(), 0u);
     const uint32_t ring = config_.swa_ring_blocks();
     for (const auto& [sid, seq] : seqs_) {
         (void)sid;
         violations += static_cast<uint32_t>(ring > 0u && seq.swa_blocks.size() > ring);
         for (int32_t blk : seq.full_blocks) {
-            const bool in_bounds = (blk >= 0) && (static_cast<size_t>(blk) < full_pool_.size());
-            violations += static_cast<uint32_t>(!in_bounds);
-            if (in_bounds) {
-                ++full_seq_refs[static_cast<size_t>(blk)];
+            if (is_encoded_far_block(blk)) {
+                const int32_t fblk = decode_physical_block_id(blk);
+                const bool in_bounds = (fblk >= 0) && (static_cast<size_t>(fblk) < far_full_pool_.size());
+                violations += static_cast<uint32_t>(!in_bounds);
+                if (in_bounds) {
+                    ++far_full_seq_refs[static_cast<size_t>(fblk)];
+                }
+            } else {
+                const bool in_bounds = (blk >= 0) && (static_cast<size_t>(blk) < full_pool_.size());
+                violations += static_cast<uint32_t>(!in_bounds);
+                if (in_bounds) {
+                    ++full_seq_refs[static_cast<size_t>(blk)];
+                }
             }
         }
         for (int32_t blk : seq.swa_blocks) {
@@ -1114,6 +1348,9 @@ bool PagedKvManager::check_invariants() const noexcept {
     }
     for (size_t i = 0; i < full_pool_.size(); ++i) {
         violations += static_cast<uint32_t>(full_seq_refs[i] > full_pool_[i].active_refs);
+    }
+    for (size_t i = 0; i < far_full_pool_.size(); ++i) {
+        violations += static_cast<uint32_t>(far_full_seq_refs[i] > far_full_pool_[i].active_refs);
     }
     for (size_t i = 0; i < swa_pool_.size(); ++i) {
         violations += static_cast<uint32_t>(swa_seq_refs[i] > swa_pool_[i].active_refs);

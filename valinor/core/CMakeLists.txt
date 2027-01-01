@@ -9,6 +9,7 @@ add_library(valinor_core STATIC
     src/health_guard.cpp
     src/calibration.cpp
     src/autopilot.cpp
+    src/dynamic_expert_cache.cpp
     src/valcache.cpp
 )
 

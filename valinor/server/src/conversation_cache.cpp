@@ -238,7 +238,7 @@ bool RamKvCachePool::put(
     if (!pinned) {
         const auto& new_toks = snap.tokens;
         for (const auto& [k, entry] : entries_) {
-            if (entry.pinned) {
+            if (entry.pinned || entry.snapshot.fingerprint != snap.fingerprint) {
                 continue;
             }
             const auto& old_toks = entry.snapshot.tokens;
@@ -305,7 +305,8 @@ bool RamKvCachePool::put(
 std::optional<RestoredPrefix> RamKvCachePool::lookup_best(
     std::span<const int32_t> query_tokens,
     uint32_t min_usable_tokens,
-    uint32_t swa_window) {
+    uint32_t swa_window,
+    uint64_t lora_fingerprint) {
     std::lock_guard<std::mutex> lk(mu_);
     if (entries_.empty()) {
         return std::nullopt;
@@ -315,6 +316,9 @@ std::optional<RestoredPrefix> RamKvCachePool::lookup_best(
     uint32_t best_usable = min_usable_tokens;
     for (auto& [k, entry] : entries_) {
         (void)k;
+        if (entry.snapshot.fingerprint.lora_fingerprint != lora_fingerprint) {
+            continue;
+        }
         const uint32_t usable = compute_usable_prefix_tokens(
             query_tokens,
             entry.snapshot.tokens,
@@ -459,9 +463,12 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
         }
     } restart_guard{this, was_running};
 
+    engine::kv::KvCacheFingerprint base_expected_fp = expected_fp;
+    base_expected_fp.lora_fingerprint = 0ull;
+
     {
         std::lock_guard<std::mutex> lk(index_mu_);
-        expected_fp_ = expected_fp;
+        expected_fp_ = base_expected_fp;
         index_.clear();
         used_bytes_                  = 0u;
         hits_total_                  = 0u;
@@ -524,15 +531,8 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
             continue;
         }
 
-        auto ver = engine::kv::verify_valkv_file(p, fp_or_null(expected_fp));
+        auto ver = engine::kv::verify_valkv_file(p, nullptr);
         if (!ver.ok()) {
-            const bool is_fp_mismatch =
-                (ver.status().code == core::ErrorCode::InvalidArgument) &&
-                (ver.status().message.find("fingerprint mismatch") != std::string::npos);
-            if (is_fp_mismatch) {
-                ++incompatible_skipped;
-                continue;
-            }
             ++corrupt_skipped;
             (void)core::log_diag_warn(
                 "server",
@@ -543,6 +543,10 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
             continue;
         }
         const auto& hdr = ver.value();
+        if (base_expected_fp.is_valid() && !hdr.fingerprint.matches_base_layout(base_expected_fp)) {
+            ++incompatible_skipped;
+            continue;
+        }
         const std::string key =
             engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(hdr.fingerprint, hdr.tokens);
 
@@ -550,6 +554,7 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
         de.key_hex               = key;
         de.path                  = p;
         de.tokens                = hdr.tokens;
+        de.lora_fingerprint      = hdr.fingerprint.lora_fingerprint;
         de.swa_start_logical_blk = hdr.swa_start_logical_blk;
         de.num_full_blocks       = hdr.num_full_blocks;
         de.num_swa_blocks        = hdr.num_swa_blocks;
@@ -706,10 +711,11 @@ bool DiskKvCacheStore::set_pinned(const std::string& key_hex, bool pinned) {
         if (it == index_.end()) {
             return false;
         }
-        changed           = (it->second.pinned != pinned);
-        it->second.pinned = pinned;
-        existing_path     = it->second.path;
-        fp_copy           = expected_fp_;
+        changed                  = (it->second.pinned != pinned);
+        it->second.pinned        = pinned;
+        existing_path            = it->second.path;
+        fp_copy                  = expected_fp_;
+        fp_copy.lora_fingerprint = it->second.lora_fingerprint;
     }
     if (changed && !existing_path.empty()) {
         auto snap_res = engine::kv::read_valkv_file(existing_path, fp_or_null(fp_copy));
@@ -796,6 +802,7 @@ void DiskKvCacheStore::persist_one(const PendingWrite& item) {
     de.key_hex               = item.key_hex;
     de.path                  = final_path;
     de.tokens                = item.snapshot.tokens;
+    de.lora_fingerprint      = item.snapshot.fingerprint.lora_fingerprint;
     de.swa_start_logical_blk = item.snapshot.swa_start_logical_blk;
     de.num_full_blocks       = item.snapshot.num_full_blocks;
     de.num_swa_blocks        = item.snapshot.num_swa_blocks;
@@ -849,7 +856,8 @@ void DiskKvCacheStore::writer_loop() {
 
 std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
     std::span<const int32_t> query_tokens,
-    uint32_t min_usable_tokens) {
+    uint32_t min_usable_tokens,
+    uint64_t lora_fingerprint) {
     if (!enabled()) {
         return std::nullopt;
     }
@@ -866,8 +874,12 @@ std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
     engine::kv::KvCacheFingerprint fp_copy{};
     {
         std::lock_guard<std::mutex> lk(index_mu_);
-        fp_copy = expected_fp_;
+        fp_copy                  = expected_fp_;
+        fp_copy.lora_fingerprint = lora_fingerprint;
         for (const auto& [key, entry] : index_) {
+            if (entry.lora_fingerprint != lora_fingerprint) {
+                continue;
+            }
             const uint32_t usable = compute_usable_prefix_tokens(
                 query_tokens,
                 entry.tokens,
@@ -946,9 +958,10 @@ core::Result<engine::kv::KvPrefixSnapshot> DiskKvCacheStore::load_by_key(
         if (it == index_.end()) {
             return core::Status::Error(core::ErrorCode::NotFound, "disk key not found: " + key_hex);
         }
-        target_path = it->second.path;
-        idx_pinned  = it->second.pinned;
-        fp_copy     = expected_fp_;
+        target_path              = it->second.path;
+        idx_pinned               = it->second.pinned;
+        fp_copy                  = expected_fp_;
+        fp_copy.lora_fingerprint = it->second.lora_fingerprint;
     }
 
     engine::kv::ValkvHeaderInfo hdr{};
@@ -1072,10 +1085,12 @@ SystemPromptLearner::SystemPromptLearner(
     : cfg_(std::move(cfg)),
       clock_(clock) {
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-    cfg_.min_tokens  = (std::max<uint32_t>(cfg_.min_tokens, kBs) / kBs) * kBs;
-    cfg_.min_hits    = std::max<uint32_t>(cfg_.min_hits, 1u);
-    cfg_.max_pinned  = std::max<uint32_t>(cfg_.max_pinned, 1u);
-    cfg_.history_cap = std::max<size_t>(cfg_.history_cap, 1u);
+    cfg_.min_tokens           = (std::max<uint32_t>(cfg_.min_tokens, kBs) / kBs) * kBs;
+    cfg_.min_hits             = std::max<uint32_t>(cfg_.min_hits, 1u);
+    cfg_.max_pinned           = std::max<uint32_t>(cfg_.max_pinned, 1u);
+    cfg_.history_cap          = std::max<size_t>(cfg_.history_cap, 1u);
+    cfg_.max_lora_namespaces  = std::max<size_t>(cfg_.max_lora_namespaces, 1u);
+    cfg_.max_unpinned_records = std::max<size_t>(cfg_.max_unpinned_records, 1u);
 }
 
 SystemPromptLearner::~SystemPromptLearner() {
@@ -1088,11 +1103,13 @@ int64_t SystemPromptLearner::now_epoch_s() const {
 
 core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp) {
     std::lock_guard<std::mutex> lk(mu_);
-    fp_          = fp;
-    fp_hash_     = fp.is_valid() ? fp.fingerprint_hash() : std::string{};
+    fp_                  = fp;
+    fp_.lora_fingerprint = 0ull;
+    fp_hash_             = fp_.is_valid() ? fp_.fingerprint_hash() : std::string{};
     records_.clear();
     other_records_.clear();
-    recent_prompts_.clear();
+    recent_prompts_by_lora_.clear();
+    observe_tick_ = 0u;
     dirty_       = false;
     last_save_s_ = now_epoch_s();
 
@@ -1131,6 +1148,7 @@ core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp)
         rec.prefix_key_hex    = item.value("prefix_hash", std::string{});
         rec.model_fingerprint = item.value("model_fingerprint", std::string{});
         rec.fingerprint_hash  = item.value("fingerprint_hash", std::string{});
+        rec.lora_fingerprint  = item.value("lora_fingerprint", uint64_t{0ull});
         rec.token_count       = item.value("token_count", uint32_t{0u});
         rec.hit_count         = item.value("hit_count", uint32_t{0u});
         rec.last_seen_s       = item.value("last_seen_s", int64_t{0});
@@ -1149,18 +1167,32 @@ core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp)
             continue;
         }
 
-        if (!fp_hash_.empty() && rec.fingerprint_hash == fp_hash_) {
+        std::string expected_rec_fp_hash;
+        if (!fp_hash_.empty()) {
+            if (rec.lora_fingerprint == 0ull) {
+                expected_rec_fp_hash = fp_hash_;
+            } else {
+                engine::kv::KvCacheFingerprint fp_lora = fp_;
+                fp_lora.lora_fingerprint               = rec.lora_fingerprint;
+                expected_rec_fp_hash                   = fp_lora.fingerprint_hash();
+            }
+        }
+        if (!expected_rec_fp_hash.empty() && rec.fingerprint_hash == expected_rec_fp_hash) {
             records_.emplace(rec.prefix_key_hex, std::move(rec));
         } else {
             other_records_.push_back(std::move(rec));
         }
+    }
+    if (enforce_max_unpinned_locked("")) {
+        dirty_ = true;
     }
     return core::Status::Ok();
 }
 
 void SystemPromptLearner::enforce_max_pinned_locked(
     const std::string& protect_key,
-    std::vector<std::pair<std::string, std::vector<int32_t>>>& out_unpinned) {
+    std::vector<std::pair<std::string, std::vector<int32_t>>>& out_unpinned,
+    std::vector<uint64_t>& out_unpinned_lora_fps) {
     while (true) {
         uint32_t pinned_now = 0u;
         LearnedPrefixRecord* oldest = nullptr;
@@ -1178,12 +1210,78 @@ void SystemPromptLearner::enforce_max_pinned_locked(
         }
         oldest->pinned = false;
         out_unpinned.emplace_back(oldest->prefix_key_hex, oldest->tokens);
+        out_unpinned_lora_fps.push_back(oldest->lora_fingerprint);
     }
+    (void)enforce_max_unpinned_locked(protect_key);
+}
+
+void SystemPromptLearner::enforce_max_lora_namespaces_locked(uint64_t protect_lora_fp) {
+    while (recent_prompts_by_lora_.size() > cfg_.max_lora_namespaces) {
+        auto victim = recent_prompts_by_lora_.end();
+        for (auto it = recent_prompts_by_lora_.begin(); it != recent_prompts_by_lora_.end(); ++it) {
+            if (it->first == protect_lora_fp || it->first == 0ull) {
+                continue;
+            }
+            if (victim == recent_prompts_by_lora_.end() ||
+                it->second.last_tick < victim->second.last_tick) {
+                victim = it;
+            }
+        }
+        if (victim == recent_prompts_by_lora_.end()) {
+            // Fallback only if max_lora_namespaces==1 and both base (0) and a non-base namespace exist
+            for (auto it = recent_prompts_by_lora_.begin(); it != recent_prompts_by_lora_.end(); ++it) {
+                if (it->first == protect_lora_fp) {
+                    continue;
+                }
+                if (victim == recent_prompts_by_lora_.end() ||
+                    it->second.last_tick < victim->second.last_tick) {
+                    victim = it;
+                }
+            }
+        }
+        if (victim == recent_prompts_by_lora_.end()) {
+            break;
+        }
+        recent_prompts_by_lora_.erase(victim);
+    }
+}
+
+bool SystemPromptLearner::enforce_max_unpinned_locked(const std::string& protect_key) {
+    bool evicted_any = false;
+    while (true) {
+        size_t unpinned_now = 0u;
+        auto victim = records_.end();
+        for (auto it = records_.begin(); it != records_.end(); ++it) {
+            if (it->second.pinned) {
+                continue;
+            }
+            ++unpinned_now;
+            if (it->first == protect_key) {
+                continue;
+            }
+            if (victim == records_.end() ||
+                it->second.hit_count < victim->second.hit_count ||
+                (it->second.hit_count == victim->second.hit_count &&
+                 it->second.last_seen_s < victim->second.last_seen_s) ||
+                (it->second.hit_count == victim->second.hit_count &&
+                 it->second.last_seen_s == victim->second.last_seen_s &&
+                 it->first < victim->first)) {
+                victim = it;
+            }
+        }
+        if (unpinned_now <= cfg_.max_unpinned_records || victim == records_.end()) {
+            break;
+        }
+        records_.erase(victim);
+        evicted_any = true;
+    }
+    return evicted_any;
 }
 
 PromptLearnDecision SystemPromptLearner::observe_prompt(
     std::span<const int32_t> prompt_tokens,
-    bool explicit_ephemeral_hint) {
+    bool explicit_ephemeral_hint,
+    uint64_t lora_fingerprint) {
     PromptLearnDecision dec{};
     if (!cfg_.enabled || !fp_.is_valid()) {
         return dec;
@@ -1198,10 +1296,17 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
     std::lock_guard<std::mutex> lk(mu_);
     const int64_t now_s = now_epoch_s();
 
-    // 1. Check longest existing tracked record matching a prefix of `prompt_tokens`
+    engine::kv::KvCacheFingerprint fp_eff = fp_;
+    fp_eff.lora_fingerprint               = lora_fingerprint;
+    const std::string eff_fp_hash         = (lora_fingerprint == 0ull) ? fp_hash_ : fp_eff.fingerprint_hash();
+
+    // 1. Check longest existing tracked record matching a prefix of `prompt_tokens` within this LoRA namespace
     LearnedPrefixRecord* best_match = nullptr;
     for (auto& [k, rec] : records_) {
         (void)k;
+        if (rec.lora_fingerprint != lora_fingerprint) {
+            continue;
+        }
         if (rec.token_count <= aligned_len &&
             std::memcmp(rec.tokens.data(), prompt_tokens.data(), static_cast<size_t>(rec.token_count) * sizeof(int32_t)) == 0) {
             if (best_match == nullptr || rec.token_count > best_match->token_count) {
@@ -1217,18 +1322,20 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
             dec.should_promote_pin    = true;
             dec.promote_prefix_tokens = rec.token_count;
             dec.prefix_key_hex        = rec.prefix_key_hex;
-            enforce_max_pinned_locked(rec.prefix_key_hex, dec.unpinned_evictions);
+            enforce_max_pinned_locked(
+                rec.prefix_key_hex, dec.unpinned_evictions, dec.unpinned_eviction_lora_fingerprints);
             structural_change         = true;
         }
     };
 
     auto insert_new_candidate = [&](uint32_t tok_len, uint32_t init_hits) {
         const auto        pspan = prompt_tokens.subspan(0u, tok_len);
-        const std::string key   = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_, pspan);
+        const std::string key   = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_eff, pspan);
         LearnedPrefixRecord rec{};
         rec.prefix_key_hex    = key;
         rec.model_fingerprint = fp_.model_fingerprint;
-        rec.fingerprint_hash  = fp_hash_;
+        rec.fingerprint_hash  = eff_fp_hash;
+        rec.lora_fingerprint  = lora_fingerprint;
         rec.tokens.assign(pspan.begin(), pspan.end());
         rec.token_count       = tok_len;
         rec.hit_count         = init_hits;
@@ -1236,8 +1343,13 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         auto [it, _]          = records_.emplace(key, std::move(rec));
         structural_change     = true;
         maybe_promote(it->second);
+        (void)enforce_max_unpinned_locked(key);
     };
 
+    auto& lora_bucket      = recent_prompts_by_lora_[lora_fingerprint];
+    lora_bucket.last_tick  = ++observe_tick_;
+    enforce_max_lora_namespaces_locked(lora_fingerprint);
+    auto& recent_prompts   = lora_bucket.prompts;
     if (best_match != nullptr) {
         ++best_match->hit_count;
         best_match->last_seen_s = now_s;
@@ -1250,9 +1362,9 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
             maybe_promote(*best_match);
         }
     } else {
-        // 2. Discover shared prefix via exact LCP against recent prompts
+        // 2. Discover shared prefix via exact LCP against recent prompts in the same LoRA namespace
         uint32_t best_lcp_aligned = 0u;
-        for (const auto& prev : recent_prompts_) {
+        for (const auto& prev : recent_prompts) {
             const size_t   lcp = common_prefix_len(prompt_tokens, prev);
             const uint32_t blk = static_cast<uint32_t>((lcp / kBs) * kBs);
             if (blk > best_lcp_aligned) {
@@ -1271,9 +1383,9 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
     // Record current prompt in bounded recent history ring
     std::vector<int32_t> aligned_copy(
         prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(aligned_len));
-    recent_prompts_.push_back(std::move(aligned_copy));
-    while (recent_prompts_.size() > cfg_.history_cap) {
-        recent_prompts_.pop_front();
+    recent_prompts.push_back(std::move(aligned_copy));
+    while (recent_prompts.size() > cfg_.history_cap) {
+        recent_prompts.pop_front();
     }
 
     // Defer disk persistence out of TTFT critical path! Mark dirty immediately on structural
@@ -1306,7 +1418,7 @@ core::Status SystemPromptLearner::save_locked() const {
     }
     nlohmann::json arr = nlohmann::json::array();
     auto push_rec = [&](const LearnedPrefixRecord& rec) {
-        arr.push_back(nlohmann::json{
+        nlohmann::json item{
             {"prefix_hash",       rec.prefix_key_hex},
             {"model_fingerprint", rec.model_fingerprint},
             {"fingerprint_hash",  rec.fingerprint_hash},
@@ -1315,7 +1427,11 @@ core::Status SystemPromptLearner::save_locked() const {
             {"last_seen_s",       rec.last_seen_s},
             {"pinned",            rec.pinned},
             {"tokens",            rec.tokens},
-        });
+        };
+        if (rec.lora_fingerprint != 0ull) {
+            item["lora_fingerprint"] = rec.lora_fingerprint;
+        }
+        arr.push_back(std::move(item));
     };
     for (const auto& rec : other_records_) {
         push_rec(rec);
@@ -1387,6 +1503,23 @@ uint64_t SystemPromptLearner::tracked_count() const noexcept {
     return static_cast<uint64_t>(records_.size());
 }
 
+size_t SystemPromptLearner::lora_namespace_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return recent_prompts_by_lora_.size();
+}
+
+size_t SystemPromptLearner::unpinned_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0u;
+    for (const auto& [k, rec] : records_) {
+        (void)k;
+        if (!rec.pinned) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // ConversationCacheManager
 // ---------------------------------------------------------------------------
@@ -1416,6 +1549,8 @@ ConversationCacheManager::ConversationCacheManager(
               cfg_.prompt_learn_min_hits,
               cfg_.prompt_learn_max_pinned,
               cfg_.prompt_learn_history_cap,
+              cfg_.prompt_learn_max_lora_namespaces,
+              cfg_.prompt_learn_max_unpinned_records,
           },
           clock) {}
 
@@ -1426,7 +1561,8 @@ ConversationCacheManager::~ConversationCacheManager() {
 core::Status ConversationCacheManager::initialize(const engine::kv::KvCacheFingerprint& fp) {
     ram_pool_.clear();
     prewarmed_count_.store(0u, std::memory_order_release);
-    fp_ = fp;
+    fp_                  = fp;
+    fp_.lora_fingerprint = 0ull;
     if (auto st = disk_store_.initialize(fp_); !st.ok()) {
         initialized_ = false;
         return st;
@@ -1496,6 +1632,7 @@ uint32_t ConversationCacheManager::prewarm_learned_prefixes(engine::IModelRunner
         return 0u;
     }
     const auto pinned = learner_.pinned_records_for_current_model();
+    const uint64_t orig_lora_fp = runner.active_lora_fingerprint();
     uint32_t warmed = 0u;
     for (const auto& rec : pinned) {
         bool disk_pinned = false;
@@ -1504,6 +1641,7 @@ uint32_t ConversationCacheManager::prewarm_learned_prefixes(engine::IModelRunner
             continue;
         }
         auto snap = std::move(snap_res.value());
+        runner.set_active_lora_fingerprint(snap.fingerprint.lora_fingerprint);
         auto imp  = runner.import_prefix_kv(snap, /*pin_in_radix=*/true);
         if (!imp.ok()) {
             continue;
@@ -1513,24 +1651,27 @@ uint32_t ConversationCacheManager::prewarm_learned_prefixes(engine::IModelRunner
         }
         ++warmed;
     }
+    runner.set_active_lora_fingerprint(orig_lora_fp);
     prewarmed_count_.store(warmed, std::memory_order_release);
     return warmed;
 }
 
 std::optional<RestoredPrefix> ConversationCacheManager::lookup_best_prefix(
     std::span<const int32_t> query_tokens,
-    uint32_t min_usable_tokens) {
+    uint32_t min_usable_tokens,
+    uint64_t lora_fingerprint) {
     if (!initialized_) {
         return std::nullopt;
     }
     std::optional<RestoredPrefix> best;
     if (cfg_.ram_budget_bytes > 0u) {
-        best = ram_pool_.lookup_best(query_tokens, min_usable_tokens, fp_.swa_window);
+        best = ram_pool_.lookup_best(query_tokens, min_usable_tokens, fp_.swa_window, lora_fingerprint);
     }
 
     const uint32_t floor_tokens = best.has_value() ? best->usable_tokens : min_usable_tokens;
     if (disk_store_.enabled()) {
-        if (auto disk_hit = disk_store_.lookup_and_load(query_tokens, floor_tokens); disk_hit.has_value()) {
+        if (auto disk_hit = disk_store_.lookup_and_load(query_tokens, floor_tokens, lora_fingerprint);
+            disk_hit.has_value()) {
             if (cfg_.ram_budget_bytes > 0u) {
                 (void)ram_pool_.put(disk_hit->snapshot, disk_hit->pinned);
             }
@@ -1576,21 +1717,29 @@ void ConversationCacheManager::park_snapshot(engine::kv::KvPrefixSnapshot snap, 
     }
 }
 
-bool ConversationCacheManager::has_exact_prefix(std::span<const int32_t> block_aligned_tokens) const {
+bool ConversationCacheManager::has_exact_prefix(
+    std::span<const int32_t> block_aligned_tokens,
+    uint64_t lora_fingerprint) const {
     if (!initialized_ || !fp_.is_valid() || block_aligned_tokens.empty()) {
         return false;
     }
-    const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_, block_aligned_tokens);
+    engine::kv::KvCacheFingerprint fp_eff = fp_;
+    fp_eff.lora_fingerprint               = lora_fingerprint;
+    const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_eff, block_aligned_tokens);
     const bool in_ram  = (cfg_.ram_budget_bytes > 0u) && ram_pool_.has_key(key);
     const bool in_disk = disk_store_.enabled() && disk_store_.has_key(key);
     return in_ram || in_disk;
 }
 
-bool ConversationCacheManager::has_pinned_prefix(std::span<const int32_t> block_aligned_tokens) const {
+bool ConversationCacheManager::has_pinned_prefix(
+    std::span<const int32_t> block_aligned_tokens,
+    uint64_t lora_fingerprint) const {
     if (!initialized_ || !fp_.is_valid() || block_aligned_tokens.empty()) {
         return false;
     }
-    const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_, block_aligned_tokens);
+    engine::kv::KvCacheFingerprint fp_eff = fp_;
+    fp_eff.lora_fingerprint               = lora_fingerprint;
+    const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_eff, block_aligned_tokens);
     const bool in_ram  = (cfg_.ram_budget_bytes > 0u) && ram_pool_.is_key_pinned(key);
     const bool in_disk = disk_store_.enabled() && disk_store_.is_key_pinned(key);
     return in_ram || in_disk;
@@ -1598,11 +1747,12 @@ bool ConversationCacheManager::has_pinned_prefix(std::span<const int32_t> block_
 
 PromptLearnDecision ConversationCacheManager::observe_prompt(
     std::span<const int32_t> prompt_tokens,
-    bool explicit_ephemeral_hint) {
+    bool explicit_ephemeral_hint,
+    uint64_t lora_fingerprint) {
     if (!initialized_ || !cfg_.prompt_learn_enabled) {
         return PromptLearnDecision{};
     }
-    return learner_.observe_prompt(prompt_tokens, explicit_ephemeral_hint);
+    return learner_.observe_prompt(prompt_tokens, explicit_ephemeral_hint, lora_fingerprint);
 }
 
 void ConversationCacheManager::unpin_prefix_key(const std::string& key_hex) {

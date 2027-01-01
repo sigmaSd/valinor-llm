@@ -953,7 +953,7 @@ def check_telemetry_and_dryrun_schema(repo_root: Path) -> CheckSummary:
     vram_out_keys = extract_json_object_keys(fn_vram_to_j[0], fn_vram_to_j[1], lnc_cpp) if fn_vram_to_j else {}
     telem_out_keys = extract_json_object_keys(fn_telem_j[0], fn_telem_j[1], lnc_cpp) if fn_telem_j else {}
 
-    for vk in ("available", "pending", "fits", "source", "total_vram_mib", "budget_vram_mib", "weights_mib", "kv_mib", "scratch_mib", "dynamic_mib", "vision_mib", "summary"):
+    for vk in ("available", "pending", "fits", "source", "total_vram_mib", "budget_vram_mib", "weights_mib", "kv_mib", "scratch_mib", "dynamic_mib", "vision_mib", "lora_mib", "summary"):
         if vk not in vram_out_keys:
             findings.append(
                 Finding(

@@ -6,6 +6,117 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2027-01-01 — Valinor `v1.3.0` — Native Cascade-3 30B-A3B (`nemotron_h_moe`), Full LoRA Support, Elastic KV, Redesigned Launcher UI & Control-Plane Hardening (`v1.3.0`)
+
+- **Valinor Native Milestone M2 (`nemotron_h_moe` — `Nemotron-Labs-Cascade-3-30B-A3B`):**
+  - Full clean-room C++20/HIP Wave32 support for hybrid **Mamba-2 (`RecurrentBlock`, subtraction-free chunked SSD prefill + DFS tree verify) + 128-expert ReLU² MoE (`MoeBlock` across all 33 Tier-A quants + compact tail packing + `DynamicExpertCache`) + NoPE GQA + `DFlash2` + `TP=2` BAR1 P2P** with `Tekken` pre-tokenizer, Hermes XML tool-call parsing, uncapped default thinking, dynamic `StepParams` penalties in static HIP Graphs, lossless deterministic-tree `temp > 0` speculative verification, zero-split prefill with in-layer Mamba-2 checkpointing, and bounded recycled snapshot pool.
+  - **Official Tier-3 BetterBench `v26.12.2.2 --quick` (`81/81` Gate G2 PASS, `0` waived):**
+    - **CT 121 `2× RX 7900 XT TP=2` (`IQ4_NL_M`):** **`389.1 t/s`** decode (`+36.9%` vs Classic), `p99 = 9.44 ms`, **`45.3 ms`** cold TTFT, **`9,580 / 10,398 / 10,250 / 9,708 / 8,678 t/s`** prefill (`+50–59%`), **`729.9 t/s`** `-np 8` (`p99 = 38.6 ms`).
+    - **CT 121 `1× RX 7900 XT` (`IQ4_NL_M`):** **`268.1 t/s`** decode (`+16.0%`), `p99 = 13.61 ms`, **`72.1 ms`** cold TTFT, **`5,339 / 6,357 / 6,356 / 6,027 / 5,393 t/s`** prefill (`+2.4–20.7%`).
+    - **Win11 `1× RX 9070 XT 16 GiB` (`Q3_M` / `IQ4_NL_M`):** **`213.6 / 193.8 t/s`** decode (`+15.7% / +16.3%`), **`80.4 / 88.9 ms`** cold TTFT (`-59% / -67%`), **`5,522–7,107 / 5,029–6,582 t/s`** prefill (`+6–71%`), **`0.000 MiB` WDDM Shared spill**.
+  - Verified across **`38/38` Cascade-3 3-layer** and **`36/36` Muse-Glimmer 2-layer** quant slices (`0.000 MiB` spill), `34/34` GPU CTest both rigs, `22/22` ASan/TSan clean, `97.30%/90.95%` (Win11) & `97.16%/90.81%` (Linux) Zone-1 `llvm-cov` (`0` `LCOV_EXCL`), and `0 B` VGPR spill.
+- **Full LoRA Support (Issue #29) & Elastic KV (`--elastic-kv`):**
+  - Always-on `--lora-default` + per-request override/opt-out, LoRA-keyed multi-tier prefix/RAM/Disk KV cache reuse across turns, `token_embd` + `FfnGate`/`FfnUp` + attention/SSM/MoE projections, TP=2 sharded LoRA (`LoraTpShardPlan` incl. 5-slice `ssm_in` + row-parallel), architecture guard, GGUF LoRA scanner, Launcher LoRA UI, and Amethyst Violet VRAM bar segment.
+  - Wired `--elastic-kv` `DualTierPool` end-to-end into `MuseGlimmerRunner`, `NemotronHMoeRunner`, Autopilot VRAM budgeting, pin reclaim, `/api/snapshot`, and `/metrics`.
+- **Redesigned Launcher UI, New Sword Icon & Control-Plane Security Hardening:**
+  - Merged `feat/launcher-facelift` (live GPU VRAM tower panel, 5-page UI, detected model names, live other-app VRAM tracking, two-tone green Valinor sword icon across Windows/Linux/web) and hardened server (`/api/models/load` path confinement & zero-downtime preflight, `/metrics` auth & restricted CORS) and launcher (256-bit constant-time UI token, strict Host/Origin/CSRF guards, updater allowlist & traversal/command-injection hardening, Monitor `chat.js` XSS/CSP).
+
+### Detailed M2 Gate G2 Hardening & Cascade-3 Zero-Split Prefill Notes (`88b9f239d`)
+
+- **Cascade-3 Zero-Split Prefill, In-Layer Mamba-2 Checkpointing & Recycled Snapshot Pool (`valinor/engine/{include,src}/blocks/recurrent_block.*`, `models/nemotron_h_moe.*`, `server/src/scheduler.cpp`):**
+  - Eliminated `--cache-prompt` `snap_target` prefill splitting (which read 18 GB of MoE weights twice per cold prompt) and unrecycled 48 MiB `std::vector` `mmap` page-fault stalls by adding zero-extra-GEMM in-layer Mamba-2 mid-prefill checkpointing (`save_layer_checkpoint_async` inside `RecurrentBlock::forward_local`), pinning checkpoint slot 0 to `prompt_end` (preserving 99%+ prefix cache hits even when `<think>` is stripped on Turn 2), recycling host recurrent snapshot buffers via a bounded `recurrent_blob_freelist_` (`4×` lower untracked RAM: `1.5 GiB → 384 MiB`), and clamping solo speculative `target_nodes` to `remaining_toks` while preserving fixed `pad_to` HIP Graph reuse.
+  - Slashed `1×` RX 7900 XT Official BetterBench cold TTFT from `106.0 ms` → **`72.1 ms`**, lifted `2k` cold prefill **`+29.0%`** (`4,139 → 5,339 t/s`), lifted Win11 `Q3_M` `2k` prefill `+425 t/s` (`5,522 t/s`, `0.000 MiB` WDDM spill), and reached **`729.9 t/s`** (`p99 = 38.6 ms`) on CT 121 `2× TP -np 8`.
+- **Autopilot, MoE Budget Sentinel, Elastic KV & Multi-Shard Cache Hygiene (`valinor/core/src/{autopilot,dynamic_expert_cache,gguf,hw_probe_linux}.cpp`, `valinor/engine/src/{hooks/lora_hook,kv/elastic_kv,kv/radix_prefix_tree,models/{muse_glimmer,nemotron_h_moe},spec/dflash2_drafter}.cpp`, `valinor/server/src/{conversation_cache,main,protocol}.cpp`):**
+  - Matched mixed-VRAM `nemotron_h_moe` TP=2 Autopilot planning to `compute_moe_tp_shards()` (`960/896`) with per-rank `ALL_VRAM` & `min_r` MoE budget clamping, aligned Linux `+340 MiB` runtime driver overhead across plan & zone reporting (tightening `2× TP` Phase-0 drift to `-0.47%`), and replaced `0` with explicit `kUnlimitedMoeVramBudget = UINT64_MAX` so `0 B` cleanly forces 100% host-RAM experts.
+  - Accounted for `ffn_up_scratch_f16` in LoRA VRAM estimation, enforced `all_ranks_within_budget` across overrides/`--valinor-auto off`, bounded `--elastic-kv` under Autopilot VRAM budgets with Cascade-3 pin reclamation, zero-leak rollback, and fail-fast `ElasticKvMode::InPlace` rejection, added 3-window GGUF tensor payload + multi-shard cache fingerprinting, bounded `RadixPrefixTree` (`kMaxNamespaces = 256`) and `SystemPromptLearner` namespaces, and hardened `DFlash2Drafter::restore_after_prefill()` with RAII rollback.
+- **Server & Launcher Control-Plane Security, Parser & Monitor XSS Hardening (`valinor/server/src/{chat_template,http_server,main,monitor_store,output_parser,protocol,scheduler}.cpp`, `valinor/monitor/web/chat.js`, `tools/valinor-launcher/{launcher-core,updater,valinor-launcher,valinor-updater}.cpp`, `tools/valinor-launcher/web/app.js`):**
+  - Enforced `/api/models/load` syntactic path & `--models-dir` confinement, zero-downtime GGUF/arch/LoRA preflight before unloading active models, `/metrics` API-key auth & restricted loopback/same-host CORS, HTTP 400 validation for non-string `messages[].role`/`content[].type`, and `< 128`-token interleave telemetry in `scheduler.cpp`.
+  - Hardened `valinor-launcher` HTTP control plane with per-launch 256-bit constant-time UI tokens (`X-Valinor-Ui-Token` / `Bearer`, non-injected on non-loopback `--headless`), strict `Host`/`Origin`/`Sec-Fetch-Site`/`application/json` CSRF & DNS-rebinding guards, `update_repo` allowlisting (`chaples55/valinor-llm` unless `--update-repo`), strict asset-filename/GPU-family validation, PowerShell `-EncodedCommand` escaping, and Monitor `chat.js` DOM XSS + static CSP hardening.
+
+---
+
+## 2026-12-31 — Valinor Native M2 Audit Hardening, TP=2 LoRA Sharding, Elastic KV Wiring & Thermal/Concurrency Fixes
+
+- **TP=2+ LoRA Sharding, `FfnGate`/`FfnUp` SwiGLU LoRA & Architecture Guard (`valinor/engine/{include,src}/hooks/lora_hook.*`, `blocks/dense_ffn_block.*`, `blocks/recurrent_block.*`, `kernels/fused_ops.*`, `models/{muse_glimmer,nemotron_h_moe}.*`, `server/src/main.cpp`):**
+  - Added `LoraTpShardPlan` and `IModelRunner::build_lora_tp_shard_plan()` (binding GPU LoRA uploads after `runner->load()`): slices row-parallel (`attn_output`, `ffn_down`, `ssm_out`, `ffn_down_shexp`) `lora_a` columns per rank, packs the exact 5 gathered Mamba-2 `ssm_in` row slices (`z`, `x`, `B`, `C`, `dt`) per rank, validates contiguous col-parallel offsets (`attn_q/k/v/gate`, `ffn_gate/up`, `ffn_up_shexp`, `output`), and fails fast with actionable diagnostics if a multi-GPU shard plan is missing.
+  - Wired `ProjectionKind::FfnGate` & `FfnUp` LoRA inside `DenseFfnBlock::forward_swiglu_with_weights()` via Wave32 zero-spill `k_swiglu_mul_f16` across all 33 Tier-A quants (`0.000 ms` overhead / `0 B` scratch when inactive).
+  - Validated LoRA `general.architecture` against the loaded model architecture (rejecting explicit mismatches with `arch_mismatch` while allowing empty/legacy adapters).
+- **`--elastic-kv` Runtime Wiring (`valinor/engine/{include,src}/kv/elastic_kv.*`, `kernels/elastic_kv_kernels.hip`, `blocks/attention_block.*`, `models/{muse_glimmer,nemotron_h_moe}.*`, `server/src/main.cpp`):**
+  - Wired `ElasticKvConfig` / `ElasticKvController`, dual-tier far pools (`Q6`/`Q4`), `RadixPrefixTree` eviction hooks, static per-rank pair staging (zero mid-loop `hipMalloc`), TP=2 straddling GQA + batched mixed-tier attention (`k_elastic_kv_paged_attention_decode_batched`), exact near-pool `reclaimable_full_blocks()` accounting (eliminating free-block double-counting on tight `--elastic-kv-near` budgets), and `RunnerTelemetry` downquant counters into both `MuseGlimmerRunner` and `NemotronHMoeRunner` (`0 B` / `0.000 ms` overhead when `--elastic-kv` is off).
+- **Cascade-3 Runner, Kernels, Scheduler, Parser & Thermal/Concurrency Hardening:**
+  - **Aligned-K GEMM / SwiGLU decode fast path (`gemm_engine.cuh`):** Guarded subblock bounds checks in `run_gemm_decode_wmma_body` and `k_swiglu_decode_wmma` with `if constexpr (!kAlignedK)` across all 33 Tier-A quants, eliminating inner-loop K-tail branches when `K % 256 == 0`.
+  - **Drafter recovery & batched decode (`nemotron_h_moe.cpp`):** Fixed evicted-drafter recovery when long prompts abort before first speculative step (`pending_drafter_restore_ || drafter_->is_evicted()`), honored `repeat_last_n` in `decode_batch()`, added recurrent block checkpoints in `decode_batch()`, and guarded bounded `< 512`-token interleaved slices in `prefill_slice()` with async VRAM checkpoints (`-np 8` `p99` & throughput recovery).
+  - **Scheduler & default thinking (`scheduler.cpp`):** Added `DraftTree::prune_excluded_tokens()` + `decode_batch` premature-think-EOG recovery, caught worker-loop exceptions with structured HTTP 500 failure instead of process termination, fixed Muse pre-TTFT header-tree sibling probabilities to point-mass `1.0f`, left Cascade-3 `GenericThink` thinking uncapped by default unless explicit `reasoning_effort` or `reasoning_budget` is provided, and added closed-loop hysteresis interleave prefill chunking + Shortest-Remaining-Prefill-First (SRPF) slot selection with anti-starvation aging.
+  - **Thermal HealthGuard (`health_guard.{hpp,cpp}`, `scheduler.cpp`):** Preserved `draft_n_max_cap` on thermal-only `ThrottleLevel::Warm` (halving `draft_n_max` only under VRAM pressure or `Critical`), raised AMD RDNA `junction`/`hotspot` normalization offset to `-24°C`, and logged `ThrottleLevel` state transitions via structured diagnostics.
+  - **Parser, Protocol & Classic Windows Launcher (`output_parser.cpp`, `protocol.cpp`, `common/arg.cpp`, `tools/valinor-launcher/launcher-core.cpp`):** Replaced invalid Unicode surrogate entities with U+FFFD, added XML nesting depth analysis + declared-tool filtering for `<function=...>`, returned HTTP 400 on wrong JSON field types, and fixed Classic `parse_scaled_fname` (`rfind(':')`) + Launcher CSV escaping so Windows `C:\...` scaled LoRA paths start cleanly.
+- **Verification & Gate Tooling (`check_roofline_gate.py`, `dev_server_bench.py`, `test_muse_e2e.cpp`, `reference_cpu.*`):**
+  - Encoded `G2-W1` `2× TP` `rocprofv3` wall-time ceilings (`<= 15%` active / `<= 30%` unprofiled / `<= 36%` raw), added `cascade3-g2-iq4nlm` (`win_1x >= 170.0`) & `cascade3-g2-q8` (`G2-N1`) presets + `G2-W4` MoE roofline attribution, restored strict `0` cold-cache on multi-turn chat Pass 1+ via `POST /dev/reconfigure {"clear_kv": true}`, and restored `(Q8, Q8)` exact-token parity `true` using FP16-WMMA reference input rounding.
+
+---
+
+## 2026-12-31 — Valinor Native: LoRA VRAM Accounting & Launcher Memory Bar Color (WP 2.3C)
+
+- **Fast Zone-1 LoRA VRAM estimation & Autopilot accounting (`valinor/engine/src/hooks/lora_hook.cpp`, `valinor/core/src/autopilot.cpp`, `valinor/server/src/main.cpp`):**
+  - Added header-only GGUF tensor-table estimators `estimate_lora_gguf_vram_bytes()` and `estimate_lora_list_vram_bytes()` that compute exact per-rank FP16 LoRA GPU footprint (256-byte aligned `lora_a`/`lora_b` tensors + `max_batch * 256 * sizeof(float)` activation scratch) without reading bulk tensor payloads.
+  - Added `AutopilotInput::lora_weights_bytes` and `AutopilotPlan::planned_lora_mib` (serialized as `"planned_lora_mib"` in `--valinor-auto-dry-run --json` and printed in dry-run text). When `--lora` adapters are configured, Autopilot deducts per-rank LoRA VRAM before sizing MoE resident expert pools / `host_stream_ffn_layers` / `vram_fits` and includes `planned_lora_mib` in `planned_total_vram_mib` (zero-LoRA plans remain bit-identical).
+- **Launcher VRAM bar & reactivity (`tools/valinor-launcher/launcher-core.{h,cpp}`, `web/{style.css,app.js,tooltips.js}`, `valinor-launcher.cpp`):**
+  - Added `lora_mib` to `ValinorVramEstimate` and `/api/vram-estimate` JSON, parsing `"planned_lora_mib"` from Native dry-run (with file-size fallback for Classic estimates), and keeping LoRA add/toggle/remove reactive in the estimate fingerprint.
+  - Added an **Amethyst Violet** (`--lora`: `#9333ea` light / `#a855f7` dark) `LoRA` segment to the Launcher VRAM tower with hover highlighting and click-to-jump directly to the `LoRA` tuning section.
+
+---
+
+## 2026-12-31 — Valinor Native: Lossless Deterministic-Tree Speculative Verification & UTF-8 Safe Logprobs JSON
+
+- **What changed (`valinor/engine/src/kernels/tp_sampler.hip`, `reference_cpu.cpp`, `spec/tree_builder.cpp`, `spec/suffix_drafter.{hpp,cpp}`):**
+  - Deterministic speculative drafters (`DFlash2Drafter` best-first DFS trees and `SuffixDrafter` exact n-gram continuations) now emit point-mass `draft_probs = 1.0f` instead of heuristic/softmax scores `< 1.0f`.
+  - `k_gpu_dfs_reject_sample` and `cpu_reference_dfs_reject_sample` now verify deterministic-tree children (`draft_probs == nullptr` or `draft_probs[c] == 1.0f`) using exact sequential conditional acceptance ($\alpha_j = \min(1, p_j / R)$ with remaining mass $R = 1 - \sum_{i < j} p_i$ and zeroed rejected residual), matching exact target sampling $p(x)$ across arbitrary branching trees with zero greedy collapse on `temp > 0` while preserving `0 B` VGPR spill and GPU/CPU bit-identity.
+- **UTF-8 safe JSON & SSE serialization (`valinor/server/src/http_server.cpp`, `protocol.cpp`):**
+  - Outgoing JSON responses and SSE frames now use `nlohmann::json::error_handler_t::replace` so raw partial-UTF8 byte-fallback tokens in `top_logprobs` or deltas serialize cleanly as U+FFFD instead of throwing `type_error.316` (unlogged HTTP 500 empty body).
+
+---
+
+## 2026-12-31 — New Launcher UI
+
+- **What changed (`tools/valinor-launcher/web/{index.html,style.css,app.js}`):** The launcher has a new UI. A memory panel draws every GPU to scale with the parts of the model inside it, and says before loading whether the settings fit. Next to it are five pages: Overview, Tuning (all settings, replacing the Advanced popup), Requests, Log, and Settings (replacing the Settings popup).
+- **New controls:** discard pending changes, a context slider that ends at the model's own limit, server port and access from other devices, a collapsible memory panel, and a "From" column in the request log.
+- **New logo (`web/index.html`, `web/favicon.svg`, `valinor.ico`):** a two-tone green sword replaces the star in the header, the browser tab, the Windows app and installer icons, and the Linux app icon. The Windows icon has artwork fitted to the pixel grid at 16, 20, 24, 32 and 40 px.
+- **Default change:** the look follows the system. The six earlier themes are replaced by one light and one dark look, and a saved earlier theme counts as "follow the system".
+- **Detected model names (`tools/valinor-launcher/gguf-scanner.cpp`):** the title shows what the file is, not what it is called. The type and size come from the GGUF identity fields (`general.basename`, `general.name`, `general.size_label`), or from the architecture and the counted weights when those are missing or a hash. The quant is measured on the tensors of all parts: the type that at least 70% of the layer weights use, the declared type plus "mix" when it matches the most common one, or the average bits per weight. `model_caps` gains `type_name`, `quant_label` and `quant_detail`.
+- **The VRAM limit follows other apps:** the limit, the "fits" verdict and Autopilot's plan are made again within about a second when other apps take or free VRAM (4 seconds apart while one is still loading, and for Native). Before, that only happened when a setting changed. The limit is the card's size minus what other apps use. The budget Windows reports is only used for the part it always reserves, because it was seen jumping between 15.1 and 3.1 GiB at constant use.
+- **Our own server is not another app:** its VRAM is read per process on Windows. Changes made while it runs are judged by what is free once it has stopped, and a loaded model keeps the estimate it was started with. On Linux, other apps' use is held at its last value from before the start while a server runs. `vram_estimate` gains `idle_budget_mib` and `other_vram_mib`, and each GPU in telemetry gains `other_vram_mib`.
+- **Missing model files:** when the model file, or any part of a split model, is not on disk, the launcher now says so and gives no memory estimate. Before, it guessed a context size with no weights and could report "Fits". Links whose target is gone count as missing, so this covers cleaned-up Hugging Face caches. The state API gains `missing_files` (setting name to file name), and starting a split model with a missing part is refused with the part's name.
+- **Unchanged:** every launcher setting, API route, profile and saved file works as before.
+- **UI mock (`tools/valinor-launcher/web-mock/`):** a fake backend for working on the UI in a browser without building. It serves the same `web/` files as the binary and is not part of it.
+
+---
+
+## 2026-12-30 — Launcher Classic VRAM Estimate Uses Autopilot's Measured KV Cache Sizes
+
+- **What was wrong (`tools/valinor-launcher/launcher-core.cpp`):** The Classic pre-load estimate kept its own KV cache formula, which disagreed with the sizes Autopilot plans with. `muse-glimmer` was charged for 52 full-length layers with 8 KV heads (the model has 13 full-length layers with 2 heads, plus 39 sliding-window layers of 2,048 tokens), and `nemochonk` fell through to the generic formula. Long contexts that fit were reported as `Exceeds Local VRAM`. `qwen4exp` was too low, because its indexer and recurrent state were left out.
+- **Fix:** Both now use `valinor_kv_rank_mib()` in the new header-only `common/valinor-kv-estimate.h` (header-only because the Windows launcher must be able to estimate before `llama-common.dll` can load). Autopilot's own plans are unchanged.
+
+  | KV cache per GPU, `q8_0` / `q4_0`, 262,144 tokens | 1 GPU before | 1 GPU after | 2 GPUs before | 2 GPUs after |
+  |---|---:|---:|---:|---:|
+  | Muse-Glimmer-1.5-30B | 21.94 GiB | 1.49 GiB | 10.97 GiB | 0.77 GiB |
+  | NemoChonk-Nano-95B | 12.66 GiB | 1.11 GiB | 6.33 GiB | 1.11 GiB |
+  | Nemotron-Labs-Cascade-3-30B | 1.27 GiB | 0.35 GiB | 0.63 GiB | 0.18 GiB |
+  | Qwen4-35B-A3B | 2.11 GiB | 2.76 GiB | 1.05 GiB | 1.74 GiB |
+
+- **KV types:** `q4_0` is now sized as ggml `Q4_0` (18 bytes per 32 values), `q6` counts as `q8_0` on Classic, which is what it falls back to, and `auto` follows Autopilot when it picks `q8_0 / q8_0`. `--parallel` is included.
+- **API:** `vram_estimate` gains `kv_host_mib`, the KV cache kept in system RAM across all GPUs (`0` when there is none, or when the estimate comes from the Native dry run, which does not report it).
+- Other architectures still use the generic formula, and the Native dry-run estimate is unchanged.
+
+---
+
+## 2026-12-30 — Request Log Shows Who Sent Each Request (API Key Name or IP)
+
+- **Servers:** `/api/requests` and the `active_slots` in `/api/snapshot` gain `api_key_name` on both engines (`null` when no key was required). Only the name is recorded, never the key or anything derived from it. It is also kept in the saved request history.
+- **Where the name comes from:** the comment line directly above a key in `--api-key-file`, which `valinor-launcher` already writes. Native already read it; Classic (`tools/server/server-http.cpp`) now does too, by the same rule. Renaming a key applies to new requests without a restart. Keys given with `--api-key` have no name on Classic.
+- **Launcher:** telemetry passes on `client_ip`, `client_name` and `api_key_name` for active and recent requests. Classic's request list is still read from its log, which does not name the sender, so the launcher now also asks `/api/requests` after a request finishes and matches the rows by server process and task id.
+- **Note:** anyone holding a valid key can read these names through the Monitor page or API, as they already could the addresses.
+
+---
+
 ## 2026-12-30 — Valinor Native Developer Preview (`Muse-Glimmer 30B`, 33-Quant Matrix, RDNA 4 Native FP8 WMMA, Smart Disk KV & Launcher/Monitor Upgrades) (`v1.2.0`)
 
 - **Clean-Room Valinor Native Engine (`/valinor/`, Developer Preview — Opt-In in Launcher & `VALINOR_ENGINE=native`):**

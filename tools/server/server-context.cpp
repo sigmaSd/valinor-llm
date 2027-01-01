@@ -4971,6 +4971,7 @@ private:
                             ev.client.via     = slot.task->client_via;
                             ev.client.site    = slot.task->client_site;
                             ev.client.country = slot.task->client_country;
+                            ev.client.key_name = slot.task->client_key_name;
                             monitor_get_moe_totals(ev.moe_hits, ev.moe_probes);
                             monitor->on_slot_start(ev);
                         }
@@ -6497,6 +6498,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 task.client_via     = std::move(ci.via);
                 task.client_site    = std::move(ci.site);
                 task.client_country = std::move(ci.country);
+                task.client_key_name = std::move(ci.key_name);
             }
 
             // prepare child tasks

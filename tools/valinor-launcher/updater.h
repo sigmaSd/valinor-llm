@@ -64,6 +64,17 @@ std::string valinor_get_config_dir_override();
 void        valinor_set_relaunch_args(const std::vector<std::string> & args);
 std::vector<std::string> valinor_get_relaunch_args();
 bool        valinor_is_valid_sha256_hex(const std::string & sha);
+bool        valinor_is_valid_github_repo_slug(const std::string & repo);
+void        valinor_set_allowed_update_repo_override(const std::string & repo);
+std::string valinor_get_allowed_update_repo_override();
+bool        valinor_is_trusted_update_repo(const std::string & repo);
+bool        valinor_is_safe_asset_filename(const std::string & fname);
+bool        valinor_is_allowed_rocm_family(const std::string & gpu_family);
+bool        valinor_escape_ps_single_quoted(const std::string & in, std::string & out);
+bool        valinor_build_ps_expand_archive_script(
+    const std::string & archive_path,
+    const std::string & dest_dir,
+    std::string & script_out);
 bool        valinor_can_rollback();
 
 // Fetch manifest.json from the latest versioned GitHub Release and compare against VALINOR_GIT_SHA

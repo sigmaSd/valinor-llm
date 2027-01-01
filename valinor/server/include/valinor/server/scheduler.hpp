@@ -6,6 +6,7 @@
 #include "valinor/engine/bench/auto_tuner.hpp"
 #include "valinor/engine/bench/bench_runner.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/engine/vision/muse_vision.hpp"
@@ -59,9 +60,25 @@ struct QueueCandidateInfo {
     int64_t aging_step_ns = 5'000'000'000LL) noexcept;
 
 // Dynamic prefill chunk cap when interleaving with active decode slots under --decode-deadline-ms.
+// Closed-loop hysteresis controller: uses conservative ~64 tok @ 50 ms when unmeasured, and adapts
+// smoothly in 16-token KV-block steps based on observed full-slice latency vs decode_deadline_ms.
 [[nodiscard]] uint32_t compute_interleave_prefill_chunk(
     uint32_t configured_chunk,
-    uint32_t decode_deadline_ms) noexcept;
+    uint32_t decode_deadline_ms,
+    double last_slice_ms = 0.0,
+    uint32_t last_slice_tokens = 0u,
+    double last_decode_ms = 0.0) noexcept;
+
+struct PrefillCandidateInfo {
+    uint32_t remaining_tokens = 0u;
+    uint32_t deferred_turns   = 0u;
+    int64_t  t_start_ns       = 0;
+};
+
+// Shortest-Remaining-Prefill-First (SRPF) selector with deterministic anti-starvation aging.
+[[nodiscard]] size_t select_next_prefill_slot_index(
+    std::span<const PrefillCandidateInfo> candidates,
+    uint32_t max_deferrals = 8u) noexcept;
 
 // ---------------------------------------------------------------------------
 // Continuous-Batching Slot-Indexed ServerScheduler (ADR-0007, ADR-0009, TSan-Clean)
@@ -146,6 +163,7 @@ struct AutoTuneJobStatus {
 };
 
 struct LoadedModelBundle {
+    std::shared_ptr<engine::hooks::LoraHook>          lora_hook; // Destroyed AFTER runner (runner holds non-owning ILoRAHook*)
     std::unique_ptr<engine::IModelRunner>             runner;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder; // Destroyed BEFORE runner!
     std::unique_ptr<engine::IDrafter>                 drafter;
@@ -156,11 +174,13 @@ struct LoadedModelBundle {
     std::string                                       model_path;
     std::string                                       draft_model_path;
     std::string                                       mmproj_path;
-    std::string                                       loop_adapter_path;
-    ModelLoadSpec                                     load_options{};
+    std::string                                               loop_adapter_path;
+    ModelLoadSpec                                             load_options{};
+    std::optional<std::vector<engine::hooks::ActiveLoraRef>>  default_lora_adapters;
 };
 
-using ModelLoaderFn = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
+using ModelLoaderFn    = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
+using ModelPreflightFn = std::function<core::Status(const ModelLoadSpec&)>;
 
 struct SchedulerConfig {
     std::string           model_id;
@@ -181,6 +201,8 @@ struct SchedulerConfig {
     uint32_t           idle_unload_sec          = 0u;
     bool               auto_reload_on_request   = true;
     uint32_t           idle_park_delay_ms       = 2000u; // Deferred idle D2H KV park delay (0 = immediate)
+    std::vector<engine::hooks::ActiveLoraRef> default_lora_adapters; // Startup --lora-default adapters
+    ModelPreflightFn   model_preflight{};       // Optional preflight validator run BEFORE unload_model_on_worker()
 };
 
 struct PreTtftHeaderCandidates {
@@ -268,7 +290,8 @@ public:
         std::shared_ptr<void> initial_aux_owner = nullptr,
         std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr,
         MonitorStore* monitor_store = nullptr,
-        std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder = nullptr);
+        std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder = nullptr,
+        std::shared_ptr<engine::hooks::LoraHook> initial_lora_hook = nullptr);
 
     ~ServerScheduler();
 
@@ -307,6 +330,7 @@ public:
     [[nodiscard]] uint32_t    max_ctx() const noexcept;
     [[nodiscard]] uint32_t    world_size() const noexcept;
     [[nodiscard]] uint32_t    num_slots() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+    [[nodiscard]] std::vector<std::string> registered_lora_ids() const;
 
 private:
     struct SlotContext {
@@ -340,8 +364,9 @@ private:
         std::vector<int32_t>                               raw_generated_tokens;
         std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>> slot_vision_embeds;
         std::vector<engine::ImageEmbeddingSpan>            slot_image_spans;
-        uint32_t                                           prompt_cursor        = 0u;
-        uint32_t                                           effective_max_tokens = 0u;
+        uint32_t                                           prompt_cursor          = 0u;
+        uint32_t                                           prefill_deferred_turns = 0u;
+        uint32_t                                           effective_max_tokens   = 0u;
         uint32_t                                           seq_len_current      = 0u;
         std::vector<int32_t>                               full_history;
         int32_t                                            cur_tok              = -1;
@@ -355,9 +380,14 @@ private:
         bool                                               restored_loop        = false;
         uint32_t                                           restored_loop_base   = 1u;
         bool                                               allow_prompt_cache   = true;
+        uint64_t                                           lora_fingerprint     = 0ull;
         uint32_t                                           pending_learned_prefix_tokens = 0u;
         bool                                               should_park_on_finish = false;
         bool                                               skip_pre_ttft_header  = false;
+        std::deque<int32_t>                                forced_tokens_queue;
+        int32_t                                            effective_reasoning_budget = -1;
+        bool                                               think_close_forced         = false;
+        bool                                               think_close_started_pop    = false;
         std::string                                        stop_pending;
         ParserFormat                                       effective_parser_fmt = ParserFormat::Plain;
         std::unique_ptr<StreamingOutputParser>             parser;
@@ -411,7 +441,12 @@ private:
         bool sync_cache_manager);
     void rebuild_grammar_cache_for_tokenizer();
     void park_slot_kv_on_finish(SlotContext& slot);
-    void enqueue_pending_idle_park(std::vector<int32_t> tokens, uint32_t l_full, uint32_t l_prompt, bool pinned = false);
+    void enqueue_pending_idle_park(
+        std::vector<int32_t> tokens,
+        uint32_t l_full,
+        uint32_t l_prompt,
+        bool pinned = false,
+        uint64_t lora_fingerprint = 0ull);
     [[nodiscard]] int64_t next_idle_park_due_ns() const noexcept;
     void flush_pending_idle_parks(bool force_all);
     void sync_cached_model_state();
@@ -428,6 +463,8 @@ private:
         SlotContext& slot,
         int32_t tok_id,
         const engine::spec::CpuSampleResult* cpu_detail);
+    void try_recover_premature_think_eog(SlotContext& slot, int32_t& tok);
+    void populate_tree_eog_exclusions(engine::TreeConfig& tcfg) const;
     void dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas);
     void feed_slot_stop_holdback(SlotContext& slot, std::string_view piece, bool is_final_flush);
     void finish_slot_ok(SlotContext& slot);
@@ -439,12 +476,16 @@ private:
     void update_slot_snapshot(const SlotContext& slot);
     void refresh_cached_telemetry();
     void release_lazy_vision_for_drafter_if_needed() noexcept;
+    [[nodiscard]] core::Status bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters);
 
     SchedulerConfig                           cfg_{};
-    // Strict member destruction order: drafter_ -> aux_owner_ -> modality_encoder_ -> vision_encoder_ -> runner_ -> grammar_cache_ -> tokenizer_
+    // Strict member destruction order: drafter_ -> aux_owner_ -> modality_encoder_ -> vision_encoder_ -> runner_ -> lora_hook_ -> grammar_cache_ -> tokenizer_
     engine::vocab::Tokenizer                           tokenizer_;
     ChatTemplateEngine                                 chat_template_;
     engine::spec::GrammarCompilerCache                 grammar_cache_;
+    std::shared_ptr<engine::hooks::LoraHook>           lora_hook_;
+    std::vector<engine::hooks::ActiveLoraRef>          last_bound_lora_;
+    uint64_t                                           last_bound_lora_fp_ = 0ull;
     std::unique_ptr<engine::IModelRunner>              runner_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder_;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder_;
@@ -463,10 +504,11 @@ private:
 
     struct PendingIdlePark {
         std::vector<int32_t> tokens;
-        uint32_t             l_full      = 0u;
-        uint32_t             l_prompt    = 0u;
-        int64_t              ready_at_ns = 0;
-        bool                 pinned      = false;
+        uint32_t             l_full           = 0u;
+        uint32_t             l_prompt         = 0u;
+        int64_t              ready_at_ns      = 0;
+        bool                 pinned           = false;
+        uint64_t             lora_fingerprint = 0ull;
     };
 
     struct RecentTurnTokens {
@@ -485,8 +527,12 @@ private:
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;
     uint32_t                                  last_applied_tree_n_   = 0u;
-    uint32_t                                  prefill_rr_cursor_     = 0u;
-    int64_t                                   last_decode_tick_ns_   = 0;
+    uint32_t                                  prefill_rr_cursor_            = 0u;
+    double                                    ema_interleave_slice_ms_      = 0.0;
+    uint32_t                                  last_interleave_slice_tokens_ = 0u;
+    double                                    ema_decode_step_ms_           = 0.0;
+    int64_t                                   last_decode_tick_ns_          = 0;
+    core::ThrottleLevel                       last_logged_throttle_level_ = core::ThrottleLevel::Normal;
 
     mutable std::mutex                        queue_mu_;
     std::condition_variable                   queue_cv_;
@@ -508,6 +554,7 @@ private:
     std::string                               cached_mmproj_path_;
     std::string                               cached_loop_adapter_path_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> cached_vision_ref_;
+    std::vector<std::string>                  cached_lora_ids_;
     BenchJobStatus                            bench_status_{};
     AutoTuneJobStatus                         autotune_status_{};
     std::string                               cached_architecture_       = "none";

@@ -10,6 +10,9 @@ ModelRegistry& ModelRegistry::global() {
         (void)r.register_architecture("muse-glimmer", []() {
             return make_muse_glimmer_runner();
         });
+        (void)r.register_architecture("nemotron_h_moe", []() {
+            return make_nemotron_h_moe_runner();
+        });
         for (const char* dense_arch : {"llama", "qwen2", "qwen3", "mistral"}) {
             (void)r.register_architecture(dense_arch, []() {
                 return make_standard_dense_runner();

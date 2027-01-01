@@ -52,6 +52,14 @@ public:
 
     void attach_kv_manager(PagedKvManager* kv_manager);
 
+    static constexpr size_t kMaxNamespaces = 256u;
+
+    // Partitions prefix roots by logical namespace (0ull = base model, non-zero = LoRA fingerprint).
+    // All namespaces share the same physical PagedKvManager LRU eviction & unpinning pool.
+    void                   set_active_namespace(uint64_t ns) noexcept { active_namespace_ = ns; }
+    [[nodiscard]] uint64_t active_namespace() const noexcept { return active_namespace_; }
+    [[nodiscard]] size_t   namespace_count() const noexcept { return roots_.size(); }
+
     // Matches complete 16-token blocks of `tokens` from root.
     // Never returns a false match even on identical 64-bit hashes (exact 16-token verification!).
     // Respects SWA boundary cleanly: verifies SWA tail block generations for hybrid SWA models.
@@ -97,6 +105,7 @@ public:
 
 private:
     struct Node {
+        uint64_t                                          namespace_id  = 0;
         uint64_t                                          block_hash    = 0;
         std::array<int32_t, kernels::kKvBlockSize>        tokens{};
         int32_t                                           full_block_id = -1;
@@ -133,14 +142,23 @@ private:
     void collect_evictable_leaves(Node* node, std::vector<Node*>& out) const;
     void remove_node_from_parent(Node* node);
 
-    PagedKvManager*                       kv_manager_ = nullptr;
-    BlockHashFn                           hash_fn_;
-    std::unique_ptr<Node>                 root_;
-    std::unordered_map<int32_t, Node*>    block_to_node_;
-    size_t                                node_count_          = 0;
-    size_t                                pinned_prefix_count_ = 0;
-    uint64_t                              tick_                = 1;
-    RadixTreeStats                        stats_{};
+    [[nodiscard]] static bool is_root_node(const Node* n) noexcept {
+        return n == nullptr || n->parent == nullptr;
+    }
+    [[nodiscard]] Node* find_root(uint64_t ns) const noexcept;
+    [[nodiscard]] Node* get_or_create_root(uint64_t ns);
+    void                prune_empty_namespace(uint64_t ns) noexcept;
+    [[nodiscard]] bool  evict_oldest_idle_namespace();
+
+    PagedKvManager*                                    kv_manager_ = nullptr;
+    BlockHashFn                                        hash_fn_;
+    std::unordered_map<uint64_t, std::unique_ptr<Node>> roots_;
+    uint64_t                                           active_namespace_    = 0ull;
+    std::unordered_map<int32_t, Node*>                 block_to_node_;
+    size_t                                             node_count_          = 0;
+    size_t                                             pinned_prefix_count_ = 0;
+    uint64_t                                           tick_                = 1;
+    RadixTreeStats                                     stats_{};
 };
 
 } // namespace valinor::engine::kv

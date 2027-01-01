@@ -1,932 +1,316 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="day" data-boot>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Valinor Launcher</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+<script>
+  /* The look is known only once /api/settings answers (the launcher uses a new port, so new storage, every launch).
+     Until then paint the system's look and keep the page blank, so nothing flashes or jumps. */
+  (function(){var d=document.documentElement,t='auto';try{t=localStorage.getItem('valinor-stack-look')||t;}catch(e){}
+  if(t!=='day'&&t!=='night')t=matchMedia('(prefers-color-scheme: dark)').matches?'night':'day';d.dataset.theme=t;setTimeout(function(){d.removeAttribute('data-boot');},1500);})();
+</script>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 
-<!-- TOP HEADER BAR -->
-<header class="top-bar">
-  <div class="brand-wrap">
-    <div class="brand" id="brand"></div>
-    <span class="pill" id="status-pill"><i></i><span id="status-text">Stopped</span></span>
-    <span class="tag hot-tag" id="engine-badge" hidden title="Running Valinor Native clean-room RDNA 3/4 inference engine">Native (Preview)</span>
-    <span class="hw-sub" id="hw-banner">Detecting hardware…</span>
-  </div>
-  <div class="top-spacer"></div>
-  <div class="top-actions">
-    <button type="button" id="btn-start-stop" class="primary">▶ Start Server</button>
-    <button type="button" id="btn-hot-reload" class="gold" hidden>⚡ Hot Reload</button>
-    <button type="button" id="btn-apply-restart" class="gold" hidden>↻ Apply &amp; Restart</button>
-    <button type="button" id="btn-open-webui" disabled>Open WebUI</button>
-    <div class="theme-picker" id="theme-picker"></div>
-    <button type="button" id="btn-open-settings" class="btn-dot">⚙ Settings<span class="dot" id="update-dot" hidden></span></button>
-  </div>
-</header>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-chev" viewBox="0 0 12 12"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-check" viewBox="0 0 12 12"><path d="M2.2 6.4 5 9l4.8-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 14 14"><path d="M5 5h6.5v6.5H5zM9 5V2.5H2.5V9H5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="i-img" viewBox="0 0 14 14"><path d="M2.5 2.5h9v9h-9zM2.8 10l2.7-2.8 1.8 1.7 1.5-1.4 2.4 2.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="8.6" cy="5.3" r=".9" fill="currentColor"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 16 16"><path d="M3 2.75h10c.7 0 1.25.55 1.25 1.25v8c0 .7-.55 1.25-1.25 1.25H3c-.7 0-1.25-.55-1.25-1.25V4c0-.7.55-1.25 1.25-1.25ZM6.25 2.75v10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+  <symbol id="i-sword" viewBox="0 0 1000 1000"><path d="M0 1000 186 638 472 352V528ZM1000 0H828V60L686 202H198L314 318H682Z" fill="#1fc795"/><path d="M0 1000 362 814 648 528H472ZM1000 0V172H940L798 314V802L682 686V318Z" fill="#00845a"/></symbol>
+</svg>
 
-<!-- DYNAMIC BANNERS (Updates & ROCm Missing) -->
-<div class="banners" id="banners">
-  <div class="alert-bar" id="banner-update" hidden>
-    <div class="alert-msg">
-      <span class="tag hot-tag">Update</span>
-      <span id="banner-update-text">New release available</span>
-    </div>
-    <div class="alert-actions">
-      <div style="width:160px" id="banner-update-prog-wrap" hidden><div class="progress-bar"><span id="banner-update-prog" style="width:0%"></span></div></div>
-      <button type="button" id="btn-banner-update" class="gold sm">Update &amp; Restart</button>
-      <button type="button" id="btn-banner-dismiss" class="sm">Later</button>
-    </div>
-  </div>
-  <div class="alert-bar danger" id="banner-rocm" hidden>
-    <div class="alert-msg">
-      <span class="tag" id="banner-rocm-tag" style="color:var(--danger-ink);border-color:var(--danger-line)">ROCm Missing</span>
-      <span id="banner-rocm-text">AMD ROCm runtime not detected.</span>
-    </div>
-    <div class="alert-actions">
-      <div style="width:160px" id="banner-rocm-prog-wrap" hidden><div class="progress-bar"><span id="banner-rocm-prog" style="width:0%"></span></div></div>
-      <button type="button" id="btn-rocm-auto" class="gold sm">Auto-Download ROCm 10.2</button>
-      <button type="button" id="btn-rocm-browse" class="sm">Select Folder…</button>
-      <button type="button" id="btn-rocm-guide" class="sm">Install Guide</button>
-      <button type="button" id="btn-rocm-recheck" class="sm">Re-check</button>
-    </div>
-  </div>
-</div>
+<div class="app" id="app" data-view="overview" data-run="stopped">
 
-<!-- MAIN 2-COLUMN WORKSPACE (Equal Height Columns Aligned at Bottom) -->
-<main class="workspace">
+  <!-- The stack: every GPU drawn to scale, with the model's parts piled inside it. Stays put on every page. -->
+  <aside class="mem" aria-label="Memory">
+    <div class="brand"><button type="button" class="mem-tog" id="btn-mem" aria-controls="towers" aria-expanded="true"><svg aria-hidden="true"><use href="#i-panel"/></svg></button><svg class="sword" aria-hidden="true"><use href="#i-sword"/></svg><span class="word">Valinor</span></div>
 
-  <!-- LEFT COLUMN: Profile Bar + Local Model Files + Configuration -->
-  <div class="col">
+    <div class="verdict" aria-live="polite">
+      <h2 id="v-title">Memory</h2>
+      <p id="v-sub">Detecting hardware</p>
+    </div>
+    <div class="fixes" id="v-fixes" hidden></div>
 
-    <!-- Profile Bar -->
-    <section class="panel" style="padding:10px 14px">
-      <div class="profile-bar">
-        <label for="prof-select" style="display:inline-flex;align-items:center;gap:5px">Profile <span class="tip-q" data-tip="profile" tabindex="0">?</span></label>
-        <div class="prof-combo">
-          <select id="prof-select" aria-label="Saved profile"><option value="">— Select profile —</option></select>
-          <input type="text" id="prof-name" placeholder="Profile name to save…" aria-label="Profile name">
+    <div class="towers" id="towers">
+      <svg class="leaders" id="leaders" aria-hidden="true"></svg>
+      <div class="tower-set" id="tower-set"></div>
+      <div class="tlabels" id="tlabels"></div>
+    </div>
+
+    <div class="load" id="gpu-load" aria-label="GPU compute load"></div>
+
+    <div class="ram">
+      <div class="ram-head"><span>System RAM</span><b id="ram-val">–</b></div>
+      <div class="ram-bar" id="ram-bar"><i id="ram-own"></i><i id="ram-ctx" hidden><u></u></i><i id="ram-other"></i></div>
+      <p id="ram-sub">&nbsp;</p>
+    </div>
+  </aside>
+
+  <div class="work">
+    <header class="bar">
+      <nav class="tabs" id="tabs" aria-label="Pages">
+        <button type="button" data-view="overview" aria-current="page">Overview</button>
+        <button type="button" data-view="tuning">Tuning</button>
+        <button type="button" data-view="requests">Requests</button>
+        <button type="button" data-view="log">Log</button>
+        <button type="button" data-view="app">Settings<i class="flag" id="upd-flag" title="Update available" hidden></i></button>
+      </nav>
+      <button type="button" class="prof-btn" id="btn-profile" aria-haspopup="dialog" aria-expanded="false"><span class="dim">Profile</span><span class="prof-name" id="prof-name">None</span><svg class="i"><use href="#i-chev"/></svg></button>
+    </header>
+
+    <section class="hero" id="hero" aria-label="Server">
+      <div class="hero-top">
+        <p class="status" id="status"><i class="st-mark"></i><span id="st-text">Stopped</span></p>
+        <span class="sr" id="st-say" role="status"></span>
+        <div class="hero-act">
+          <button type="button" class="addr" id="btn-addr" title="Copy server address" hidden><span id="addr-text"></span><svg class="i"><use href="#i-copy"/></svg></button>
+          <button type="button" class="btn big" id="btn-stop" hidden>Stop</button>
+          <button type="button" class="btn big solid" id="btn-chat" hidden>Open WebUI</button>
+          <button type="button" class="btn big solid" id="btn-start" hidden>Start server</button>
         </div>
-        <button type="button" id="btn-prof-save" class="sm">Save</button>
-        <button type="button" id="btn-prof-del" class="sm danger" disabled>Delete</button>
-        <button type="button" id="btn-reset-safe" class="sm" title="Reset tuning knobs to Autopilot safe defaults">Reset</button>
       </div>
+      <h1 id="title">&nbsp;</h1>
     </section>
 
-    <!-- Model, Drafter & Vision Files (Local GGUF Auto-Discovery) -->
-    <section class="panel">
-      <div class="panel-hdr">
-        <h2>Model, Drafter &amp; Vision Files</h2>
-        <div style="display:flex;gap:6px;align-items:center">
-          <small id="scan-count">Scanning local GGUFs…</small>
-          <button type="button" id="btn-rescan" class="sm" title="Rescan local folders for GGUF files">↻ Rescan</button>
-        </div>
+    <div class="notices" id="notices">
+      <div class="notice" id="n-update" hidden>
+        <p id="n-update-text"></p>
+        <div class="prog" id="n-update-prog" hidden><i></i></div>
+        <button type="button" class="btn" id="btn-n-update">Update and restart</button>
+        <button type="button" class="link" id="btn-n-later">Later</button>
       </div>
-
-      <div class="file-rows">
-        <div class="file-row">
-          <div class="file-lbl">Model (-m) <span class="tip-q" data-tip="model_path" tabindex="0">?</span></div>
-          <div class="file-combo">
-            <select id="sel-model"></select>
-            <div class="file-path-hint" id="hint-model"></div>
-          </div>
-          <div class="file-btns">
-            <button type="button" class="sm" data-browse="model_path" data-filter="gguf">Browse…</button>
-            <button type="button" class="icon-btn" data-clear="model_path" title="Clear" aria-label="Clear model"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
-          </div>
-        </div>
-
-        <div class="file-row" id="row-draft">
-          <div class="file-lbl">Drafter (-md) <span class="tip-q" data-tip="draft_path" tabindex="0">?</span></div>
-          <div class="file-combo">
-            <select id="sel-draft"></select>
-            <div class="file-path-hint" id="hint-draft"></div>
-          </div>
-          <div class="file-btns">
-            <button type="button" class="sm" data-browse="draft_path" data-filter="gguf">Browse…</button>
-            <button type="button" class="icon-btn" data-clear="draft_path" title="Clear" aria-label="Clear drafter"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
-          </div>
-        </div>
-
-        <div class="file-row" id="row-vocab">
-          <div class="file-lbl">Draft Vocab <span class="tip-q" data-tip="vocab_path" tabindex="0">?</span></div>
-          <div class="file-combo">
-            <select id="sel-vocab"></select>
-            <div class="file-path-hint" id="hint-vocab"></div>
-          </div>
-          <div class="file-btns">
-            <button type="button" class="sm" data-browse="vocab_path" data-filter="bin">Browse…</button>
-            <button type="button" class="icon-btn" data-clear="vocab_path" title="Clear" aria-label="Clear draft vocab"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
-          </div>
-        </div>
-
-        <div class="file-row" id="row-mmproj">
-          <div class="file-lbl">Vision (mmproj) <span class="tip-q" data-tip="mmproj_path" tabindex="0">?</span></div>
-          <div class="file-combo">
-            <select id="sel-mmproj"></select>
-            <div class="file-path-hint" id="hint-mmproj"></div>
-          </div>
-          <div class="file-btns">
-            <button type="button" class="sm" data-browse="mmproj_path" data-filter="gguf">Browse…</button>
-            <button type="button" class="icon-btn" data-clear="mmproj_path" title="Clear" aria-label="Clear vision projector"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Main Configuration Card -->
-    <section class="panel grow" id="card-config">
-      <div class="panel-hdr">
-        <h2>Configuration <small>(Hardware-Safe Defaults)</small></h2>
-        <div style="display:flex;align-items:center;gap:6px">
-          <span class="tag dec" id="model-family-badge" hidden></span>
-        </div>
-      </div>
-
-      <!-- Pre-Load Estimated VRAM Banner -->
-      <div class="vram-est-box muted" id="vram-est-box">
-        <div class="vram-est-top">
-          <div class="vram-est-title">
-            <span id="vram-est-label">Est. VRAM</span>
-            <span class="tip-q" data-tip="vram_estimate" tabindex="0">?</span>
-          </div>
-          <div class="vram-est-right">
-            <b class="vram-est-readout" id="vram-est-readout">—</b>
-            <span class="tag" id="vram-est-pill" hidden></span>
-          </div>
-        </div>
-        <div class="vram-est-bar" id="vram-est-bar-wrap" hidden>
-          <span id="vram-est-bar" style="width:0%"></span>
-        </div>
-        <div class="vram-est-sub" id="vram-est-sub">Select a model to estimate VRAM usage</div>
-      </div>
-
-      <div class="cfg-top-row">
-        <label class="check-lbl">
-          <input type="checkbox" id="cfg-autopilot">
-          <span>Valinor Autopilot (auto kernels &amp; defaults)</span>
-          <span class="tip-q" data-tip="autopilot" tabindex="0">?</span>
-        </label>
-        <div id="wrap-ple-ram" style="display:flex;align-items:center;gap:6px">
-          <span class="field-lbl"><span class="name">PLE Table</span> <span class="tip-q" data-tip="ple_ram" tabindex="0">?</span></span>
-          <select id="cfg-ple-ram" style="width:128px">
-            <option value="0">Auto</option>
-            <option value="1">Force RAM</option>
-            <option value="2">Force Disk</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="cfg-top-row" id="wrap-engine-row" style="margin-top:6px">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%">
-          <span class="field-lbl"><span class="name">Engine</span> <span class="tip-q" data-tip="engine_mode" tabindex="0">?</span></span>
-          <select id="cfg-engine-mode" style="min-width:230px;max-width:290px">
-            <option value="classic">Valinor Classic (llama.cpp)</option>
-            <option value="native">Valinor Native (Developer Preview)</option>
-          </select>
-          <small id="cfg-engine-hint" style="color:var(--mute);font-size:11.5px;flex:1;min-width:160px"></small>
-        </div>
-      </div>
-
-      <div class="cfg-grid">
-        <div class="cfg-field">
-          <div class="field-lbl"><label for="cfg-ctx" class="name">Context (-c)</label> <span class="tip-q" data-tip="n_ctx" tabindex="0">?</span></div>
-          <input type="text" id="cfg-ctx" name="n_ctx" list="ctx-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 65536 or 96k">
-          <datalist id="ctx-presets">
-            <option value="8192">8,192 (8K)</option>
-            <option value="16384">16,384 (16K)</option>
-            <option value="32768">32,768 (32K)</option>
-            <option value="65536">65,536 (64K)</option>
-            <option value="131072">131,072 (128K)</option>
-            <option value="262144">262,144 (256K)</option>
-            <option value="524288">524,288 (512K)</option>
-            <option value="1048576">1,048,576 (1M)</option>
-          </datalist>
-        </div>
-
-        <div class="cfg-field" id="wrap-cache-disk">
-          <div class="field-lbl"><label for="cfg-cache-disk" class="name">KV Disk Cache (MiB)</label> <span class="tag aqua" id="tag-cache-disk-mode" title="Active in Valinor Native engine">Native</span> <span class="tip-q" data-tip="cache_disk" tabindex="0">?</span></div>
-          <input type="text" id="cfg-cache-disk" name="cache_disk_mib" list="cache-disk-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 16384 or 16g (0 = Off)">
-          <datalist id="cache-disk-presets">
-            <option value="0">0 (Off)</option>
-            <option value="4096">4,096 (4 GiB)</option>
-            <option value="8192">8,192 (8 GiB)</option>
-            <option value="16384">16,384 (16 GiB · Default)</option>
-            <option value="32768">32,768 (32 GiB)</option>
-            <option value="65536">65,536 (64 GiB)</option>
-          </datalist>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><label for="cfg-cache-ram" class="name">Cache RAM (MiB)</label> <span class="tip-q" data-tip="cache_ram" tabindex="0">?</span></div>
-          <input type="text" id="cfg-cache-ram" name="cache_ram" list="cache-ram-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 4096 or 4g (0 = Off)">
-          <datalist id="cache-ram-presets">
-            <option value="0">0 (Off)</option>
-            <option value="1024">1,024 (1 GiB)</option>
-            <option value="2048">2,048 (2 GiB)</option>
-            <option value="4096">4,096 (4 GiB)</option>
-            <option value="8192">8,192 (8 GiB)</option>
-            <option value="16384">16,384 (16 GiB)</option>
-            <option value="32768">32,768 (32 GiB)</option>
-          </datalist>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><span class="name">Host Sparse KV</span> <span class="tip-q" data-tip="kv_host_sparse" tabindex="0">?</span></div>
-          <select id="cfg-kv-host-sparse">
-            <option value="auto">Auto</option>
-            <option value="on">Force On</option>
-            <option value="off">Force Off</option>
-          </select>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><span class="name">KV Cache K (-ctk)</span> <span class="tip-q" data-tip="kv_type_k" tabindex="0">?</span></div>
-          <select id="cfg-kv-k">
-            <option value="auto">Auto (Autopilot)</option>
-            <option value="f16">f16 (Full)</option>
-            <option value="q8_0">q8 (Recommended)</option>
-            <option value="q6_0">q6 (Native)</option>
-            <option value="q4_0">q4 (Compact)</option>
-          </select>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><span class="name">KV Cache V (-ctv)</span> <span class="tip-q" data-tip="kv_type_v" tabindex="0">?</span></div>
-          <select id="cfg-kv-v">
-            <option value="auto">Auto (Autopilot)</option>
-            <option value="f16">f16 (Full)</option>
-            <option value="q8_0">q8 (High)</option>
-            <option value="q6_0">q6 (Native)</option>
-            <option value="q4_0">q4 (Recommended)</option>
-          </select>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><span class="name">Topology</span> <span class="tip-q" data-tip="topology" tabindex="0">?</span></div>
-          <select id="cfg-topology">
-            <option value="0">Auto (Autopilot)</option>
-            <option value="1">Single GPU</option>
-            <option value="2">Dual-GPU TP=2</option>
-            <option value="3">Same-GPU TP=2 (Diag)</option>
-          </select>
-        </div>
-
-        <div class="cfg-field">
-          <div class="field-lbl"><span class="name">Draft n_max</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="draft_nmax" tabindex="0">?</span></div>
-          <select id="cfg-draft-nmax">
-            <option value="Auto">Auto</option>
-            <option value="7">7</option>
-            <option value="6">6</option>
-            <option value="5">5</option>
-            <option value="4">4</option>
-            <option value="2">2</option>
-            <option value="0">0 (Pause Draft)</option>
-          </select>
-        </div>
-
-        <div class="cfg-field span2">
-          <div class="field-lbl"><span class="name">Host &amp; Port</span> <span class="tip-q" data-tip="host" tabindex="0">?</span> <span class="tip-q" data-tip="port" tabindex="0">?</span></div>
-          <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:8px">
-            <input type="text" id="cfg-host" class="mono" placeholder="127.0.0.1">
-            <input type="number" id="cfg-port" min="1" max="65535" placeholder="18480">
-          </div>
-        </div>
-      </div>
-
-      <!-- DYNAMIC THINKING & REASONING SECTION (shown only when selected model supports it) -->
-      <div class="reasoning-box" id="box-reasoning" hidden>
-        <div class="reasoning-hdr">
-          <span>✦ Thinking &amp; Reasoning Controls</span>
-          <span class="tag hot-tag">⚡ Hot-Reloadable</span>
-        </div>
-        <div class="cfg-grid">
-          <div class="cfg-field" id="wrap-reasoning">
-            <div class="field-lbl"><span class="name">Thinking Mode</span> <span class="tip-q" data-tip="reasoning" tabindex="0">?</span></div>
-            <select id="cfg-reasoning">
-              <option value="auto">Auto (Model Default)</option>
-              <option value="on">On (Enable Thinking)</option>
-              <option value="off">Off (Direct Answers)</option>
-            </select>
-          </div>
-          <div class="cfg-field" id="wrap-reasoning-effort" hidden>
-            <div class="field-lbl"><span class="name">Default Reasoning Level</span> <span class="tip-q" data-tip="reasoning_effort" tabindex="0">?</span></div>
-            <select id="cfg-reasoning-effort"></select>
-          </div>
-          <div class="cfg-field" id="wrap-reasoning-budget">
-            <div class="field-lbl"><span class="name">Thinking Token Budget</span> <span class="tip-q" data-tip="reasoning_budget" tabindex="0">?</span></div>
-            <select id="cfg-reasoning-budget">
-              <option value="-1">Unrestricted (-1)</option>
-              <option value="0">0 (Immediate End)</option>
-              <option value="1024">1,024 tokens</option>
-              <option value="4096">4,096 tokens</option>
-              <option value="8192">8,192 tokens</option>
-              <option value="16384">16,384 tokens</option>
-            </select>
-          </div>
-          <div class="cfg-field" id="wrap-reasoning-preserve" hidden>
-            <div class="field-lbl"><span class="name">Preserve Thinking</span> <span class="tip-q" data-tip="reasoning_preserve" tabindex="0">?</span></div>
-            <select id="cfg-reasoning-preserve">
-              <option value="auto">Auto</option>
-              <option value="on">On</option>
-              <option value="off">Off</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <!-- Button to open Advanced Model Configuration Popup Window -->
-      <div class="adv-launch-row">
-        <small style="color:var(--mute)">Sampling, Batch, UBatch, GPU Layers, Valinor VRAM/MoE flags, Extra Args &amp; CLI</small>
-        <button type="button" id="btn-open-advanced" class="sm">⚙ Advanced Model Config…</button>
-      </div>
-
-      <!-- Safe Plan Summary Strip -->
-      <div class="plan-strip-wrap">
-        <div class="plan-strip" id="plan-summary">Detecting hardware…</div>
-      </div>
-    </section>
-
-  </div>
-
-  <!-- RIGHT COLUMN: Live Telemetry + Recent Requests (aligned flush with left column bottom) -->
-  <div class="col">
-    <section class="panel featured">
-      <div class="panel-hdr">
-        <h2>Live Inference &amp; Hardware Telemetry <span class="tag vision" id="live-vision-badge" hidden></span></h2>
-        <small id="telem-sub">1 Hz monitor</small>
-      </div>
-
-      <div class="kpi-row">
-        <div class="kpi-card">
-          <div class="k-lbl">Decode Speed</div>
-          <div class="k-val dec" id="kpi-tg">—</div>
-          <div class="k-sub" id="kpi-tg-sub">Idle</div>
-        </div>
-        <div class="kpi-card">
-          <div class="k-lbl">Prefill Speed</div>
-          <div class="k-val pre" id="kpi-pp">—</div>
-          <div class="k-sub" id="kpi-pp-sub">Idle</div>
-        </div>
-        <div class="kpi-card">
-          <div class="k-lbl">Draft Accept</div>
-          <div class="k-val aqua" id="kpi-draft">—</div>
-          <div class="k-sub" id="kpi-draft-sub">No drafter</div>
-        </div>
-        <div class="kpi-card">
-          <div class="k-lbl">MoE Cache Hit</div>
-          <div class="k-val" id="kpi-moe">—</div>
-          <div class="k-sub" id="kpi-moe-sub">Pool idle</div>
-        </div>
-      </div>
-
-      <div class="hw-meters" id="hw-meters">
-        <div class="meter-row">
-          <div class="meter-head"><span>CPU Utilization</span><b id="m-cpu-val">0%</b></div>
-          <div class="bar-wrap">
-            <div class="bar cpu"><span id="m-cpu-bar" style="width:0%"></span></div>
-            <svg class="spark" id="sp-cpu" viewBox="0 0 84 20"></svg>
-          </div>
-        </div>
-        <div class="meter-row">
-          <div class="meter-head"><span>System RAM</span><b id="m-ram-val">0 / 0 GiB</b></div>
-          <div class="bar-wrap">
-            <div class="bar ram"><span id="m-ram-bar" style="width:0%"></span></div>
-            <svg class="spark" id="sp-ram" viewBox="0 0 84 20"></svg>
-          </div>
-        </div>
-        <div class="meter-row">
-          <div class="meter-head"><span id="m-arena-lbl">Allocated Arena</span><b id="m-arena-val">0 GiB (Stopped)</b></div>
-          <div class="bar-wrap">
-            <div class="bar arena"><span id="m-arena-bar" style="width:0%"></span></div>
-            <svg class="spark" id="sp-arena" viewBox="0 0 84 20"></svg>
-          </div>
-        </div>
-        <div class="meter-row">
-          <div class="meter-head"><span>Disk Read</span><b id="m-disk-r-val">0.0 MB/s</b></div>
-          <div class="bar-wrap">
-            <div class="bar disk-r"><span id="m-disk-r-bar" style="width:0%"></span></div>
-            <svg class="spark" id="sp-disk-r" viewBox="0 0 84 20"></svg>
-          </div>
-        </div>
-        <div class="meter-row">
-          <div class="meter-head"><span>Disk Write <span class="tag danger-tag" id="disk-wear-badge" hidden></span></span><b id="m-disk-w-val">0.0 MB/s</b></div>
-          <div class="bar-wrap">
-            <div class="bar disk-w" id="bar-disk-w"><span id="m-disk-w-bar" style="width:0%"></span></div>
-            <svg class="spark" id="sp-disk-w" viewBox="0 0 84 20"></svg>
-          </div>
-        </div>
-        <div id="gpu-meters" style="display:flex;flex-direction:column;gap:9px"></div>
-      </div>
-    </section>
-
-    <section class="panel grow" id="card-requests">
-      <div class="panel-hdr">
-        <h2>Recent Requests <small>(newest first)</small></h2>
-        <small id="req-count">0 requests</small>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Time</th><th>Prompt</th><th>PP t/s</th><th>Gen</th><th>Decode t/s</th><th>Draft</th><th>Total</th></tr>
-          </thead>
-          <tbody id="req-tbody">
-            <tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="req-pager" id="req-pager" hidden>
-        <span class="req-pager-info" id="req-pager-info"></span>
-        <nav class="req-pager-nav" id="req-pager-nav" aria-label="Recent requests pages"></nav>
-      </div>
-    </section>
-  </div>
-
-</main>
-
-<!-- INDEPENDENT COLLAPSIBLE SERVER OUTPUT LOG CARD -->
-<section class="log-dock" id="log-dock">
-  <div class="log-dock-hdr" id="log-dock-toggle">
-    <span class="chev">▶</span>
-    <span class="log-dock-title">Server Output Log</span>
-    <span class="tag" id="log-count">0 lines</span>
-    <span class="log-preview" id="log-preview">Server stopped.</span>
-    <label class="check-lbl" style="font-size:11.5px;margin-right:4px" onclick="event.stopPropagation()">
-      <input type="checkbox" id="chk-autoscroll" checked><span>Auto-scroll</span>
-    </label>
-    <button type="button" id="btn-log-copy" class="sm" onclick="event.stopPropagation()">Copy</button>
-    <button type="button" id="btn-log-clear" class="sm" onclick="event.stopPropagation()">Clear</button>
-  </div>
-  <div class="log-body">
-    <pre class="log-pre" id="log-pre"></pre>
-  </div>
-</section>
-
-<!-- ADVANCED MODEL CONFIGURATION POPUP MODAL -->
-<div class="modal-backdrop" id="modal-advanced">
-  <div class="modal-box" role="dialog" aria-modal="true" aria-label="Advanced Model Configuration">
-    <div class="modal-hdr">
-      <h2>⚙ Advanced Model Configuration</h2>
-      <button type="button" class="icon-btn" data-close-modal="modal-advanced" title="Close" aria-label="Close"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
+      <div class="notice bad" id="n-fit" hidden><p id="n-fit-text"></p><div class="fixes" id="n-fixes"></div></div>
+      <div class="notice bad" id="n-disk" hidden><p id="n-disk-text"></p></div>
     </div>
-    <div class="modal-tabs" id="adv-tabs">
-      <button type="button" class="active" data-atab="compute">Compute &amp; Offload</button>
-      <button type="button" data-atab="sampling">Sampling</button>
-      <button type="button" data-atab="valinor">Valinor VRAM &amp; MoE</button>
-      <button type="button" data-atab="kernels">⚡ Live Kernel Toggles</button>
-      <button type="button" data-atab="cli">Extra Args &amp; CLI</button>
-    </div>
-    <div class="modal-body">
-      <div class="atab-pane" id="atab-sampling" hidden>
-        <div class="modal-section">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <h3 style="margin:0">Default Sampling Parameters <span class="tag hot-tag">⚡ Hot-Reloadable</span></h3>
-            <button type="button" id="btn-reset-sampling" class="sm">Reset to Defaults</button>
-          </div>
-          <small style="color:var(--mute)">Leave any field blank to use the engine/model default. Clients can still override per request.</small>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Temperature (--temp)</span> <span class="tip-q" data-tip="samp_temp" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-temp" step="0.05" min="0" max="5" placeholder="Auto (0.70)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Top-P (--top-p)</span> <span class="tip-q" data-tip="samp_top_p" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-top-p" step="0.01" min="0" max="1" placeholder="Auto (0.90)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Top-K (--top-k)</span> <span class="tip-q" data-tip="samp_top_k" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-top-k" step="1" min="0" placeholder="Auto (40)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Min-P (--min-p)</span> <span class="tip-q" data-tip="samp_min_p" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-min-p" step="0.01" min="0" max="1" placeholder="Auto (0.05)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Repeat Penalty (--repeat-penalty)</span> <span class="tip-q" data-tip="samp_repeat_penalty" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-repeat-penalty" step="0.05" min="0.01" max="5" placeholder="Auto (1.00 = Off)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Repeat Last N (--repeat-last-n)</span> <span class="tip-q" data-tip="samp_repeat_last_n" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-repeat-last-n" step="1" min="-1" placeholder="Auto (64)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Presence Penalty (--presence-penalty)</span> <span class="tip-q" data-tip="samp_presence_penalty" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-presence-penalty" step="0.05" min="-2" max="2" placeholder="Auto (0.00)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Frequency Penalty (--frequency-penalty)</span> <span class="tip-q" data-tip="samp_frequency_penalty" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-frequency-penalty" step="0.05" min="-2" max="2" placeholder="Auto (0.00)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">DRY Multiplier (--dry-multiplier)</span> <span class="tip-q" data-tip="samp_dry_multiplier" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-dry-multiplier" step="0.05" min="0" max="5" placeholder="Auto (0.00 = Off)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">XTC Probability (--xtc-probability)</span> <span class="tip-q" data-tip="samp_xtc_probability" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-xtc-probability" step="0.05" min="0" max="1" placeholder="Auto (0.00 = Off)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Typical-P (--typical)</span> <span class="tip-q" data-tip="samp_typical_p" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-typical-p" step="0.05" min="0" max="1" placeholder="Auto (1.00 = Off)">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Seed (--seed)</span> <span class="tip-q" data-tip="samp_seed" tabindex="0">?</span></div>
-              <input type="number" id="cfg-samp-seed" step="1" min="-1" placeholder="Auto (-1 = Random)">
-            </div>
-          </div>
-        </div>
-      </div>
 
-      <div class="atab-pane" id="atab-compute">
-        <div class="modal-section">
-          <h3>Core Compute, Batching &amp; Offload</h3>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Batch (-b)</span> <span class="tip-q" data-tip="n_batch" tabindex="0">?</span></div>
-              <select id="cfg-batch">
-                <option value="1024">1024</option><option value="2048">2048</option><option value="4096">4096</option>
-                <option value="8192">8192</option><option value="16384">16384</option><option value="32768">32768</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">UBatch (-ub)</span> <span class="tip-q" data-tip="n_ubatch" tabindex="0">?</span></div>
-              <select id="cfg-ubatch">
-                <option value="512">512</option><option value="1024">1024</option><option value="2048">2048</option>
-                <option value="4096">4096</option><option value="8192">8192</option><option value="16384">16384</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">GPU Layers (-ngl)</span> <span class="tip-q" data-tip="n_gpu_layers" tabindex="0">?</span></div>
-              <input type="number" id="cfg-ngl" min="0" max="999" value="99">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Flash Attention (-fa)</span> <span class="tip-q" data-tip="flash_attn" tabindex="0">?</span></div>
-              <select id="cfg-fa">
-                <option value="on">On (Recommended)</option><option value="auto">Auto</option><option value="off">Off</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Parallel Slots (-np)</span> <span class="tip-q" data-tip="parallel" tabindex="0">?</span></div>
-              <select id="cfg-parallel">
-                <option value="0">Auto</option><option value="1">1</option><option value="2">2</option>
-                <option value="4">4</option><option value="8">8</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">CPU Threads (-t)</span> <span class="tip-q" data-tip="threads" tabindex="0">?</span></div>
-              <input type="number" id="cfg-threads" min="0" max="256" value="0" placeholder="0 = Auto">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Decode Deadline (ms)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="decode_deadline_ms" tabindex="0">?</span></div>
-              <select id="cfg-deadline">
-                <option value="-1">Auto</option><option value="0">0 (Off)</option>
-                <option value="100">100 ms</option><option value="200">200 ms</option><option value="500">500 ms</option>
-              </select>
-            </div>
-            <div class="cfg-field" style="justify-content:flex-end">
-              <div style="display:flex;gap:16px;flex-wrap:wrap;padding-bottom:4px">
-                <label class="check-lbl"><input type="checkbox" id="cfg-mlock"><span>--mlock</span><span class="tip-q" data-tip="mlock" tabindex="0">?</span></label>
-                <label class="check-lbl"><input type="checkbox" id="cfg-no-mmap"><span>--no-mmap</span><span class="tip-q" data-tip="no_mmap" tabindex="0">?</span></label>
+    <main class="views" id="views">
+
+      <!-- ============ Overview ============ -->
+      <section class="view" id="view-overview">
+        <div class="cols" id="cols">
+          <section class="live" id="live" aria-label="Live">
+            <div class="speed" id="speed">
+              <div class="speed-now">
+                <div class="huge" id="tg-big"><b id="tg">–</b><span id="tg-unit">tok/s</span></div>
+                <p id="tg-cap">Decode</p>
               </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="atab-pane" id="atab-valinor" hidden>
-        <div class="modal-section">
-          <h3>Valinor VRAM Reclamation, MoE Cache &amp; Speculative Tuning</h3>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Dynamic UBatch (n_kv)</span> <span class="tip-q" data-tip="ubatch_fit_nkv" tabindex="0">?</span></div>
-              <select id="cfg-ubatch-fit-nkv"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Drafter Prefill Evict</span> <span class="tip-q" data-tip="spec_prefill_evict" tabindex="0">?</span></div>
-              <select id="cfg-spec-evict">
-                <option value="-1">Auto</option><option value="0">Off (0)</option>
-                <option value="8192">8,192 tokens</option><option value="16384">16,384 tokens</option><option value="32768">32,768 tokens</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Skip Prefill Taps</span> <span class="tip-q" data-tip="spec_skip_taps" tabindex="0">?</span></div>
-              <select id="cfg-spec-skip-taps"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Lazy Vision GPU</span> <span class="tip-q" data-tip="mmproj_lazy_gpu" tabindex="0">?</span></div>
-              <select id="cfg-mmproj-lazy"><option value="auto">Auto (Recommended)</option><option value="on">Force On</option><option value="off">Force Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">MoE Expert Cache</span> <span class="tip-q" data-tip="moe_cache" tabindex="0">?</span></div>
-              <select id="cfg-moe-cache"><option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">MoE Tail Skip</span> <span class="tip-q" data-tip="moe_tail_skip" tabindex="0">?</span></div>
-              <select id="cfg-moe-tail-skip">
-                <option value="-1">Auto</option><option value="0">0 (Exact / Off)</option>
-                <option value="5">Rank 5</option><option value="6">Rank 6</option><option value="7">Rank 7</option>
-              </select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">CPU MoE (-cmoe)</span> <span class="tip-q" data-tip="cpu_moe" tabindex="0">?</span></div>
-              <select id="cfg-cpu-moe"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Off</option></select>
-            </div>
-          </div>
-        </div>
-        <div class="modal-section">
-          <h3>Native Looping Models, Adapters &amp; Hot-Swap Lifecycle</h3>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Loop Adapter GGUF</span> <span class="tip-q" data-tip="loop_adapter_path" tabindex="0">?</span></div>
-              <input type="text" id="cfg-loop-adapter" placeholder="Optional path to --loop-adapter .gguf">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Loop Count (--loop-count)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="loop_count" tabindex="0">?</span></div>
-              <input type="number" id="cfg-loop-count" min="0" max="16" value="0" placeholder="0 = Auto/Model">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Loop Start Layer</span> <span class="tip-q" data-tip="loop_start" tabindex="0">?</span></div>
-              <input type="number" id="cfg-loop-start" min="-1" max="256" value="-1" placeholder="-1 = Auto">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Loop End Layer</span> <span class="tip-q" data-tip="loop_end" tabindex="0">?</span></div>
-              <input type="number" id="cfg-loop-end" min="-1" max="256" value="-1" placeholder="-1 = Auto">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Loop KV Mode</span> <span class="tip-q" data-tip="loop_kv_mode" tabindex="0">?</span></div>
-              <select id="cfg-loop-kv-mode"><option value="auto">Auto</option><option value="shared">Shared</option><option value="per_iter">Per-Iteration</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Idle Unload TTL (sec)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="idle_unload_sec" tabindex="0">?</span></div>
-              <input type="number" id="cfg-idle-unload-sec" min="0" max="86400" value="0" placeholder="0 = Off">
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="atab-pane" id="atab-kernels" hidden>
-        <div class="modal-section">
-          <h3>⚡ Live Kernel Toggles <span class="tag hot-tag">Hot-Reloadable via /dev/reconfigure</span></h3>
-          <small style="color:var(--mute)">Changes here can be applied live to a running server in ~10–40 ms without reloading weights or VRAM.</small>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">HIP Graphs</span> <span class="tip-q" data-tip="env_disable_graphs" tabindex="0">?</span></div>
-              <select id="cfg-env-graphs"><option value="auto">Auto (Enabled)</option><option value="0">Force On</option><option value="1">Disable Graphs</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Kernel Fusion</span> <span class="tip-q" data-tip="env_disable_fusion" tabindex="0">?</span></div>
-              <select id="cfg-env-fusion"><option value="auto">Auto (Enabled)</option><option value="0">Force On</option><option value="1">Disable Fusion</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Dense FP16 WMMA</span> <span class="tip-q" data-tip="env_dense_f16" tabindex="0">?</span></div>
-              <select id="cfg-env-dense-f16"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">WRES Fusion</span> <span class="tip-q" data-tip="env_wres_fuse" tabindex="0">?</span></div>
-              <select id="cfg-env-wres"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">MoE Shadow Patch</span> <span class="tip-q" data-tip="env_moe_shadow_patch" tabindex="0">?</span></div>
-              <select id="cfg-env-moe-shadow"><option value="auto">Auto</option><option value="1">Force On</option><option value="0">Force Off</option></select>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="atab-pane" id="atab-cli" hidden>
-        <div class="modal-section">
-          <h3>Extra CLI Arguments &amp; Command Preview</h3>
-          <div class="cfg-field">
-            <div class="field-lbl"><span class="name">Extra Args</span> <span class="tip-q" data-tip="extra_args" tabindex="0">?</span></div>
-            <input type="text" id="cfg-extra-args" class="mono" placeholder="e.g. --metrics --slots">
-          </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px">
-            <small style="color:var(--mute);font-weight:600">Resolved Launch Command</small>
-            <small style="color:var(--mute)">Updates live as settings change</small>
-          </div>
-          <div class="cli-preview-box" id="cli-preview">Select a model to preview CLI…</div>
-        </div>
-      </div>
-    </div>
-    <div class="modal-foot">
-      <button type="button" id="btn-copy-cli" class="sm">📋 Copy CLI</button>
-      <button type="button" class="sm primary" data-close-modal="modal-advanced">Done</button>
-    </div>
-  </div>
-</div>
-
-<!-- SETTINGS POPUP MODAL (Consistent Fixed Height Across All Tabs) -->
-<div class="modal-backdrop" id="modal-settings">
-  <div class="modal-box" role="dialog" aria-modal="true" aria-label="Launcher Settings">
-    <div class="modal-hdr">
-      <h2>⚙ Valinor Launcher Settings</h2>
-      <button type="button" class="icon-btn" data-close-modal="modal-settings" title="Close" aria-label="Close"><svg class="x-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"/></svg></button>
-    </div>
-    <div class="modal-tabs" id="settings-tabs">
-      <button type="button" class="active" data-stab="appearance">Appearance</button>
-      <button type="button" data-stab="folders">Model Folders</button>
-      <button type="button" data-stab="apikeys">🔑 API Keys <span class="tag" id="ak-tab-badge" hidden>0</span></button>
-      <button type="button" data-stab="updates">Updates</button>
-      <button type="button" data-stab="rocm">ROCm Runtime</button>
-      <button type="button" data-stab="dev">Hot Reload &amp; Engine</button>
-    </div>
-    <div class="modal-body">
-      <div class="stab-pane" id="stab-appearance">
-        <div class="modal-section">
-          <h3>Color Theme (matches Valinor Monitor &amp; Chat WebUI)</h3>
-          <div class="theme-cards" id="settings-theme-cards"></div>
-        </div>
-      </div>
-
-      <div class="stab-pane" id="stab-folders" hidden>
-        <div class="modal-section">
-          <h3>Local GGUF Auto-Discovery Folders</h3>
-          <div id="scan-dirs-list" style="display:flex;flex-direction:column;gap:6px"></div>
-          <div style="display:flex;gap:8px">
-            <input type="text" id="new-scan-dir" class="mono" placeholder="Folder path containing .gguf models…">
-            <button type="button" id="btn-browse-scan-dir" class="sm">Browse…</button>
-            <button type="button" id="btn-add-scan-dir" class="sm primary">Add</button>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
-            <small style="color:var(--mute)">Folders are scanned recursively up to depth 4; multi-shard models are collapsed automatically.</small>
-            <button type="button" id="btn-settings-rescan" class="sm">↻ Rescan Now</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="stab-pane" id="stab-apikeys" hidden>
-        <div class="ak-top-bar">
-          <label class="check-lbl">
-            <input type="checkbox" id="ak-require-auth">
-            <span>Require API key authentication</span>
-            <span class="tip-q" data-tip="api_keys_require" tabindex="0">?</span>
-          </label>
-          <div class="ak-top-tags">
-            <span class="tag" id="ak-status-tag">Open Access</span>
-            <span class="tag dec" id="ak-restart-tag" hidden>⚡ Live Sync</span>
-          </div>
-        </div>
-
-        <form class="modal-section" id="ak-add-form" novalidate>
-          <div class="ak-sec-hdr">
-            <h3>Add New API Key</h3>
-            <small style="color:var(--mute)">Give each key a friendly name so you remember who or what uses it.</small>
-          </div>
-          <div class="ak-add-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Friendly Name</span> <span class="tip-q" data-tip="api_keys_name" tabindex="0">?</span></div>
-              <input type="text" id="ak-new-name" maxlength="120" placeholder="e.g., Alice (Laptop), Cursor IDE, Home Assistant">
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">API Key</span> <small style="color:var(--mute)">(auto-generated or custom)</small></div>
-              <div class="ak-key-input-row">
-                <input type="text" id="ak-new-key" class="mono" spellcheck="false" autocomplete="off" placeholder="val_…">
-                <button type="button" id="ak-btn-generate" class="sm" title="Generate a fresh random API key">↻ Generate</button>
-                <button type="submit" id="ak-btn-add" class="sm primary">+ Add Key</button>
+              <div class="chart" id="chart" tabindex="0" role="img" aria-label="Decode speed of recent requests">
+                <p class="chart-cap" id="chart-cap"></p>
+                <svg id="chart-svg" aria-hidden="true"></svg>
               </div>
+              <pre class="tail" id="ld-tail" hidden></pre>
             </div>
-          </div>
-        </form>
+            <dl class="stats" id="stats">
+              <div><dt>Prefill</dt><dd id="s-pp">–</dd><dd class="sub" id="s-pp-sub">&nbsp;</dd></div>
+              <div><dt>Draft acceptance</dt><dd id="s-draft">–</dd><dd class="sub" id="s-draft-sub">&nbsp;</dd></div>
+              <div><dt>Expert cache hits</dt><dd id="s-moe">–</dd><dd class="sub" id="s-moe-sub">&nbsp;</dd></div>
+              <div><dt>CPU</dt><dd id="s-cpu">–</dd><svg class="spark" id="sp-cpu" aria-hidden="true"></svg></div>
+              <div><dt>Disk read</dt><dd id="s-dr">–</dd><svg class="spark" id="sp-dr" aria-hidden="true"></svg></div>
+              <div id="cell-dw"><dt>Disk write</dt><dd id="s-dw">–</dd><svg class="spark" id="sp-dw" aria-hidden="true"></svg></div>
+            </dl>
+          </section>
 
-        <div class="modal-section ak-list-section">
-          <div class="ak-sec-hdr">
-            <div style="display:flex;align-items:center;gap:8px">
-              <h3>Saved Keys</h3>
-              <span class="tag" id="ak-count-tag">0 keys</span>
+          <!-- Always after the live block, whatever the server is doing, so the page never rearranges itself -->
+          <div class="side">
+          <div class="trouble" id="rocm" hidden>
+            <h2 id="rocm-title">AMD ROCm is not installed</h2>
+            <p id="rocm-text"></p>
+            <div class="trouble-act" id="rocm-act">
+              <button type="button" class="btn big solid" data-act="rocm-download" id="btn-rocm-dl">Download ROCm 10.2</button>
+              <button type="button" class="btn big" data-act="rocm-folder">Choose folder…</button>
+              <button type="button" class="btn big" data-act="rocm-recheck">Check again</button>
+              <button type="button" class="link" data-act="rocm-guide">Install guide</button>
             </div>
-            <label class="check-lbl" style="font-size:12px">
-              <input type="checkbox" id="ak-show-keys">
-              <span>Show full keys</span>
-            </label>
+            <div class="dl" id="rocm-dl" hidden><div class="prog"><i></i></div><p class="num"></p></div>
           </div>
-          <div class="ak-table-wrap">
-            <table class="ak-table">
-              <thead>
-                <tr>
-                  <th>Friendly Name</th>
-                  <th>API Key</th>
-                  <th>Status</th>
-                  <th>Created</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="ak-tbody">
-                <tr><td colspan="5" class="ak-empty">No API keys yet. Add a named key above to protect your server.</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <small style="color:var(--mute)">Passed via <code>--api-key-file</code> — changes take effect immediately without restarting the server, and raw secrets never appear on the CLI or in logs.</small>
-        </div>
-      </div>
 
-      <div class="stab-pane" id="stab-updates" hidden>
-        <div class="modal-section">
-          <h3>Self-Updater (Versioned GitHub Releases)</h3>
-          <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Installed Build</span></div>
-              <div id="upd-cur-info" class="mono" style="font-size:12px;padding:5px 0"></div>
-            </div>
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">GitHub Repository</span></div>
-              <input type="text" id="set-upd-repo" class="mono" value="chaples55/valinor-llm">
-            </div>
-            <div class="cfg-field span2">
-              <label class="check-lbl">
-                <input type="checkbox" id="set-upd-auto">
-                <span>Check for updates automatically on startup</span>
-              </label>
-            </div>
+          <div class="trouble" id="crash" hidden>
+            <h2>The server stopped with an error</h2>
+            <p id="crash-text"></p>
+            <p class="dim" id="crash-hint" hidden></p>
+            <div class="fixes" id="crash-fixes" hidden></div>
+            <pre class="tail" id="crash-tail"></pre>
+            <button type="button" class="link" data-view="log">Open the full log</button>
           </div>
-          <div id="upd-status-box" style="font-size:12.5px;color:var(--mute);padding:8px 10px;background:var(--panel);border-radius:8px;border:1px solid var(--line-soft)"></div>
-          <div id="upd-prog-wrap" hidden><div class="progress-bar"><span id="upd-prog" style="width:0%"></span></div></div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" id="btn-upd-check" class="sm">Check Now</button>
-            <button type="button" id="btn-upd-apply" class="sm gold" disabled>Download &amp; Update</button>
-            <button type="button" id="btn-upd-rollback" class="sm danger" disabled>↩ Roll Back Previous Version</button>
-          </div>
-        </div>
-      </div>
 
-      <div class="stab-pane" id="stab-rocm" hidden>
-        <div class="modal-section">
-          <h3>AMD ROCm / TheRock 10.2 Runtime</h3>
-          <div id="rocm-status-detail" style="font-size:12.5px"></div>
-          <div style="display:flex;gap:8px">
-            <input type="text" id="set-rocm-dir" class="mono" placeholder="Auto-discovered (or specify custom ROCm path)">
-            <button type="button" id="btn-set-rocm-browse" class="sm">Browse…</button>
-            <button type="button" id="btn-set-rocm-save" class="sm primary">Apply</button>
-          </div>
-          <div id="rocm-dl-prog-wrap" hidden>
-            <div style="font-size:12px;margin-bottom:4px" id="rocm-dl-msg"></div>
-            <div class="progress-bar"><span id="rocm-dl-prog" style="width:0%"></span></div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" id="btn-set-rocm-auto" class="sm gold">Auto-Download AMD ROCm 10.2</button>
-            <button type="button" id="btn-set-rocm-recheck" class="sm">Re-check ROCm</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="stab-pane" id="stab-dev" hidden>
-        <div class="modal-section">
-          <h3>Inference Engine <span class="tag hot-tag">Developer Preview</span></h3>
-          <div class="cfg-field">
-            <div class="field-lbl"><span class="name">Engine Backend</span> <span class="tip-q" data-tip="engine_mode" tabindex="0">?</span></div>
-            <select id="set-engine-mode">
-              <option value="classic">Valinor Classic (llama.cpp)</option>
-              <option value="native">Valinor Native (Developer Preview)</option>
-            </select>
-            <small id="set-engine-status" style="color:var(--mute);margin-top:4px"></small>
-          </div>
-        </div>
-        <div class="modal-section">
-          <h3>Hot Reload &amp; Rapid Development</h3>
-          <label class="check-lbl">
-            <input type="checkbox" id="set-hot-reload">
-            <span>Enable sub-second Hot Reload (sets VALINOR_DEV_RECONFIGURE=1 on spawned server)</span>
-          </label>
-          <div id="wrap-memd" hidden style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:8px;border-top:1px solid var(--line-soft)">
-            <label class="check-lbl">
-              <input type="checkbox" id="set-use-memd">
-              <span>Attach to Linux valinor-memd persistent RAM model holder (zero SSD I/O restarts)</span>
-            </label>
-            <div style="display:flex;gap:8px">
-              <input type="text" id="set-memd-sock" class="mono" placeholder="/run/valinor-memd.sock">
-              <button type="button" id="btn-save-dev" class="sm primary">Save</button>
+          <div class="first" id="first" hidden>
+            <div class="first-head">
+              <p id="first-count"></p>
+              <button type="button" class="link" data-act="rescan">Rescan</button>
+              <button type="button" class="link" data-act="browse-model">Browse for a file…</button>
+              <button type="button" class="link" data-act="open-folders">Model folders</button>
             </div>
+            <p class="first-key" id="first-key" hidden></p>
+            <ul id="first-list"></ul>
+          </div>
+
+          <section class="setup" id="setup" aria-labelledby="setup-h">
+            <div class="sec-head"><h2 id="setup-h">Setup</h2><button type="button" class="link" data-view="tuning">More in Tuning</button></div>
+            <div id="setup-rows"></div>
+            <p class="plan" id="plan"></p>
+          </section>
           </div>
         </div>
-      </div>
+
+        <section class="latest" id="latest" aria-labelledby="latest-h">
+          <div class="sec-head"><h2 id="latest-h">Latest requests</h2><button type="button" class="link" data-view="requests">All requests</button></div>
+          <div class="table-host" id="latest-host"></div>
+        </section>
+      </section>
+
+      <!-- ============ Tuning ============ -->
+      <section class="view split" id="view-tuning" hidden>
+        <nav class="index" aria-label="Settings sections">
+          <input type="search" class="txt" id="find" placeholder="Find a setting" aria-label="Find a setting" autocomplete="off" spellcheck="false">
+          <div id="tune-index"></div>
+        </nav>
+        <div class="sheet" id="tune-sheet"></div>
+      </section>
+
+      <!-- ============ Requests ============ -->
+      <section class="view" id="view-requests" hidden>
+        <p class="view-note" id="req-note"></p>
+        <div class="table-host" id="req-host"></div>
+      </section>
+
+      <!-- ============ Log ============ -->
+      <section class="view" id="view-log" hidden>
+        <div class="log-bar">
+          <p id="log-count">0 lines</p>
+          <label class="sw"><input type="checkbox" id="log-follow" checked><span>Follow new lines</span></label>
+          <button type="button" class="btn" id="btn-log-copy">Copy</button>
+          <button type="button" class="btn" id="btn-log-clear">Clear</button>
+        </div>
+        <div class="log" id="log" tabindex="0" role="log" aria-label="Server log"></div>
+      </section>
+
+      <!-- ============ Settings (the launcher itself) ============ -->
+      <section class="view split" id="view-app" hidden>
+        <nav class="index" id="app-index" aria-label="Settings sections">
+          <button type="button" data-sec="look" aria-current="true">Appearance</button>
+          <button type="button" data-sec="folders">Model folders</button>
+          <button type="button" data-sec="network">Network</button>
+          <button type="button" data-sec="keys">API keys</button>
+          <button type="button" data-sec="updates">Updates</button>
+          <button type="button" data-sec="rocm">ROCm</button>
+          <button type="button" data-sec="engine">Engine</button>
+        </nav>
+        <div class="sheet" id="app-sheet">
+
+          <section data-pane="look">
+            <h2>Appearance</h2>
+            <div class="looks" id="looks" role="radiogroup" aria-label="Appearance"></div>
+          </section>
+
+          <section data-pane="folders" hidden>
+            <h2>Model folders</h2>
+            <p class="intro">Searched four levels deep. Models split into several files show up once.</p>
+            <ul class="lines" id="dirs"></ul>
+            <form class="inline" id="dir-form">
+              <input type="text" class="txt mono" id="dir-new" placeholder="Folder path" aria-label="Folder path" spellcheck="false">
+              <button type="button" class="btn" id="btn-dir-browse">Browse…</button>
+              <button type="submit" class="btn solid">Add folder</button>
+            </form>
+            <div class="foot-row"><p id="dir-count"></p><button type="button" class="btn" data-act="rescan">Rescan now</button></div>
+          </section>
+
+          <section data-pane="network" hidden>
+            <h2>Network</h2>
+            <div id="net-rows"></div>
+            <p class="intro net-who" id="net-who"></p>
+            <p class="net-warn" id="net-warn" hidden><span>No API key is required, so anyone on your network can use the server.</span> <button type="button" class="link" data-act="open-keys">Set up API keys</button></p>
+          </section>
+
+          <section data-pane="keys" hidden>
+            <h2>API keys</h2>
+            <label class="sw lead"><input type="checkbox" id="ak-require"><span>Require an API key for every request</span></label>
+            <p class="intro" id="ak-status"></p>
+            <div class="foot-row"><p id="ak-count"></p><label class="sw"><input type="checkbox" id="ak-show"><span>Show full keys</span></label></div>
+            <ul class="lines keys" id="ak-list"></ul>
+            <h3>Add a key</h3>
+            <form class="ak-add" id="ak-form" novalidate>
+              <label for="ak-name">Name</label>
+              <input type="text" class="txt" id="ak-name" maxlength="120" placeholder="Who or what will use it" autocomplete="off">
+              <span></span>
+              <label for="ak-key">Key</label>
+              <input type="text" class="txt mono" id="ak-key" spellcheck="false" autocomplete="off">
+              <button type="button" class="btn" id="ak-gen">New random key</button>
+              <span></span>
+              <button type="submit" class="btn solid">Add and copy key</button>
+            </form>
+            <p class="intro">Changes reach a running server right away. Keys are kept out of the command line and the log.</p>
+          </section>
+
+          <section data-pane="updates" hidden>
+            <h2>Updates</h2>
+            <p class="lead" id="upd-status"></p>
+            <div class="dl" id="upd-dl" hidden><div class="prog"><i></i></div><p class="num"></p></div>
+            <div class="acts">
+              <button type="button" class="btn solid" id="btn-upd-apply" hidden>Update and restart</button>
+              <button type="button" class="btn" id="btn-upd-check">Check for updates</button>
+              <button type="button" class="btn" id="btn-upd-back">Roll back to previous version</button>
+            </div>
+            <dl class="facts"><dt>Installed</dt><dd class="num" id="upd-cur"></dd></dl>
+            <label class="sw"><input type="checkbox" id="upd-auto"><span>Check when the launcher starts</span></label>
+            <div class="stackf"><label for="upd-repo">GitHub repository</label><input type="text" class="txt mono" id="upd-repo" spellcheck="false"></div>
+          </section>
+
+          <section data-pane="rocm" hidden>
+            <h2>ROCm</h2>
+            <p class="lead" id="rs-status"></p>
+            <p class="intro mono" id="rs-dir"></p>
+            <div class="dl" id="rs-dl" hidden><div class="prog"><i></i></div><p class="num"></p></div>
+            <div class="acts">
+              <button type="button" class="btn" data-act="rocm-download">Download ROCm 10.2</button>
+              <button type="button" class="btn" data-act="rocm-recheck">Check again</button>
+              <button type="button" class="link" data-act="rocm-guide">Install guide</button>
+            </div>
+            <form class="stackf" id="rs-form"><label for="rs-path">Use a specific folder</label>
+              <div class="inline"><input type="text" class="txt mono" id="rs-path" placeholder="Found automatically" spellcheck="false"><button type="button" class="btn" id="btn-rs-browse">Browse…</button><button type="submit" class="btn solid">Use folder</button></div>
+            </form>
+          </section>
+
+          <section data-pane="engine" hidden>
+            <h2>Engine</h2>
+            <div id="app-engine"></div>
+            <label class="sw lead"><input type="checkbox" id="set-hot"><span>Hot reload</span></label>
+            <p class="intro">Lets sampling, thinking and kernel settings change on a running server without reloading the model.</p>
+            <div id="memd" hidden>
+              <label class="sw lead"><input type="checkbox" id="set-memd"><span>Keep the model in RAM between restarts</span></label>
+              <p class="intro">Uses the valinor-memd service, so a restart does not read the model from disk again.</p>
+              <div class="stackf"><label for="set-sock">Service socket</label><input type="text" class="txt mono" id="set-sock" spellcheck="false"></div>
+            </div>
+          </section>
+
+          <p class="config-path" id="config-path"></p>
+        </div>
+      </section>
+    </main>
+
+    <div class="pending" id="pending" role="status" hidden>
+      <p><b id="pend-what"></b> <span id="pend-why"></span></p>
+      <button type="button" class="btn ghost" id="btn-discard">Discard changes</button>
+      <button type="button" class="btn invert" id="btn-apply"></button>
     </div>
-    <div class="modal-foot">
-      <small style="color:var(--mute)" id="settings-foot-info"></small>
-      <button type="button" class="sm primary" data-close-modal="modal-settings">Done</button>
-    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </div>
 </div>
 
-<!-- CONFIRM DELETE API KEY MODAL (Native <dialog>) -->
-<dialog id="modal-confirm-delete-key" class="modal-dialog confirm-dialog" aria-labelledby="confirm-del-key-title">
-  <div class="modal-hdr">
-    <h1 id="confirm-del-key-title" class="modal-title">Delete API Key?</h1>
-  </div>
-  <div class="confirm-dialog-body">
-    <p id="confirm-del-key-msg"></p>
-  </div>
-  <form method="dialog" class="modal-foot" style="justify-content:flex-end">
-    <button type="submit" value="cancel" class="sm" autofocus>Cancel</button>
-    <button type="submit" value="delete" class="sm danger">Delete Key</button>
+<div class="pop" id="pop" hidden></div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+
+<dialog class="dialog" id="dlg-key" aria-labelledby="dlg-key-t">
+  <form method="dialog">
+    <h2 id="dlg-key-t">Delete this key?</h2>
+    <p id="dlg-key-m"></p>
+    <div class="acts"><button type="submit" class="btn big" value="cancel" autofocus>Keep key</button><button type="submit" class="btn big danger" value="delete">Delete key</button></div>
   </form>
 </dialog>
-
-<!-- FLOATING TOOLTIP & TOAST -->
-<div id="valinor-tooltip" role="tooltip" popover="manual"></div>
-<div class="toast" id="toast" popover="manual" role="status" aria-live="polite"></div>
 
 <script src="/tooltips.js"></script>
 <script src="/app.js"></script>

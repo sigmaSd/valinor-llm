@@ -70,7 +70,8 @@ inline constexpr uint32_t kMaxMultiGemmMats = 12u;
     void* scratch,
     size_t scratch_bytes,
     bool accumulate = false,
-    uint32_t split_k_override = 0);
+    uint32_t split_k_override = 0,
+    bool allow_gfx12_fp8 = true);
 
 // Epilogue dual-write + hardware BAR1 signal config for T <= 16 TP=2 decode/verify GEMMs
 // (W_o, W_down, DFlash2 fc/conv_proj): writes 128-bit coalesced FP16 directly to peer BAR1 inbox
@@ -216,6 +217,7 @@ private:
     uint32_t split_k_override = 0);
 
 // Single-matrix quantized GEMM: Y[T, N] (FP16) = X[T, K] (FP16) @ W[N, K]^T (+ Y if accumulate).
+// When relu2_epilogue == true (requires T <= 16, !accumulate, split_k == 1), fuses ReLU^2 directly into the store!
 [[nodiscard]] core::Status gemm_f16_in_f16_out(
     const runtime::HipStream& stream,
     const WeightTensor& W,
@@ -225,7 +227,9 @@ private:
     void* scratch,
     size_t scratch_bytes,
     bool accumulate = false,
-    uint32_t split_k_override = 0);
+    uint32_t split_k_override = 0,
+    bool allow_gfx12_fp8 = true,
+    bool relu2_epilogue = false);
 
 // Fused SwiGLU: Y[T, N] (FP16) = silu(X @ W_gate^T) * (X @ W_up^T).
 // Supports BOTH homogeneous fast path (W_gate.quant == W_up.quant) AND

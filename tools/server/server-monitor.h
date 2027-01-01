@@ -20,6 +20,7 @@ struct server_monitor_client_info {
     std::string via;      // proxy IP if forwarded
     std::string site;     // Host / X-Forwarded-Host if forwarded
     std::string country;  // CF-IPCountry if present
+    std::string key_name; // name of the API key used, if it has one
 };
 
 struct server_monitor_slot_start {

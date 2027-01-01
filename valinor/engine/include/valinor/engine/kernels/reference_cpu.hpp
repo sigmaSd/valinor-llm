@@ -158,4 +158,16 @@ struct CpuDfsSampleConfig {
     std::span<const int32_t> history_tokens,
     const CpuDfsSampleConfig& cfg);
 
+// 10. Reference row-major matrix-vector multiply (FP64 accumulation) with optional
+//     IEEE FP16-input WMMA operand rounding (matching unified T=1..16 Wave32 WMMA).
+void cpu_reference_round_fp16_inplace(std::span<double> vec) noexcept;
+
+void cpu_reference_matvec_f64(
+    std::span<const float> weights_row_major,
+    std::span<const double> x_in,
+    std::span<double> y_out,
+    uint32_t N,
+    uint32_t K,
+    bool fp16_wmma_input_rounding = false) noexcept;
+
 } // namespace valinor::engine::kernels

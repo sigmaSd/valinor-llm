@@ -163,7 +163,9 @@ void dfs_emit_preorder(
     const uint32_t new_idx = out_tree.n_nodes++;
     out_tree.tokens[new_idx]      = nodes[old_idx].token_id;
     out_tree.parents[new_idx]     = new_parent;
-    out_tree.draft_probs[new_idx] = nodes[old_idx].cond_prob;
+    // Best-first DFS trees are deterministic candidate sets (not stochastic samples from q);
+    // emitting point-mass 1.0f activates exact lossless sequential tree verification on temp > 0.
+    out_tree.draft_probs[new_idx] = 1.0f;
 
     const uint32_t n_ch = children.counts[old_idx];
     for (uint32_t ci = 0u; ci < n_ch; ++ci) {

@@ -58,6 +58,9 @@ public:
 
     [[nodiscard]] bool               uses_fallback() const noexcept { return uses_fallback_; }
     [[nodiscard]] bool               is_muse_atem() const noexcept { return is_muse_atem_; }
+    [[nodiscard]] bool               supports_reasoning_effort() const noexcept {
+        return raw_source_.find("reasoning_effort") != std::string::npos;
+    }
     [[nodiscard]] ParserFormat       recommended_parser_format() const noexcept;
     [[nodiscard]] const std::string& source() const noexcept { return raw_source_; }
     [[nodiscard]] const std::string& bos_token() const noexcept { return bos_token_; }
@@ -70,9 +73,11 @@ private:
     std::string           bos_token_;
     std::string           eos_token_;
     const core::IClock*   clock_         = nullptr;
-    bool                  uses_fallback_ = false;
-    bool                  is_muse_atem_  = false;
-    bool                  has_think_tag_ = false;
+    bool                  uses_fallback_         = false;
+    bool                  is_muse_atem_          = false;
+    bool                  has_think_tag_         = false;
+    bool                  has_tool_call_tag_     = false;
+    bool                  trims_think_reasoning_ = false;
 };
 
 } // namespace valinor::server

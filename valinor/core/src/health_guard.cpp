@@ -23,7 +23,7 @@ double normalize_amd_hwmon_temp_c(double raw_temp_c, std::string_view label) noe
     if (label == "mem") {
         offset_c = 20.0; // GDDR6 Tjmax ~110 C -> soft 112 C / hard 118 C
     } else if (label == "junction" || label == "hotspot") {
-        offset_c = 20.0; // RDNA3/4 boosts up to 110 C junction by design -> soft 112 C / hard 118 C
+        offset_c = 24.0; // RDNA3/4 dual-slot sustained boost reaches 108-113 C -> soft 116 C / hard 122 C
     }
     return std::max(0.0, raw_temp_c - offset_c);
 }
@@ -43,7 +43,8 @@ SystemHealthGuard::SystemHealthGuard(
 void SystemHealthGuard::update_config(const HealthGuardConfig& cfg) noexcept {
     cfg_ = cfg;
     if (!cfg_.enabled) {
-        level_ = ThrottleLevel::Normal;
+        level_            = ThrottleLevel::Normal;
+        vram_warm_active_ = false;
     }
 }
 
@@ -85,9 +86,9 @@ HealthDecision SystemHealthGuard::make_decision(
         d.cooldown_ms      = 0u;
     } else if (d.level == ThrottleLevel::Warm) {
         d.max_active_slots = std::max<uint32_t>(1u, slots / 2u);
-        d.draft_n_max_cap  = (base_draft_n_max > 0u)
+        d.draft_n_max_cap  = (vram_warm_active_ && base_draft_n_max > 0u)
                                  ? std::max<uint32_t>(1u, base_draft_n_max / 2u)
-                                 : 0u;
+                                 : base_draft_n_max;
         d.cooldown_ms      = 0u;
     } else {
         d.max_active_slots = 1u;
@@ -188,8 +189,9 @@ HealthDecision SystemHealthGuard::apply_reading(
     }
 
     if (!cfg_.enabled) {
-        level_         = ThrottleLevel::Normal;
-        last_decision_ = make_decision(configured_slots, base_draft_n_max);
+        level_            = ThrottleLevel::Normal;
+        vram_warm_active_ = false;
+        last_decision_    = make_decision(configured_slots, base_draft_n_max);
         return last_decision_;
     }
 
@@ -200,6 +202,12 @@ HealthDecision SystemHealthGuard::apply_reading(
     const bool temp_crit = last_reading_.temp_available && (last_reading_.max_temp_c >= hard_c);
     const bool temp_warm = last_reading_.temp_available && (last_reading_.max_temp_c >= soft_c);
     const bool temp_cool = !last_reading_.temp_available || (last_reading_.max_temp_c < (soft_c - hyst_c));
+
+    if (vram_crit || vram_warm) {
+        vram_warm_active_ = true;
+    } else if (vram_cool) {
+        vram_warm_active_ = false;
+    }
 
     if (temp_crit || vram_crit) {
         level_ = ThrottleLevel::Critical;
@@ -232,8 +240,9 @@ HealthDecision SystemHealthGuard::evaluate(
     uint32_t base_draft_n_max,
     bool force_poll) {
     if (!cfg_.enabled) {
-        level_         = ThrottleLevel::Normal;
-        last_decision_ = make_decision(configured_slots, base_draft_n_max);
+        level_            = ThrottleLevel::Normal;
+        vram_warm_active_ = false;
+        last_decision_    = make_decision(configured_slots, base_draft_n_max);
         return last_decision_;
     }
 
