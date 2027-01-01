@@ -99,6 +99,8 @@ struct InferenceResult {
     uint32_t                       prefix_cached_tokens = 0u;
     double                         prompt_ms            = 0.0;
     double                         predicted_ms         = 0.0;
+    uint64_t                       draft_tokens         = 0u; // guessed ahead
+    uint64_t                       draft_accepted       = 0u; // of those, kept
     std::vector<TokenLogprobEntry> logprobs;
 };
 
@@ -200,6 +202,8 @@ struct ServerMetricsSnapshot {
     uint64_t                  prompt_tokens_total        = 0u;
     uint64_t                  cached_tokens_total        = 0u;
     uint64_t                  generated_tokens_total     = 0u;
+    double                    prompt_ms_total            = 0.0;
+    double                    predicted_ms_total         = 0.0;
     uint64_t                  spec_accepted_tokens_total       = 0u;
     uint64_t                  spec_steps_total                 = 0u;
     uint64_t                  spec_drafted_tokens_total        = 0u;

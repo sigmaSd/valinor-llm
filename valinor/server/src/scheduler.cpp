@@ -1886,12 +1886,22 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         prompt_tokens_total_    += prompt_toks;
         cached_tokens_total_    += cached_toks;
         generated_tokens_total_ += gen_toks;
+        prompt_ms_total_        += result.prompt_ms;
+        predicted_ms_total_     += result.predicted_ms;
         if (ephem_hint) {
             ++ephemeral_cache_hints_;
         }
         if (sid < slot_snapshots_.size()) {
             slot_snapshots_[sid].spec_tok_per_upd = tel.spec_tok_per_update();
         }
+    }
+
+    // What was guessed ahead for this answer (all slots' guesses, when several answer at once).
+    if (tel.spec_drafted_tokens >= slot.spec_drafted_start &&
+        tel.spec_accepted_draft_tokens >= slot.spec_accepted_draft_start) {
+        result.draft_tokens   = tel.spec_drafted_tokens - slot.spec_drafted_start;
+        result.draft_accepted = std::min<uint64_t>(tel.spec_accepted_draft_tokens - slot.spec_accepted_draft_start,
+                                                   result.draft_tokens);
     }
 
     std::optional<CompletedRequestRecord> monitor_rec;
@@ -4048,6 +4058,8 @@ void ServerScheduler::execute_control(ControlOp& op) {
             prompt_tokens_total_       = 0u;
             cached_tokens_total_       = 0u;
             generated_tokens_total_    = 0u;
+            prompt_ms_total_           = 0.0;
+            predicted_ms_total_        = 0.0;
             ephemeral_cache_hints_     = 0u;
             prefill_interleaves_total_ = 0u;
             spec_steps_offset_          = tel.spec_steps;
@@ -4494,6 +4506,8 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.prompt_tokens_total       = prompt_tokens_total_;
         m.cached_tokens_total       = cached_tokens_total_;
         m.generated_tokens_total    = generated_tokens_total_;
+        m.prompt_ms_total           = prompt_ms_total_;
+        m.predicted_ms_total        = predicted_ms_total_;
         m.ephemeral_cache_hints     = ephemeral_cache_hints_;
         m.prefill_interleaves_total = prefill_interleaves_total_;
         m.active_draft_n_max        = active_draft_n_max_;
